@@ -1,0 +1,29 @@
+# The cargo-nextest settings of `make test-native`, which CI runs: each test in
+# its own process, the test binaries side by side. The documentation examples
+# run apart, with `cargo test --doc`.
+
+# The version CI installs; an older one is refused.
+nextest-version = "0.9.154"
+
+# Tests that run with nothing beside them: those that hold a piece of work to a
+# time under 10 seconds, and the sweeps that start a child for each core. No
+# test binds a fixed port or shares a file with another.
+[[profile.default.overrides]]
+filter = """
+binary(saturate)
+| (package(exav-render) & (binary(cad_dwg) | binary(cad_robust) | binary(raw)))
+| test(a_slow_request_times_out)
+| test(a_region_declaring_more_pixels_than_the_budget_is_refused)
+| test(a_jbig2_region_larger_than_the_budget_is_refused)
+| test(a_jbig2_symbol_dictionary_with_far_more_symbols_than_its_bytes_is_refused_at_once)
+| test(an_image_over_the_budget_is_refused_from_its_header)
+| test(counts_that_the_data_cannot_hold_are_cut_to_the_data)
+| test(page_time_limit_in_a_function)
+| test(page_time_limit_in_a_mesh)
+| test(the_runs_of_all_the_extents_of_a_file_are_bounded)
+| test(a_signal_before_the_nap_ends_it)
+| test(a_populated_dir_is_not_waited_on)
+| test(a_pool_rechecks_its_signatures_in_a_child_and_reloads_on_an_update)
+| test(a_health_listener_answers_while_the_scan_listener_is_full)
+"""
+threads-required = "num-test-threads"

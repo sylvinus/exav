@@ -120,27 +120,33 @@ pub fn parse_number(s: &str) -> Option<f64> {
 /// What a formula refers to.
 pub trait Env {
     /// The cell `path` (`Width`, `Geometry1.X2`, `User.Name`), of the shape
-    /// `Sheet.N` names or of the shape the formula is in.
-    fn cell(&mut self, sheet: Option<u32>, path: &str) -> Option<Val>;
+    /// `Sheet.N` names or of the shape the formula is in. `depth` is how deep
+    /// the formula that names it is nested.
+    fn cell(&mut self, sheet: Option<u32>, path: &str, depth: u32) -> Option<Val>;
     fn themeval(&mut self, args: &[Val]) -> Option<Val>;
 }
 
-/// Evaluates `f`; `None` for what is not supported or fails.
-pub fn eval(f: &str, env: &mut dyn Env) -> Option<Val> {
+/// Evaluates `f`, itself nested `depth` deep in the formulas that need it;
+/// `None` for what is not supported or fails.
+pub fn eval(f: &str, env: &mut dyn Env, depth: u32) -> Option<Val> {
     let mut p = Parser {
         s: f.as_bytes(),
         i: 0,
         env,
         steps: 0,
     };
-    let v = p.expr(0)?;
+    let v = p.expr(depth)?;
     p.ws();
     (p.i == p.s.len()).then_some(v)
 }
 
 /// More tokens than any real formula has.
 const MAX_STEPS: u32 = 4000;
-const MAX_DEPTH: u32 = 48;
+/// How deep parentheses, arguments and the cells formulas name nest together.
+const MAX_DEPTH: u32 = 64;
+/// The longest text a formula takes from a cell or makes, in bytes: cells
+/// that join each other twice double it at each step.
+pub const MAX_TEXT: usize = 4096;
 
 struct Parser<'a> {
     s: &'a [u8],
@@ -360,12 +366,12 @@ impl Parser<'_> {
             if path.contains('!') || path.is_empty() {
                 return None;
             }
-            return self.env.cell(Some(id), path);
+            return self.env.cell(Some(id), path, depth);
         }
         if name.contains('!') {
             return None;
         }
-        self.env.cell(None, name)
+        self.env.cell(None, name, depth)
     }
 
     /// Moves past the argument that did not evaluate: to the next comma or
@@ -457,12 +463,13 @@ impl Parser<'_> {
             "MIN" => all()?.into_iter().reduce(f64::min).map(Val::Num),
             "SUM" => num(all()?.into_iter().sum()),
             "DEPENDSON" => Some(Val::Num(0.0)),
-            "CAT" => Some(Val::Str(
-                args.iter()
-                    .map(|a| a.as_ref().map(Val::text))
-                    .collect::<Option<Vec<_>>>()?
-                    .concat(),
-            )),
+            "CAT" => {
+                let mut out = String::new();
+                for a in &args {
+                    out = joined(out, &a.as_ref()?.text())?;
+                }
+                Some(Val::Str(out))
+            }
             "RGB" => {
                 let c = |i: usize| n(i).map(|v| v.round().clamp(0.0, 255.0) as u32);
                 Some(Val::Color((c(0)? << 16) | (c(1)? << 8) | c(2)?))
@@ -476,9 +483,14 @@ impl Parser<'_> {
     }
 }
 
+/// `a` and `b` as one text, unless it is too long.
+fn joined(a: String, b: &str) -> Option<String> {
+    (a.len() + b.len() <= MAX_TEXT).then(|| a + b)
+}
+
 fn apply(op: &str, a: Val, b: Val) -> Option<Val> {
     if op == "&" {
-        return Some(Val::Str(a.text() + &b.text()));
+        return joined(a.text(), &b.text()).map(Val::Str);
     }
     if matches!(op, "=" | "<>" | "<" | ">" | "<=" | ">=") {
         let ord = match (&a, &b) {
@@ -555,7 +567,7 @@ mod tests {
     struct Cells;
 
     impl Env for Cells {
-        fn cell(&mut self, sheet: Option<u32>, path: &str) -> Option<Val> {
+        fn cell(&mut self, sheet: Option<u32>, path: &str, _: u32) -> Option<Val> {
             match (sheet, path) {
                 (None, "Width") => Some(Val::Num(4.0)),
                 (None, "Height") => Some(Val::Num(2.0)),
@@ -568,6 +580,10 @@ mod tests {
         fn themeval(&mut self, args: &[Val]) -> Option<Val> {
             args.get(1).cloned()
         }
+    }
+
+    fn eval(f: &str, env: &mut dyn Env) -> Option<Val> {
+        super::eval(f, env, 0)
     }
 
     fn num(f: &str) -> Option<f64> {

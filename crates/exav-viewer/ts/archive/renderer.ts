@@ -1,9 +1,10 @@
 import { DEFAULT_PACKAGE_LIMITS } from "../core/detect.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { ArchiveController, ArchiveMember, ByteRanges, RenderContext, Renderer, Session, ViewerFile } from "../core/types.js";
 import type { ArchiveOptions } from "./index.js";
 import { decompressedName, memberPath } from "./names.js";
-import { openRanged, type RangedArchive } from "./ranged.js";
+import { openRanged, rangesWorker, type RangedArchive } from "./ranged.js";
 import { volumesAround, type Volumes } from "./volumes.js";
 
 /**
@@ -32,6 +33,22 @@ async function startsAsZip(ranges: ByteRanges, ctx: RenderContext<ArchiveOptions
   }
 }
 
+/** A ZIP of nothing: its end record alone. */
+const EMPTY_ZIP = new Uint8Array(22);
+EMPTY_ZIP.set([0x50, 0x4b, 0x05, 0x06]);
+
+/**
+ * `@exav/unpack-wasm`, and the worker it reads a Blob in, which it starts for
+ * the first archive only and gives no way to start by itself.
+ */
+async function loadUnpack(): Promise<void> {
+  const { Archive } = await import("@exav/unpack-wasm");
+  await (await Archive.open(new Blob([EMPTY_ZIP]))).close();
+}
+
+/** Not what the members are shown with: their formats are not known yet. */
+export const prefetch = () => fetchNeeds({ workers: [rangesWorker], chunks: [loadUnpack] });
+
 export const renderer: Renderer<ArchiveOptions> = {
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
@@ -47,8 +64,11 @@ export const renderer: Renderer<ArchiveOptions> = {
     const list = async (archive: RangedArchive): Promise<ArchiveMember[]> => {
       try {
         if (ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
-        // Directories are left out: the tree is in the names.
+        // Directories are left out: the tree is in the names. A list cut short
+        // by a limit ends with an entry that says so, which @exav/unpack-wasm
+        // 0.0.4 gives neither index nor size.
         return (await archive.list())
+          .map((m, at) => ({ ...m, index: m.index ?? at, uncompressedSize: m.uncompressedSize ?? -1 }))
           .filter((m) => !m.name.endsWith("/"))
           .map((m) => {
             const member = { index: m.index, name: memberPath(m.name), uncompressedSize: m.uncompressedSize, encrypted: m.encrypted };

@@ -32,6 +32,51 @@ pub(crate) fn is_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK")
 }
 
+/// What a ZIP may be, by the ids the `detect` functions take: its OpenDocument type, or
+/// its member names. `head` is the start of the file, 120 bytes or more.
+pub fn zip_kinds(head: &[u8], names: &[String]) -> Vec<&'static str> {
+    // An OpenDocument package starts with its `mimetype`, stored.
+    let stored = matches!(head.get(8..10), Some([0, 0]));
+    if stored && head.get(30..38) == Some(&b"mimetype"[..]) {
+        let value = head.get(38..head.len().min(120)).unwrap_or_default();
+        let has = |word: &str| value.windows(word.len()).any(|w| w == word.as_bytes());
+        return [
+            ("opendocument.text", "odt"),
+            ("spreadsheet", "ods"),
+            ("presentation", "odp"),
+            ("graphics", "odg"),
+            ("opendocument.drawing", "odg"),
+        ]
+        .into_iter()
+        .find_map(|(word, id)| has(word).then_some(id))
+        .into_iter()
+        .collect();
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let has = |part: &str| names.iter().any(|name| name.contains(part));
+    let mut kinds = exav_unpack::package_kinds(&names);
+    if exav_unpack::has_parts(
+        &names,
+        &[exav_unpack::CONTENT_TYPES, &["visio/document.xml"]],
+    ) {
+        kinds.push("vsdx");
+    }
+    let iwa = has(".iwa") || has("Index.zip");
+    if (has("Index/Document.iwa") || has("Index.zip") || has("index.xml"))
+        && !(has("Index/Tables/") || has("Slide"))
+    {
+        kinds.push("pages");
+    }
+    if iwa || has("index.xml") {
+        kinds.push("numbers");
+    }
+    if (iwa && (has("Slide") || has("Index.zip"))) || has("index.apxl") || has("presentation.apxl")
+    {
+        kinds.push("key");
+    }
+    kinds
+}
+
 /// What a file's container says of it, for one converter.
 pub(crate) enum Container {
     /// Neither a compound file nor a ZIP: the bytes decide.

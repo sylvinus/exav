@@ -9,8 +9,9 @@
 //! backup.zip!logs.tar.gz!logs/app.log:42:  connection from 10.0.0.7
 //! ```
 //!
-//! No member is ever written to disk, so the zip-slip / path-traversal /
-//! symlink class does not arise. Extraction runs under
+//! No member is ever written to a path taken from an archive, so the zip-slip /
+//! path-traversal / symlink class does not arise: one too large to hold goes to
+//! an unnamed temporary file (`--spill-dir`). Extraction runs under
 //! [`exav_unpack::Budget`], the same decompression-bomb budgets the scanner
 //! uses, so a malicious archive cannot turn a search into an unbounded
 //! allocation. The walk is the scanner's own ([`exav_unpack::tree`]): the same
@@ -214,6 +215,22 @@ pub struct Options {
     pub object_cache_block_bytes: u64,
 }
 
+/// A limit of exav-render's QR reader, `None` in a build without it.
+macro_rules! qr_default {
+    ($($limit:tt)+) => {{
+        #[cfg(feature = "qr")]
+        {
+            #[allow(clippy::unnecessary_cast)]
+            Some(exav_render::qr::$($limit)+ as u64)
+        }
+        #[cfg(not(feature = "qr"))]
+        {
+            None
+        }
+    }};
+}
+
+/// The limits of the command line.
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -226,15 +243,15 @@ impl Default for Options {
             text: false,
             qr: false,
             qr_only: false,
-            max_qr_pixels: None,
-            max_qr_millis: None,
-            max_qr_codes: None,
-            max_qr_finders: None,
-            max_qr_grids: None,
-            max_qr_frames: None,
-            max_qr_draw_ops: None,
-            max_qr_pages: None,
-            max_qr_grid_cells: None,
+            max_qr_pixels: qr_default!(DEFAULT_MAX_PIXELS),
+            max_qr_millis: qr_default!(DEFAULT_MAX_TIME.as_millis()),
+            max_qr_codes: qr_default!(DEFAULT_MAX_CODES),
+            max_qr_finders: qr_default!(DEFAULT_MAX_FINDERS),
+            max_qr_grids: qr_default!(DEFAULT_MAX_GRIDS),
+            max_qr_frames: qr_default!(DEFAULT_MAX_FRAMES),
+            max_qr_draw_ops: qr_default!(DEFAULT_MAX_SHAPES),
+            max_qr_pages: qr_default!(DEFAULT_MAX_PAGES),
+            max_qr_grid_cells: qr_default!(DEFAULT_MAX_CELLS),
             spill_dir: None,
             max_spill_bytes: None,
             object_cache_bytes: exav_unpack::source::CACHE_BYTES as u64,
@@ -290,7 +307,7 @@ impl PdfRead {
                     name,
                     data,
                     searcher.text_cap(data),
-                    &searcher.opts.limits,
+                    searcher.access(),
                     &searcher.qr_settings(),
                 );
             }
@@ -473,6 +490,9 @@ pub struct Searcher {
     /// Where a container too large to hold is written, if anywhere. Its
     /// ceiling is shared by the files open at once.
     spill: Option<DirSpill>,
+    /// The buffer streams are read into, kept from one to the next: zeroing a
+    /// new one costs more than searching a small file.
+    buf: Vec<u8>,
 }
 
 impl Searcher {
@@ -488,6 +508,7 @@ impl Searcher {
             unreadable: 0,
             matched: 0,
             spill,
+            buf: Vec::new(),
         }
     }
 
@@ -623,6 +644,14 @@ impl Searcher {
         usize::try_from(self.opts.limits.max_buffer_bytes).unwrap_or(usize::MAX)
     }
 
+    #[cfg(any(feature = "text", feature = "qr"))]
+    fn access(&self) -> exav_unpack::text::Access<'_> {
+        exav_unpack::text::Access {
+            limits: &self.opts.limits,
+            passwords: &self.opts.passwords,
+        }
+    }
+
     /// How far the text of `data` is made: four times the object and a share
     /// of the object limit (64 KiB at the default), within what a buffer
     /// holds.
@@ -724,7 +753,7 @@ impl Searcher {
                     &data,
                     raster,
                     &self.qr_settings(),
-                    &self.opts.limits,
+                    self.access(),
                 ) else {
                     return true;
                 };
@@ -829,7 +858,7 @@ impl Searcher {
         let cap = self.text_cap(data);
         let visible = match pdf.take_visible() {
             Some(visible) => visible,
-            None => exav_render::text::visible_text(name, data, cap, &self.opts.limits)?,
+            None => exav_render::text::visible_text(name, data, cap, self.access())?,
         };
         let path = below(label, "text");
         if let Some(why) = &visible.unreadable {
@@ -870,14 +899,17 @@ impl Searcher {
         }
         if visible.truncated {
             self.unreadable += 1;
-            return Some(sink(Event::Unreadable {
-                path,
-                reason: format!(
+            // A reader that stopped for a cause of its own says which; else
+            // it is the cap or the links.
+            let reason = match &visible.cut {
+                Some(why) => format!("visible text: {why}"),
+                None => format!(
                     "visible text cut at {cap} bytes (four times the document and a share of \
                      --max-object-bytes), or more than {} links in it (--max-page-links)",
                     self.opts.limits.max_page_links
                 ),
-            }));
+            };
+            return Some(sink(Event::Unreadable { path, reason }));
         }
         Some(true)
     }
@@ -894,7 +926,8 @@ impl Searcher {
     /// been matched. `Ok(false)` is the sink asking to stop.
     fn search_reader(&mut self, path: &[u8], r: &mut dyn Read, sink: Sink) -> io::Result<bool> {
         let mut lines = Lines::new(path, self.cap());
-        let mut buf = vec![0u8; READ];
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.resize(READ, 0);
         let mut probe = Vec::new();
         let mut failed = None;
         while !lines.done {
@@ -919,6 +952,7 @@ impl Searcher {
                 self.feed(&mut lines, &buf[..n], sink);
             }
         }
+        self.buf = buf;
         if lines.binary.is_none() {
             lines.binary = Some(looks_binary(&probe));
             let held = std::mem::take(&mut probe);
@@ -1312,10 +1346,11 @@ impl Visitor<()> for Grep<'_, '_> {
         if let Some(src) = node.source() {
             let name = node.path.name().raw;
             let mut pdf = PdfRead::default();
-            // What a container draws (the pages of a PDF) has codes of its own,
-            // besides the pictures that are its members.
+            // What a container draws (the pages of a PDF) or is (a JPEG or a
+            // TIFF) has codes of its own, besides the pictures that are its
+            // members.
             #[cfg(feature = "qr")]
-            if self.s.opts.qr && exav_render::qr::draws_pages(name, src) {
+            if self.s.opts.qr && exav_render::qr::wants(name, src, None) {
                 self.with(|s, sink| s.search_qr(&label, name, None, src, sink, &mut pdf));
             }
             if !self.s.opts.qr_only {
@@ -1401,6 +1436,16 @@ fn looks_binary(data: &[u8]) -> bool {
 mod tests {
     use super::*;
     use exav_unpack::source::BlockCache;
+
+    /// A library caller who sets no limit gets those of the command line.
+    #[cfg(feature = "qr")]
+    #[test]
+    fn the_qr_limits_are_on_by_default() {
+        let o = Options::default();
+        assert_eq!(o.max_qr_pixels, Some(exav_render::qr::DEFAULT_MAX_PIXELS));
+        assert_eq!(o.max_qr_millis, Some(5_000));
+        assert_eq!(o.max_qr_pages, Some(exav_render::qr::DEFAULT_MAX_PAGES));
+    }
 
     /// A NUL in the first 8192 bytes makes the data binary; one after does not.
     #[test]
@@ -1834,7 +1879,7 @@ mod tests {
                 .any(|(_, why)| why.contains(['\u{1b}', '\u{202e}'])),
             "{gone:?}"
         );
-        let shown = format!("'e_[31m_{}'", "n".repeat(193));
+        let shown = format!("'e\\x1b[31m\\u{{202e}}{}'", "n".repeat(193));
         assert!(gone.iter().any(|(_, why)| why.contains(&shown)), "{gone:?}");
     }
 
@@ -2309,7 +2354,7 @@ mod tests {
         let (ev, _) = run(Options::default(), "names.zip", &z, "needle");
         assert_eq!(
             matches(&ev),
-            [("names.zip!evil_[31mred_fake: OK.txt_gpj", 1)]
+            [(r"names.zip!evil\x1b[31mred\nfake: OK.txt\u{202e}gpj", 1)]
         );
         for e in &ev {
             assert_eq!(e.to_string().lines().count(), 1, "{e}");
@@ -2323,7 +2368,7 @@ mod tests {
         assert_eq!(unreadable(&ev).len(), 1, "{ev:?}");
         assert_eq!(
             unreadable(&ev)[0].0,
-            "names.zip!evil_[31mred_fake: OK.txt_gpj"
+            r"names.zip!evil\x1b[31mred\nfake: OK.txt\u{202e}gpj"
         );
     }
 

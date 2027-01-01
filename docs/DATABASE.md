@@ -82,8 +82,9 @@ hosts never pay the build.
 > `clamd` can each consume 1 to 2 GB; account for those when sizing a build host.
 
 **Updating a running database-based daemon** is recompile, then atomic swap:
-the daemon mtime-polls the database file (like clamd's `SelfCheck`), so
-swapping it in hot-reloads within a poll tick, with no explicit `RELOAD`. The
+the daemon polls the database file's size, mtime and inode (like clamd's
+`SelfCheck`), so swapping it in hot-reloads within a poll tick (10 s), with no
+explicit `RELOAD`. The
 framing `MAGIC | VERSION | payload | CRC-32` lets the daemon reject a
 torn/wrong-version database on reload and keep serving the current one. The
 database is a trusted artifact: the CRC-32 catches damage, not tampering. See

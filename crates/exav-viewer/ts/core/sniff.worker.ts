@@ -5,11 +5,7 @@ import type { Finding, OfficeFinding } from "./detect.js";
 import type { InspectRequest, OfficeRequest, SniffRequest } from "./sniff-engine.js";
 import { serve } from "./worker-host.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<SniffRequest | InspectRequest | OfficeRequest, string | Finding | OfficeFinding>(async (request) => {
-  ready ??= init();
-  await ready;
+serve<SniffRequest | InspectRequest | OfficeRequest, string | Finding | OfficeFinding>(init, async (request) => {
   const head = new Uint8Array(request.head);
   if ("office" in request) {
     const found = zipOfficeKinds(head, new Uint8Array(request.tail), request.size);

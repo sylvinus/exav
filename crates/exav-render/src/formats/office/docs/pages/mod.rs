@@ -83,27 +83,19 @@ pub(crate) fn read(mut z: Zip<'_>, budget: &mut Budget) -> Result<Document> {
 }
 
 /// A table's entries: (character index, object reference).
-fn table(m: Option<Msg>) -> Vec<(u32, Option<u64>)> {
-    m.map(|t| {
-        t.msgs(1)
-            .take(1 << 20)
-            .map(|e| (e.uint(1).unwrap_or(0) as u32, e.reference(2)))
-            .collect()
-    })
-    .unwrap_or_default()
+fn table(m: Option<Msg>, budget: &mut Budget) -> Vec<(u32, Option<u64>)> {
+    let entries = m.into_iter().flat_map(|t| t.msgs(1));
+    let entries = entries.map(|e| (e.uint(1).unwrap_or(0) as u32, e.reference(2)));
+    budget.first(entries, "style changes of a text")
 }
 
-fn data_table(m: Option<Msg>) -> Vec<(u32, Option<u64>)> {
-    m.map(|t| {
-        t.msgs(1)
-            .take(1 << 20)
-            .map(|e| {
-                let v = e.uint(2).unwrap_or(0) as u32;
-                (e.uint(1).unwrap_or(0) as u32, Some(u64::from(v)))
-            })
-            .collect()
-    })
-    .unwrap_or_default()
+fn data_table(m: Option<Msg>, budget: &mut Budget) -> Vec<(u32, Option<u64>)> {
+    let entries = m.into_iter().flat_map(|t| t.msgs(1));
+    let entries = entries.map(|e| {
+        let v = e.uint(2).unwrap_or(0) as u32;
+        (e.uint(1).unwrap_or(0) as u32, Some(u64::from(v)))
+    });
+    budget.first(entries, "list levels of a text")
 }
 
 /// A table read at characters in increasing order, in one pass.
@@ -482,12 +474,12 @@ impl<'a> Pages<'a> {
                 _ => None,
             })
             .collect();
-        let chars: Vec<char> = text.chars().take(1 << 24).collect();
-        self.b.alloc(chars.len() as u64 * 4)?;
-        let para_styles = table(st.msg(5));
-        let list_styles = table(st.msg(7));
-        let char_styles = table(st.msg(8));
-        let levels = data_table(st.msg(6));
+        self.b.alloc(text.chars().count() as u64 * 4)?;
+        let chars: Vec<char> = text.chars().collect();
+        let para_styles = table(st.msg(5), self.b);
+        let list_styles = table(st.msg(7), self.b);
+        let char_styles = table(st.msg(8), self.b);
+        let levels = data_table(st.msg(6), self.b);
         let mut para_at = Cursor::new(&para_styles);
         let mut list_at = Cursor::new(&list_styles);
         let mut char_at = Cursor::new(&char_styles);

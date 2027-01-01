@@ -125,6 +125,8 @@ struct Join {
     /// The last volume ends inside a block: nothing may follow the pieces, or
     /// it would be read as the data that block says it has.
     cut: bool,
+    /// The last volume's end block says another volume follows.
+    more: bool,
     max: usize,
 }
 
@@ -135,6 +137,7 @@ impl Join {
             pending: None,
             deferred: Pieces::default(),
             cut: false,
+            more: false,
             max,
         }
     }
@@ -164,6 +167,9 @@ impl Join {
 pub struct RarSpan<'a> {
     parts: Vec<Box<dyn ByteSource + 'a>>,
     pieces: Pieces,
+    /// A volume is missing at the end. A walk of the span then ends with that,
+    /// after the members the volumes hold.
+    more: bool,
 }
 
 impl<'a> RarSpan<'a> {
@@ -188,7 +194,7 @@ impl<'a> RarSpan<'a> {
         if parts.len() >= LITERAL as usize {
             return Err("too many parts".to_string());
         }
-        let pieces = Self::join(&parts, max_table_bytes).map_err(|e| {
+        let (pieces, more) = Self::join(&parts, max_table_bytes).map_err(|e| {
             // A failed read shows up as a header cut short: name the failure.
             match parts.iter().find_map(|p| p.read_error()) {
                 Some(why) => format!("a part could not be read: {why}"),
@@ -198,10 +204,17 @@ impl<'a> RarSpan<'a> {
         if usize::try_from(pieces.len).is_err() {
             return Err("the volumes together are too long to be addressed".to_string());
         }
-        Ok(RarSpan { parts, pieces })
+        Ok(RarSpan {
+            parts,
+            pieces,
+            more,
+        })
     }
 
-    fn join(parts: &[Box<dyn ByteSource + 'a>], max_table_bytes: usize) -> Result<Pieces, String> {
+    fn join(
+        parts: &[Box<dyn ByteSource + 'a>],
+        max_table_bytes: usize,
+    ) -> Result<(Pieces, bool), String> {
         match parts.first().map(|p| p.window(0, RAR5_MAGIC.len())) {
             Some(h) if h.starts_with(RAR5_MAGIC) => join5(parts, max_table_bytes),
             Some(h) if h.starts_with(RAR4_MAGIC) => join4(parts, max_table_bytes),
@@ -258,7 +271,13 @@ impl ByteSource for RarSpan<'_> {
     }
 
     fn limit_hit(&self) -> Option<crate::LimitHit> {
-        self.parts.iter().find_map(|p| p.limit_hit())
+        self.parts.iter().find_map(|p| p.limit_hit()).or_else(|| {
+            self.more.then(|| {
+                crate::LimitHit::corrupt(
+                    "multi-volume RAR set: the last volume given says another follows".to_string(),
+                )
+            })
+        })
     }
 
     fn identity(&self) -> (usize, usize) {
@@ -268,7 +287,7 @@ impl ByteSource for RarSpan<'_> {
 
 // ---- RAR4 -------------------------------------------------------------------
 
-fn join4(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<Pieces, String> {
+fn join4(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<(Pieces, bool), String> {
     let mut j = Join::new(max);
     j.out.lit(RAR4_MAGIC);
     for (k, v) in parts.iter().enumerate() {
@@ -383,6 +402,8 @@ fn join4(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<Pieces, Strin
             j.check()?;
             // Nothing after the end block is a block.
             if htype == 0x7B {
+                // EARC_NEXT_VOLUME.
+                j.more = last && flags & 0x0001 != 0;
                 break;
             }
             pos = end;
@@ -399,7 +420,7 @@ fn join4(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<Pieces, Strin
         // ENDARC: CRC, type 0x7B, flags, size 7.
         j.out.lit(&[0xc4, 0x3d, 0x7b, 0x00, 0x40, 0x07, 0x00]);
     }
-    Ok(j.out)
+    Ok((j.out, j.more))
 }
 
 /// A RAR4 member's header, and its data, from its parts: as a whole member
@@ -554,7 +575,7 @@ fn rar5_block_in(
     })
 }
 
-fn join5(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<Pieces, String> {
+fn join5(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<(Pieces, bool), String> {
     let mut j = Join::new(max);
     j.out.lit(RAR5_MAGIC);
     for (k, v) in parts.iter().enumerate() {
@@ -655,6 +676,13 @@ fn join5(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<Pieces, Strin
             j.check()?;
             // Nothing after the end block is a block.
             if b.htype == 5 {
+                // Past the type and the header flags: the end of archive
+                // flags, of which 1 says the set goes on.
+                j.more = last
+                    && vint(&b.content, 0)
+                        .and_then(|(_, t)| Some(t + vint(&b.content, t)?.1))
+                        .and_then(|at| vint(&b.content, at))
+                        .is_some_and(|(flags, _)| flags & 0x01 != 0);
                 break;
             }
             pos = b.end;
@@ -674,7 +702,7 @@ fn join5(parts: &[Box<dyn ByteSource + '_>], max: usize) -> Result<Pieces, Strin
         let content = [vint_bytes(5), vint_bytes(0), vint_bytes(0)].concat();
         j.out.lit(&rar5_header(&content));
     }
-    Ok(j.out)
+    Ok((j.out, j.more))
 }
 
 /// The volume number a RAR5 main header records (1 for the second volume),

@@ -450,6 +450,16 @@ pub fn build(rows: Vec<(Tap, Vec<Vec<Block>>)>) -> Table {
             for e in extra {
                 last.content.extend(e);
             }
+        } else {
+            // A row mark that defines no cells: the text of each, evenly.
+            row.edges = (0..=extra.len() as i32)
+                .map(|i| i.saturating_mul(1000))
+                .collect();
+            row.cells.extend(extra.into_iter().map(|content| CellIn {
+                props: CellProps::default(),
+                content,
+                merged_left: false,
+            }));
         }
         rows_in.push(row);
     }

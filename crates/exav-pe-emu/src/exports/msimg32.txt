@@ -1,0 +1,3 @@
+AlphaBlend
+GradientFill
+TransparentBlt

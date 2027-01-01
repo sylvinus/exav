@@ -14,10 +14,10 @@
 //!   segment overrides that resolve to anything (the emulator points `fs` at a
 //!   synthetic TEB, because reading `fs:[0x30]` to find the PEB is how nearly
 //!   every stub locates `kernel32`).
-//! * No paging, no privilege levels, no real interrupts. `int`/`hlt`/`iret`
-//!   stop the run rather than being emulated: a stub that gets there has left
-//!   the path we can follow, and continuing on invented state would produce a
-//!   dump that looks real and is not.
+//! * No paging and no privileged code. `int`, `hlt` and the other instructions
+//!   ring 3 may not run end [`Cpu::step`] with a [`Stop`], which the driver
+//!   raises as the exception Windows gives for it. Far transfers and `iret`
+//!   are not followed.
 //! * An instruction that decodes but is not implemented stops the run and
 //!   *names itself* ([`Stop::Unsupported`]). Silently skipping it would corrupt
 //!   the unpacked image in a way no output check reliably catches.
@@ -68,7 +68,9 @@ mod m {
         Cdq,
         Clc,
         Cld,
+        Cldemote,
         Cli,
+        Clts,
         Cmc,
         Cmp,
         Cmpsb,
@@ -84,6 +86,8 @@ mod m {
         Dec,
         Div,
         Emms,
+        Endbr32,
+        Endbr64,
         Enter,
         Femms,
         Hlt,
@@ -98,6 +102,7 @@ mod m {
         Int1,
         Int3,
         Into,
+        Invd,
         Jcxz,
         Jecxz,
         Jmp,
@@ -106,12 +111,18 @@ mod m {
         Lea,
         Leave,
         Lfence,
+        Lgdt,
+        Lidt,
+        Lldt,
+        Lmsw,
         Lodsb,
         Lodsd,
         Lodsw,
         Loop,
         Loope,
         Loopne,
+        Ltr,
+        Lzcnt,
         Mfence,
         Mov,
         Movapd,
@@ -156,11 +167,13 @@ mod m {
         Popf,
         Popfd,
         Por,
+        Prefetch,
         Prefetchnta,
         Prefetcht0,
         Prefetcht1,
         Prefetcht2,
         Prefetchw,
+        Prefetchwt1,
         Pshufd,
         Pshufhw,
         Pshuflw,
@@ -183,13 +196,16 @@ mod m {
         Pxor,
         Rcl,
         Rcr,
+        Rdmsr,
         Rdtsc,
+        Reservednop,
         Ret,
         Retf,
         Rol,
         Ror,
         Sahf,
         Sal,
+        Salc,
         Sar,
         Sbb,
         Scasb,
@@ -208,7 +224,13 @@ mod m {
         Stosw,
         Sub,
         Test,
+        Tzcnt,
+        Ud0,
+        Ud1,
+        Ud2,
         Wait,
+        Wbinvd,
+        Wrmsr,
         Xadd,
         Xchg,
         Xlatb,
@@ -218,6 +240,39 @@ mod m {
         Fadd,
         Faddp,
         Fchs,
+        Fcmovb,
+        Fcmovbe,
+        Fcmove,
+        Fcmovnb,
+        Fcmovnbe,
+        Fcmovne,
+        Fcmovnu,
+        Fcmovu,
+        Fcom,
+        Fcomi,
+        Fcomip,
+        Fcomp,
+        Fcompp,
+        Ficom,
+        Ficomp,
+        Fisttp,
+        Fldl2e,
+        Fldl2t,
+        Fldlg2,
+        Fldln2,
+        Fldpi,
+        Fpatan,
+        Fptan,
+        Fsincos,
+        Ftst,
+        Fucom,
+        Fucomi,
+        Fucomip,
+        Fucomp,
+        Fucompp,
+        Fxtract,
+        Fyl2x,
+        Fyl2xp1,
         Fdecstp,
         Fdiv,
         Fdivp,
@@ -263,21 +318,21 @@ mod m {
 pub enum Stop {
     /// Read, write or instruction fetch on an unmapped page.
     Fault(Fault),
-    /// The bytes at `eip` do not decode as an instruction.
+    /// The bytes at `eip` do not decode as an instruction, or are `ud2` and
+    /// its kind.
     Invalid(u32),
     /// A decodable instruction this interpreter does not implement.
     Unsupported(u32, Mn),
-    /// `int n`, `int3` or `into`.
+    /// `int3`, `into`, `icebp` (1), or an `int n` whose gate Windows opens to
+    /// ring 3.
     Interrupt(u8),
     /// An instruction ring-3 code may not execute (`in`, `out`, `cli` with
-    /// IOPL below 3). Reported as its own stop because on Windows it is an
+    /// IOPL below 3, `hlt`). Reported as its own stop because on Windows it is an
     /// exception the program can catch, and stubs use exactly that to probe for
     /// a hypervisor: `in eax, dx` on the VMware port either returns data (inside
     /// a VM) or faults (outside one), and the handler decides what the stub
     /// does next.
     Privileged(u32),
-    /// `hlt`.
-    Halt,
     /// `div`/`idiv` by zero, or a quotient that does not fit.
     DivideError,
 }
@@ -294,7 +349,46 @@ pub const ESI: usize = 6;
 pub const EDI: usize = 7;
 
 /// Longest x86 instruction, and therefore the fetch window.
-const MAX_INSN: usize = 16;
+const MAX_INSN: usize = exav_x86::MAX_INSN_LEN;
+
+/// A slot of the x87 stack. A stub moves integers and 80-bit values through
+/// the stack, and an `f64` does not hold every one of them: what was loaded is
+/// kept beside the value, and stored back as it was.
+#[derive(Debug, Clone, Copy, Default)]
+struct X87 {
+    v: f64,
+    loaded: Loaded,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Loaded {
+    /// `v` is the value.
+    #[default]
+    Float,
+    Int(i64),
+    /// Significand, then sign and exponent.
+    Ext(u64, u16),
+}
+
+impl X87 {
+    /// Whether `v` is the value and not a rounding of it.
+    fn exact(&self) -> bool {
+        match self.loaded {
+            Loaded::Float => true,
+            Loaded::Int(i) => self.v as i128 == i128::from(i),
+            Loaded::Ext(signif, se) => extended(self.v) == (signif, se),
+        }
+    }
+}
+
+impl From<f64> for X87 {
+    fn from(v: f64) -> X87 {
+        X87 {
+            v,
+            loaded: Loaded::Float,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Cpu {
@@ -312,6 +406,15 @@ pub struct Cpu {
     /// handler catches: a standard anti-debug construction, and one that spins
     /// forever on an emulator that ignores the flag.
     pub tf: bool,
+    /// The ID flag: a program that can change it takes `cpuid` to be there.
+    id: bool,
+    /// Debug registers, which ring 3 sets through the `CONTEXT` of an
+    /// exception. `dr[..4]` are the breakpoint addresses.
+    pub dr: [u32; 4],
+    pub dr6: u32,
+    pub dr7: u32,
+    /// Resume flag: the next instruction takes no instruction breakpoint.
+    pub rf: bool,
     /// Linear base the `fs:` override resolves to (the synthetic TEB).
     pub fs_base: u32,
     pub gs_base: u32,
@@ -322,8 +425,10 @@ pub struct Cpu {
     tsc: u64,
     /// x87 register stack, enough to carry values a stub pushes through the FPU
     /// and to support the `fnstenv` program-counter trick.
-    fpu: [f64; 8],
+    fpu: [X87; 8],
     fpu_top: usize,
+    /// C3, C2 and C0 at their place in the status word.
+    fpu_cc: u16,
     fpu_cw: u16,
     /// Address of the last non-control x87 instruction: what `fnstenv` stores
     /// and what "GetPC" stubs read back to learn where they are executing.
@@ -372,11 +477,17 @@ impl Cpu {
             of: false,
             df: false,
             tf: false,
+            id: false,
+            dr: [0; 4],
+            dr6: 0,
+            dr7: 0,
+            rf: false,
             fs_base: 0,
             gs_base: 0,
             tsc: 0x0001_0000,
-            fpu: [0.0; 8],
+            fpu: [X87::default(); 8],
             fpu_top: 0,
+            fpu_cc: 0,
             fpu_cw: 0x037f,
             fpu_last_ip: 0,
             fpu_approximated: false,
@@ -415,6 +526,9 @@ impl Cpu {
         if self.of {
             f |= 1 << 11;
         }
+        if self.id {
+            f |= 1 << 21;
+        }
         f
     }
 
@@ -427,6 +541,22 @@ impl Cpu {
         self.tf = f & (1 << 8) != 0;
         self.df = f & (1 << 10) != 0;
         self.of = f & (1 << 11) != 0;
+        self.id = f & (1 << 21) != 0;
+    }
+
+    /// The DR6 bits of the enabled instruction breakpoints at `eip`, zero when
+    /// none (Intel SDM volume 3, "Debug Registers"). Data breakpoints are not
+    /// emulated.
+    pub fn instruction_breakpoints(&self) -> u32 {
+        let mut hit = 0;
+        for (i, &at) in self.dr.iter().enumerate() {
+            let enabled = self.dr7 >> (2 * i) & 3 != 0;
+            let executes = self.dr7 >> (16 + 4 * i) & 3 == 0;
+            if enabled && executes && at == self.eip {
+                hit |= 1 << i;
+            }
+        }
+        hit
     }
 
     pub fn push32(&mut self, mem: &mut Mem, v: u32) -> Result<(), Stop> {
@@ -576,16 +706,39 @@ impl Cpu {
         }
     }
 
+    /// How many bytes `push` and `pop` move ESP by. A segment register is two
+    /// bytes wide and takes a slot of the operand size.
+    fn stack_size(insn: &Insn) -> u32 {
+        match insn.ops[0] {
+            Op::SegReg(_) => insn.osize.bytes(),
+            _ => Self::op_size(insn, 0),
+        }
+    }
+
     /// Effective address of a memory operand: the same computation the
     /// interpreter uses, exposed so a trace line can show where an access went.
     pub fn effective_address(&self, insn: &Insn) -> u32 {
         self.ea(insn)
     }
 
-    /// Effective address of the instruction's memory operand, with the
-    /// `fs:`/`gs:` bases folded in. 16-bit addressing (a `0x67` prefix) wraps at
-    /// 64 KiB.
+    /// The linear base of a segment: only `fs` and `gs` have one that is not 0.
+    fn seg_base(&self, seg: Option<Seg>) -> u32 {
+        match seg {
+            Some(Seg::Fs) => self.fs_base,
+            Some(Seg::Gs) => self.gs_base,
+            _ => 0,
+        }
+    }
+
+    /// The linear address of the instruction's memory operand.
     fn ea(&self, insn: &Insn) -> u32 {
+        let (offset, seg) = self.offset(insn);
+        offset.wrapping_add(self.seg_base(seg))
+    }
+
+    /// The offset of the instruction's memory operand in its segment, and the
+    /// segment. 16-bit addressing (a `0x67` prefix) wraps at 64 KiB.
+    fn offset(&self, insn: &Insn) -> (u32, Option<Seg>) {
         let (base, index, scale, disp, seg, addr16) = match insn.ops.iter().find_map(|o| match *o {
             Op::Mem {
                 base,
@@ -608,7 +761,7 @@ impl Cpu {
             _ => None,
         }) {
             Some(m) => m,
-            None => return 0,
+            None => return (0, None),
         };
         let mut a = disp as u32;
         if let Some(b) = base {
@@ -620,11 +773,27 @@ impl Cpu {
         if addr16 {
             a &= 0xffff;
         }
-        match seg {
-            Some(Seg::Fs) => a.wrapping_add(self.fs_base),
-            Some(Seg::Gs) => a.wrapping_add(self.gs_base),
-            _ => a,
+        (a, seg)
+    }
+
+    /// `ESI`, `EDI` or `ECX` as an instruction with no operands uses it: its
+    /// low 16 bits under a `67` prefix.
+    fn counted(&self, reg: usize, insn: &Insn) -> u32 {
+        if insn.addr16 {
+            self.regs[reg] & 0xffff
+        } else {
+            self.regs[reg]
         }
+    }
+
+    /// Add `by` to what [`Self::counted`] reads.
+    fn count(&mut self, reg: usize, insn: &Insn, by: u32) {
+        let v = self.regs[reg].wrapping_add(by);
+        self.regs[reg] = if insn.addr16 {
+            (self.regs[reg] & 0xffff_0000) | (v & 0xffff)
+        } else {
+            v
+        };
     }
 
     fn read_mem(&self, mem: &mut Mem, addr: u32, size: u32) -> Result<u32, Stop> {
@@ -758,8 +927,11 @@ impl Cpu {
     /// `rep`-prefixed string operation, so that a single `rep movsd` moving a
     /// megabyte is charged what it actually costs.
     ///
-    /// When it returns a fault, `take_partial_ticks` gives what the failed
-    /// instruction had done before it.
+    /// When it stops, `eip` is where a handler resumes: the instruction, whose
+    /// registers and flags are as they were before it, or the next one for the
+    /// stops the processor raises after the instruction (`into`, `icebp`). A
+    /// string operation keeps the iterations it did, which
+    /// `take_partial_ticks` counts.
     pub fn step(&mut self, mem: &mut Mem) -> Result<u64, Stop> {
         self.partial_ticks = 0;
         // Invalidation is a *tag* comparison, not a sweep. Self-modifying code
@@ -789,6 +961,16 @@ impl Cpu {
                 // for a decoder that covers all of 32-bit mode means the bytes
                 // are not an instruction.
                 let Some(insn) = exav_x86::decode(&buf[..n], self.eip as u64) else {
+                    // Bytes that go on into a page that is not mapped fault
+                    // there; they are not an invalid instruction.
+                    if n < MAX_INSN
+                        && exav_x86::decode(&buf, self.eip as u64).is_some_and(|i| i.len > n)
+                    {
+                        return Err(Stop::Fault(Fault {
+                            addr: self.eip.wrapping_add(n as u32),
+                            write: false,
+                        }));
+                    }
                     return Err(Stop::Invalid(self.eip));
                 };
                 // Both pages an instruction can straddle are marked, so a write
@@ -799,9 +981,26 @@ impl Cpu {
                 insn
             }
         };
+        let start = self.eip;
+        let regs = self.regs;
+        let flags = [
+            self.cf, self.pf, self.af, self.zf, self.sf, self.of, self.df, self.tf,
+        ];
         // Sequential flow first; branches overwrite this.
         self.eip = insn.next_ip(self.eip as u64) as u32;
-        self.exec(mem, &insn)
+        let done = self.exec(mem, &insn);
+        if let Err(stop) = &done
+            && !matches!(stop, Stop::Interrupt(1 | 4))
+        {
+            self.eip = start;
+            if !is_string_op(&insn) {
+                self.regs = regs;
+                [
+                    self.cf, self.pf, self.af, self.zf, self.sf, self.of, self.df, self.tf,
+                ] = flags;
+            }
+        }
+        done
     }
 
     fn exec(&mut self, mem: &mut Mem, insn: &Insn) -> Result<u64, Stop> {
@@ -810,10 +1009,8 @@ impl Cpu {
         let m = insn.mn;
 
         match m {
-            // String primitives are matched on `Code` rather than `Mnemonic`,
-            // because `movsd`/`cmpsd` name both a string move and an SSE scalar
-            // double, and confusing the two would execute the wrong thing. The
-            // mnemonic only selects the candidates.
+            // `movsd`/`cmpsd` name both a string move and an SSE scalar double,
+            // which `string_op` tells apart by their operands.
             Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd | Scasb
             | Scasw | Scasd | Cmpsb | Cmpsw | Cmpsd => {
                 return match self.string_op(mem, insn)? {
@@ -824,9 +1021,13 @@ impl Cpu {
                     None => Err(Stop::Unsupported(ip, m)),
                 };
             }
-            Nop | Pause | Wait | Fnop | Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1
-            | Prefetcht2 => {}
+            Nop | Pause | Wait | Fnop | Prefetch | Prefetchw | Prefetchwt1 | Prefetchnta
+            | Prefetcht0 | Prefetcht1 | Prefetcht2 | Cldemote | Endbr32 | Endbr64 | Reservednop => {
+            }
 
+            // To or from a control or debug register, which the decoder leaves
+            // out of the operands.
+            Mov if insn.op_count() == 1 => return Err(Stop::Privileged(ip)),
             Mov => {
                 let v = self.read_op(mem, insn, 1)?;
                 let size = Self::op_size(insn, 0);
@@ -842,7 +1043,8 @@ impl Cpu {
                 self.write_op(mem, insn, 0, v)?;
             }
             Lea => {
-                let a = self.ea(insn);
+                // The offset: a segment's base is no part of it.
+                let (a, _) = self.offset(insn);
                 self.write_op(mem, insn, 0, a)?;
             }
             Xchg => {
@@ -856,8 +1058,15 @@ impl Cpu {
                 let a = self.read_op(mem, insn, 0)?;
                 let b = self.read_op(mem, insn, 1)?;
                 let sum = self.flags_add(a, b, 0, size);
-                self.write_op(mem, insn, 1, a)?;
-                self.write_op(mem, insn, 0, sum)?;
+                if Self::is_mem(insn, 0) {
+                    // Memory first: the source may be a register of its address.
+                    self.write_op(mem, insn, 0, sum)?;
+                    self.write_op(mem, insn, 1, a)?;
+                } else {
+                    // `xadd eax, eax` leaves the sum.
+                    self.write_op(mem, insn, 1, a)?;
+                    self.write_op(mem, insn, 0, sum)?;
+                }
             }
             Cmpxchg => {
                 let size = Self::op_size(insn, 0);
@@ -878,12 +1087,10 @@ impl Cpu {
             }
 
             Push => {
-                let size = Self::op_size(insn, 0);
+                let size = Self::stack_size(insn);
                 let v = self.read_op(mem, insn, 0)?;
                 if size == 2 {
-                    let sp = self.regs[ESP].wrapping_sub(2);
-                    self.regs[ESP] = sp;
-                    mem.write_u16(sp, v as u16).map_err(Stop::Fault)?;
+                    self.push16(mem, v as u16)?;
                 } else {
                     // `push imm8` sign-extends to the operand size, which the
                     // decoder has already done: its `Imm` is the value the
@@ -892,11 +1099,9 @@ impl Cpu {
                 }
             }
             Pop => {
-                let size = Self::op_size(insn, 0);
+                let size = Self::stack_size(insn);
                 if size == 2 {
-                    let sp = self.regs[ESP];
-                    let v = mem.read_u16(sp).map_err(Stop::Fault)?;
-                    self.regs[ESP] = sp.wrapping_add(2);
+                    let v = self.pop16(mem)?;
                     self.write_op(mem, insn, 0, v as u32)?;
                 } else {
                     let v = self.pop32(mem)?;
@@ -973,9 +1178,14 @@ impl Cpu {
             }
             Leave => {
                 self.regs[ESP] = self.regs[EBP];
-                let v = self.pop32(mem)?;
-                self.regs[EBP] = v;
+                if insn.osize == Size::B2 {
+                    let v = self.pop16(mem)?;
+                    self.reg_write(EBP as u8, Size::B2, u32::from(v));
+                } else {
+                    self.regs[EBP] = self.pop32(mem)?;
+                }
             }
+            Enter if insn.osize == Size::B2 => return Err(Stop::Unsupported(ip, m)),
             Enter => {
                 let alloc = Self::imm(insn, 0) & 0xffff;
                 let level = Self::imm(insn, 1) & 0x1f;
@@ -1135,6 +1345,9 @@ impl Cpu {
                         (r, (dst >> (count - 1)) & 1)
                     };
                     self.cf = last_out != 0;
+                    if count == 1 {
+                        self.of = (res ^ dst) & sign_bit(size) != 0;
+                    }
                     self.set_szp(res, size);
                     self.write_op(mem, insn, 0, res)?;
                 }
@@ -1145,10 +1358,14 @@ impl Cpu {
                 let bits = size * 8;
                 let offset = self.read_op(mem, insn, 1)?;
                 if Self::is_mem(insn, 0) {
-                    // With a memory destination the offset addresses bits
-                    // beyond the operand: the byte scanned is chosen by the
-                    // offset, not masked into the first word.
-                    let signed = offset as i32;
+                    // With a memory destination an offset in a register is
+                    // signed and addresses bits beyond the operand. An
+                    // immediate one is taken modulo the operand's width.
+                    let signed = if matches!(insn.ops[1], Op::Imm(_)) {
+                        (offset % bits) as i32
+                    } else {
+                        sign_extend(offset, size) as i32
+                    };
                     let word = signed.div_euclid(bits as i32);
                     let bit = signed.rem_euclid(bits as i32) as u32;
                     let addr = self.ea(insn).wrapping_add((word as u32).wrapping_mul(size));
@@ -1178,12 +1395,14 @@ impl Cpu {
                     }
                 }
             }
-            Bsf | Bsr => {
+            // `cpuid` here reports neither BMI nor LZCNT, and without them the
+            // `F3` prefix of `tzcnt` and `lzcnt` is ignored.
+            Bsf | Bsr | Tzcnt | Lzcnt => {
                 let size = Self::op_size(insn, 0);
                 let v = self.read_op(mem, insn, 1)? & mask(size);
                 self.zf = v == 0;
                 if v != 0 {
-                    let idx = if m == Bsf {
+                    let idx = if matches!(m, Bsf | Tzcnt) {
                         v.trailing_zeros()
                     } else {
                         31 - v.leading_zeros()
@@ -1215,9 +1434,17 @@ impl Cpu {
                 };
             }
             Xlatb => {
-                let addr = self.regs[EBX].wrapping_add(self.regs[EAX] & 0xff);
-                let v = mem.read_u8(addr).map_err(Stop::Fault)?;
-                self.regs[EAX] = (self.regs[EAX] & 0xffff_ff00) | v as u32;
+                let mut at = self.regs[EBX].wrapping_add(self.regs[EAX] & 0xff);
+                if insn.addr16 {
+                    at &= 0xffff;
+                }
+                let at = at.wrapping_add(self.seg_base(insn.seg));
+                let v = mem.read_u8(at).map_err(Stop::Fault)?;
+                self.reg_write(EAX as u8, Size::B1, u32::from(v));
+            }
+            Salc => {
+                let v = if self.cf { 0xff } else { 0 };
+                self.reg_write(EAX as u8, Size::B1, v);
             }
 
             Clc => self.cf = false,
@@ -1225,7 +1452,6 @@ impl Cpu {
             Cmc => self.cf = !self.cf,
             Cld => self.df = false,
             Std => self.df = true,
-            Cli | Sti => {}
             Sahf => {
                 let ah = (self.regs[EAX] >> 8) & 0xff;
                 self.cf = ah & 0x01 != 0;
@@ -1254,29 +1480,34 @@ impl Cpu {
                 self.regs[EAX] = (self.regs[EAX] & 0xffff_00ff) | (ah << 8);
             }
 
-            // A far target is an absolute `seg:offset`, which a flat-model
-            // emulator has nowhere to put; an indirect one is read normally.
+            // A far target names a code segment, which can be the 64-bit one:
+            // it is not followed, taken from the instruction or from memory.
+            Jmp | Call if is_far(insn) => return Err(Stop::Unsupported(ip, m)),
             Jmp => match insn.ops[0] {
                 Op::Rel(t) => self.eip = t as u32,
-                Op::FarPtr { .. } => return Err(Stop::Unsupported(ip, m)),
                 _ => self.eip = self.read_op(mem, insn, 0)?,
             },
-            Call => match insn.ops[0] {
-                Op::Rel(t) => {
-                    let ret = self.eip;
+            // Under a `66` prefix the return address and the target are 16
+            // bits, which the decoder and `read_op` have cut the target to.
+            Call => {
+                let target = match insn.ops[0] {
+                    Op::Rel(t) => t as u32,
+                    _ => self.read_op(mem, insn, 0)?,
+                };
+                let ret = self.eip;
+                if insn.osize == Size::B2 {
+                    self.push16(mem, ret as u16)?;
+                } else {
                     self.push32(mem, ret)?;
-                    self.eip = t as u32;
                 }
-                Op::FarPtr { .. } => return Err(Stop::Unsupported(ip, m)),
-                _ => {
-                    let target = self.read_op(mem, insn, 0)?;
-                    let ret = self.eip;
-                    self.push32(mem, ret)?;
-                    self.eip = target;
-                }
-            },
+                self.eip = target;
+            }
             Ret => {
-                let ret = self.pop32(mem)?;
+                let ret = if insn.osize == Size::B2 {
+                    u32::from(self.pop16(mem)?)
+                } else {
+                    self.pop32(mem)?
+                };
                 if insn.op_count() == 1 {
                     let n = Self::imm(insn, 0) & 0xffff;
                     self.regs[ESP] = self.regs[ESP].wrapping_add(n);
@@ -1290,9 +1521,8 @@ impl Cpu {
                 return Err(Stop::Unsupported(ip, m));
             }
             Loop | Loope | Loopne => {
-                let c = self.regs[ECX].wrapping_sub(1);
-                self.regs[ECX] = c;
-                let take = c != 0
+                self.count(ECX, insn, u32::MAX);
+                let take = self.counted(ECX, insn) != 0
                     && match m {
                         Loope => self.zf,
                         Loopne => !self.zf,
@@ -1314,10 +1544,24 @@ impl Cpu {
             }
 
             Int3 => return Err(Stop::Interrupt(3)),
-            Int => return Err(Stop::Interrupt(Self::imm(insn, 0) as u8)),
+            Int => {
+                return Err(match Self::imm(insn, 0) as u8 {
+                    n @ (3 | 4 | 0x2a..=0x2e) => Stop::Interrupt(n),
+                    // The other gates are closed to ring 3, and Windows gives
+                    // that fault as an access violation at the top address.
+                    _ => Stop::Fault(Fault {
+                        addr: u32::MAX,
+                        write: false,
+                    }),
+                });
+            }
             Int1 => return Err(Stop::Interrupt(1)),
-            Into => return Err(Stop::Interrupt(4)),
-            Hlt => return Err(Stop::Halt),
+            Into => {
+                if self.of {
+                    return Err(Stop::Interrupt(4));
+                }
+            }
+            Ud0 | Ud1 | Ud2 => return Err(Stop::Invalid(ip)),
 
             // SSE4.2 `crc32`, the CRC-32C (Castagnoli) accumulator. Packers
             // use it as a cheap integrity check over what they just unpacked.
@@ -1357,51 +1601,55 @@ impl Cpu {
                 self.regs[EDX] = (self.tsc >> 32) as u32;
             }
 
-            // Port I/O from ring 3: a fault the program is expected to catch.
-            In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd => {
+            // Port I/O and system instructions from ring 3: a fault the
+            // program is expected to catch.
+            In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Cli | Sti | Hlt | Clts
+            | Invd | Wbinvd | Lgdt | Lidt | Lldt | Lmsw | Ltr | Rdmsr | Wrmsr => {
                 return Err(Stop::Privileged(ip));
             }
 
             // Packed BCD. No compiler emits these; obfuscators do, precisely
             // because tools that skip them go wrong quietly.
-            Daa | Das | Aaa | Aas => {
+            Daa | Das => {
                 let al = self.regs[EAX] & 0xff;
-                let (mut res, mut cf) = (al, self.cf);
+                let mut res = al;
+                let mut cf = self.cf || al > 0x99;
+                let high = cf;
                 let af = self.af || (al & 0x0f) > 9;
-                match m {
-                    Daa | Aaa => {
-                        if af {
-                            res = res.wrapping_add(6);
-                            if m == Aaa {
-                                let ah = (self.regs[EAX] >> 8).wrapping_add(1) & 0xff;
-                                self.regs[EAX] = (self.regs[EAX] & 0xffff_0000) | (ah << 8);
-                                res &= 0x0f;
-                            }
-                        }
-                        if m == Daa && (al > 0x99 || cf) {
-                            res = res.wrapping_add(0x60);
-                            cf = true;
-                        }
-                    }
-                    _ => {
-                        if af {
-                            res = res.wrapping_sub(6);
-                            if m == Aas {
-                                let ah = (self.regs[EAX] >> 8).wrapping_sub(1) & 0xff;
-                                self.regs[EAX] = (self.regs[EAX] & 0xffff_0000) | (ah << 8);
-                                res &= 0x0f;
-                            }
-                        }
-                        if m == Das && (al > 0x99 || cf) {
-                            res = res.wrapping_sub(0x60);
-                            cf = true;
-                        }
-                    }
+                if af {
+                    res = if m == Daa {
+                        res.wrapping_add(6)
+                    } else {
+                        // The borrow of this step is kept.
+                        cf |= al < 6;
+                        res.wrapping_sub(6)
+                    };
                 }
-                self.regs[EAX] = (self.regs[EAX] & 0xffff_ff00) | (res & 0xff);
+                if high {
+                    res = if m == Daa {
+                        res.wrapping_add(0x60)
+                    } else {
+                        res.wrapping_sub(0x60)
+                    };
+                }
+                self.reg_write(EAX as u8, Size::B1, res);
                 self.cf = cf;
                 self.af = af;
-                self.set_szp(res & 0xff, 1);
+                self.set_szp(res, 1);
+            }
+            Aaa | Aas => {
+                let ax = self.regs[EAX] & 0xffff;
+                let adjust = self.af || (ax & 0x0f) > 9;
+                // The 6 goes into AX, so a carry out of AL reaches AH.
+                let ax = match (adjust, m) {
+                    (false, _) => ax,
+                    (true, Aaa) => ax.wrapping_add(0x106),
+                    (true, _) => ax.wrapping_sub(0x106),
+                };
+                self.reg_write(EAX as u8, Size::B2, ax & 0xff0f);
+                self.cf = adjust;
+                self.af = adjust;
+                self.set_szp(ax & 0x0f, 1);
             }
             Aam | Aad => {
                 let base = if insn.op_count() > 0 {
@@ -1624,12 +1872,8 @@ impl Cpu {
     /// fall through to the ordinary dispatch.
     fn string_op(&mut self, mem: &mut Mem, insn: &Insn) -> Result<Option<u64>, Stop> {
         use m::*;
-        // `movsd` and `cmpsd` name both a string primitive and an SSE scalar
-        // double, and executing the wrong one would move the wrong bytes. The
-        // string forms take their operands implicitly, so having none is what
-        // tells them apart; the SSE forms fall through to `Ok(None)` and the
-        // caller tries the vector dispatch.
-        if insn.op_count() != 0 {
+        // The SSE forms fall through to the caller's vector dispatch.
+        if !is_string_op(insn) {
             return Ok(None);
         }
         let (kind, size) = match insn.mn {
@@ -1653,42 +1897,46 @@ impl Cpu {
         let step: i64 = if self.df { -(size as i64) } else { size as i64 };
         let delta = step as u32;
         let repeat = insn.rep || insn.repne;
+        // An override moves the source; the destination is always `es:`.
+        let base = self.seg_base(insn.seg);
         let mut ticks = 0u64;
         loop {
-            if repeat && self.regs[ECX] == 0 {
+            if repeat && self.counted(ECX, insn) == 0 {
                 break;
             }
+            let src = self.counted(ESI, insn).wrapping_add(base);
+            let dst = self.counted(EDI, insn);
             let one = (|| -> Result<(), Stop> {
                 match kind {
                     StrOp::Movs => {
-                        let v = self.read_mem(mem, self.regs[ESI], size)?;
-                        self.write_mem(mem, self.regs[EDI], size, v)?;
-                        self.regs[ESI] = self.regs[ESI].wrapping_add(delta);
-                        self.regs[EDI] = self.regs[EDI].wrapping_add(delta);
+                        let v = self.read_mem(mem, src, size)?;
+                        self.write_mem(mem, dst, size, v)?;
+                        self.count(ESI, insn, delta);
+                        self.count(EDI, insn, delta);
                     }
                     StrOp::Stos => {
                         let v = self.regs[EAX] & mask(size);
-                        self.write_mem(mem, self.regs[EDI], size, v)?;
-                        self.regs[EDI] = self.regs[EDI].wrapping_add(delta);
+                        self.write_mem(mem, dst, size, v)?;
+                        self.count(EDI, insn, delta);
                     }
                     StrOp::Lods => {
-                        let v = self.read_mem(mem, self.regs[ESI], size)?;
+                        let v = self.read_mem(mem, src, size)?;
                         let keep = self.regs[EAX] & !mask(size);
                         self.regs[EAX] = keep | v;
-                        self.regs[ESI] = self.regs[ESI].wrapping_add(delta);
+                        self.count(ESI, insn, delta);
                     }
                     StrOp::Scas => {
                         let a = self.regs[EAX] & mask(size);
-                        let b = self.read_mem(mem, self.regs[EDI], size)?;
+                        let b = self.read_mem(mem, dst, size)?;
                         self.flags_sub(a, b, 0, size);
-                        self.regs[EDI] = self.regs[EDI].wrapping_add(delta);
+                        self.count(EDI, insn, delta);
                     }
                     StrOp::Cmps => {
-                        let a = self.read_mem(mem, self.regs[ESI], size)?;
-                        let b = self.read_mem(mem, self.regs[EDI], size)?;
+                        let a = self.read_mem(mem, src, size)?;
+                        let b = self.read_mem(mem, dst, size)?;
                         self.flags_sub(a, b, 0, size);
-                        self.regs[ESI] = self.regs[ESI].wrapping_add(delta);
-                        self.regs[EDI] = self.regs[EDI].wrapping_add(delta);
+                        self.count(ESI, insn, delta);
+                        self.count(EDI, insn, delta);
                     }
                 }
                 Ok(())
@@ -1703,7 +1951,7 @@ impl Cpu {
             if !repeat {
                 break;
             }
-            self.regs[ECX] = self.regs[ECX].wrapping_sub(1);
+            self.count(ECX, insn, u32::MAX);
             // `repe`/`repne` also stop on the comparison result. For the
             // non-comparing primitives the F3 prefix is a plain `rep`.
             if matches!(kind, StrOp::Scas | StrOp::Cmps) {
@@ -1957,7 +2205,7 @@ impl Cpu {
             }
             Op::Mem { .. } | Op::MemWide { .. } => {
                 let a = self.ea(insn);
-                mem.write_bytes(a, v).map_err(Stop::Fault)
+                mem.write_whole(a, v).map_err(Stop::Fault)
             }
             _ => Err(Stop::Unsupported(self.eip, insn.mn)),
         }
@@ -1968,24 +2216,30 @@ impl Cpu {
     /// The x87 subset packer stubs actually use. Two things matter here: stubs
     /// move 64-bit values through the FPU stack as a cheap wide load/store, and
     /// they read back the FPU instruction pointer via `fnstenv` to learn their
-    /// own address ("GetPC"). Arithmetic is emulated in `f64`, which is exact
-    /// for the integer-valued operands these uses involve; anything outside the
-    /// subset sets `fpu_approximated`, which the run reports so a caller can
-    /// weigh a dump that rests on arithmetic this emulator did not perform.
+    /// own address ("GetPC"). A value that is only moved keeps all its bits
+    /// ([`X87`]). Arithmetic is emulated in `f64`; an operand or a result an
+    /// `f64` does not hold, and anything outside the subset, sets
+    /// `fpu_approximated`, which the run reports so a caller can weigh a dump
+    /// that rests on arithmetic this emulator did not perform.
     fn x87(&mut self, mem: &mut Mem, insn: &Insn) -> Result<(), Stop> {
         use m::*;
         let m = insn.mn;
         // The stored FPU IP is the address of the last *arithmetic* x87
         // instruction; the control ones (`fnstenv`, `fldcw`, ...) do not update
         // it, which is precisely what the GetPC trick relies on.
-        if !matches!(m, Fnstenv | Fldenv | Fnstcw | Fldcw | Fnstsw) {
+        if !matches!(
+            m,
+            Fninit | Fnclex | Fnstenv | Fldenv | Fnstcw | Fldcw | Fnstsw
+        ) {
             self.fpu_last_ip = self.eip.wrapping_sub(insn.len as u32);
         }
         match m {
             Fninit => {
-                self.fpu = [0.0; 8];
+                self.fpu = [X87::default(); 8];
                 self.fpu_top = 0;
+                self.fpu_cc = 0;
                 self.fpu_cw = 0x037f;
+                self.fpu_last_ip = 0;
             }
             Fnclex => {}
             Fldz => self.fpu_push(0.0),
@@ -2004,15 +2258,18 @@ impl Cpu {
                 let a = self.ea(insn);
                 let size = Self::mem_width(insn);
                 let v = match size {
-                    2 => mem.read_u16(a).map_err(Stop::Fault)? as i16 as f64,
-                    4 => mem.read_u32(a).map_err(Stop::Fault)? as i32 as f64,
+                    2 => i64::from(mem.read_u16(a).map_err(Stop::Fault)? as i16),
+                    4 => i64::from(mem.read_u32(a).map_err(Stop::Fault)? as i32),
                     _ => {
                         let lo = mem.read_u32(a).map_err(Stop::Fault)? as u64;
                         let hi = mem.read_u32(a.wrapping_add(4)).map_err(Stop::Fault)? as u64;
-                        (((hi << 32) | lo) as i64) as f64
+                        ((hi << 32) | lo) as i64
                     }
                 };
-                self.fpu_push(v);
+                self.fpu_push(X87 {
+                    v: v as f64,
+                    loaded: Loaded::Int(v),
+                });
             }
             Fst | Fstp => {
                 let v = self.fpu_get(0);
@@ -2030,21 +2287,37 @@ impl Cpu {
                     self.fpu_pop();
                 }
             }
-            Fist | Fistp => {
+            Fist | Fistp | Fisttp => {
                 let v = self.fpu_get(0);
                 let a = self.ea(insn);
                 let size = Self::mem_width(insn);
-                let i = v as i64;
-                match size {
-                    2 => mem.write_u16(a, i as u16).map_err(Stop::Fault)?,
-                    4 => mem.write_u32(a, i as u32).map_err(Stop::Fault)?,
+                // By the rounding the control word selects. What does not fit
+                // is stored as the lowest integer of the width.
+                let i = match v.loaded {
+                    Loaded::Int(i) => i128::from(i),
                     _ => {
-                        mem.write_u32(a, i as u32).map_err(Stop::Fault)?;
-                        mem.write_u32(a.wrapping_add(4), (i >> 32) as u32)
-                            .map_err(Stop::Fault)?;
+                        self.fpu_approximated |= !v.exact();
+                        let rounded = match (self.fpu_cw >> 10) & 3 {
+                            _ if m == Fisttp => v.v.trunc(),
+                            0 => v.v.round_ties_even(),
+                            1 => v.v.floor(),
+                            2 => v.v.ceil(),
+                            _ => v.v.trunc(),
+                        };
+                        if rounded.is_nan() {
+                            i128::MAX
+                        } else {
+                            rounded as i128
+                        }
                     }
-                }
-                if m == Fistp {
+                };
+                let b = match size {
+                    2 => i16::try_from(i).unwrap_or(i16::MIN).to_le_bytes().to_vec(),
+                    4 => i32::try_from(i).unwrap_or(i32::MIN).to_le_bytes().to_vec(),
+                    _ => i64::try_from(i).unwrap_or(i64::MIN).to_le_bytes().to_vec(),
+                };
+                mem.write_whole(a, &b).map_err(Stop::Fault)?;
+                if m != Fist {
                     self.fpu_pop();
                 }
             }
@@ -2072,10 +2345,10 @@ impl Cpu {
                 let a = self.ea(insn);
                 let mut env = [0u8; 28];
                 env[0..2].copy_from_slice(&self.fpu_cw.to_le_bytes());
-                env[4..6].copy_from_slice(&0u16.to_le_bytes()); // status word
+                env[4..6].copy_from_slice(&self.fpu_status().to_le_bytes());
                 env[8..10].copy_from_slice(&0xffffu16.to_le_bytes()); // tag word
                 env[12..16].copy_from_slice(&self.fpu_last_ip.to_le_bytes());
-                mem.write_bytes(a, &env).map_err(Stop::Fault)?;
+                mem.write_whole(a, &env).map_err(Stop::Fault)?;
             }
             Fldenv => {
                 let a = self.ea(insn);
@@ -2090,37 +2363,28 @@ impl Cpu {
                 self.fpu_cw = mem.read_u16(a).map_err(Stop::Fault)?;
             }
             Fnstsw => {
-                // Status word: C0..C3 report the last comparison. Only the
-                // "equal"/"less" bits are modelled.
-                let sw = 0u16;
-                match insn.ops[0] {
-                    Op::St(_) => self.regs[EAX] = (self.regs[EAX] & 0xffff_0000) | sw as u32,
-                    _ => {
-                        let a = self.ea(insn);
-                        mem.write_u16(a, sw).map_err(Stop::Fault)?;
-                    }
+                let sw = self.fpu_status();
+                if Self::is_mem(insn, 0) {
+                    let a = self.ea(insn);
+                    mem.write_u16(a, sw).map_err(Stop::Fault)?;
+                } else {
+                    // `fnstsw ax`, which the decoder reports without operand.
+                    self.reg_write(EAX as u8, Size::B2, u32::from(sw));
                 }
             }
             Fadd | Fsub | Fsubr | Fmul | Fdiv | Fdivr | Faddp | Fsubp | Fsubrp | Fmulp | Fdivp
             | Fdivrp => {
-                let (dst_idx, rhs) = if insn.op_count() == 0 {
-                    (1, self.fpu_get(0))
-                } else if insn.op_count() == 1 {
-                    match insn.ops[0] {
-                        Op::St(_) => (0, self.fpu_get(Self::st_index(insn, 0))),
-                        _ => {
-                            let a = self.ea(insn);
-                            let size = Self::mem_width(insn);
-                            (0, self.read_float(mem, a, size)?)
-                        }
-                    }
+                let (dst_idx, rhs) = if Self::is_mem(insn, 0) {
+                    let a = self.ea(insn);
+                    (0, self.read_float(mem, a, Self::mem_width(insn))?.v)
                 } else {
+                    // Two registers, destination first.
                     (
                         Self::st_index(insn, 0),
-                        self.fpu_get(Self::st_index(insn, 1)),
+                        self.fpu_value(Self::st_index(insn, 1)),
                     )
                 };
-                let lhs = self.fpu_get(dst_idx);
+                let lhs = self.fpu_value(dst_idx);
                 let r = match m {
                     Fadd | Faddp => lhs + rhs,
                     Fsub | Fsubp => lhs - rhs,
@@ -2129,25 +2393,108 @@ impl Cpu {
                     Fdiv | Fdivp => lhs / rhs,
                     _ => rhs / lhs,
                 };
+                // What the `f64` lost of the result, 0 when it holds it whole.
+                let lost = match m {
+                    Fadd | Faddp => sum_error(lhs, rhs, r),
+                    Fsub | Fsubp => sum_error(lhs, -rhs, r),
+                    Fsubr | Fsubrp => sum_error(rhs, -lhs, r),
+                    Fmul | Fmulp => lhs.mul_add(rhs, -r),
+                    Fdiv | Fdivp => r.mul_add(rhs, -lhs),
+                    _ => r.mul_add(lhs, -rhs),
+                };
+                self.note_rounding(r, lost);
                 self.fpu_set(dst_idx, r);
                 if matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp) {
                     self.fpu_pop();
                 }
             }
             Fchs => {
-                let v = -self.fpu_get(0);
+                let v = -self.fpu_value(0);
                 self.fpu_set(0, v);
             }
             Fabs => {
-                let v = self.fpu_get(0).abs();
+                let v = self.fpu_value(0).abs();
                 self.fpu_set(0, v);
             }
             Fsqrt => {
-                let v = self.fpu_get(0).sqrt();
+                let of = self.fpu_value(0);
+                let v = of.sqrt();
+                self.note_rounding(v, v.mul_add(v, -of));
                 self.fpu_set(0, v);
             }
+            Fldpi => self.fpu_push_extended(0xc90f_daa2_2168_c235, 0x4000),
+            Fldl2t => self.fpu_push_extended(0xd49a_784b_cd1b_8afe, 0x4000),
+            Fldl2e => self.fpu_push_extended(0xb8aa_3b29_5c17_f0bc, 0x3fff),
+            Fldlg2 => self.fpu_push_extended(0x9a20_9a84_fbcf_f799, 0x3ffd),
+            Fldln2 => self.fpu_push_extended(0xb172_17f7_d1cf_79ac, 0x3ffe),
+            Fcom | Fcomp | Fcompp | Fucom | Fucomp | Fucompp | Ficom | Ficomp | Ftst | Fcomi
+            | Fcomip | Fucomi | Fucomip => {
+                let rhs = if m == Ftst {
+                    0.0
+                } else if Self::is_mem(insn, 0) {
+                    let a = self.ea(insn);
+                    match (m, Self::mem_width(insn)) {
+                        (Ficom | Ficomp, 2) => {
+                            f64::from(mem.read_u16(a).map_err(Stop::Fault)? as i16)
+                        }
+                        (Ficom | Ficomp, _) => {
+                            f64::from(mem.read_u32(a).map_err(Stop::Fault)? as i32)
+                        }
+                        (_, width) => self.read_float(mem, a, width)?.v,
+                    }
+                } else if matches!(m, Fcompp | Fucompp) {
+                    self.fpu_value(1)
+                } else {
+                    self.fpu_value(Self::st_index(insn, 0))
+                };
+                let lhs = self.fpu_value(0);
+                let (unordered, equal, less) =
+                    (lhs.is_nan() || rhs.is_nan(), lhs == rhs, lhs < rhs);
+                let (zf, pf, cf) = (equal || unordered, unordered, less || unordered);
+                if matches!(m, Fcomi | Fcomip | Fucomi | Fucomip) {
+                    (self.zf, self.pf, self.cf) = (zf, pf, cf);
+                    (self.of, self.sf, self.af) = (false, false, false);
+                } else {
+                    // C3, C2 and C0.
+                    self.fpu_cc = u16::from(zf) << 14 | u16::from(pf) << 10 | u16::from(cf) << 8;
+                }
+                if matches!(
+                    m,
+                    Fcomp | Fucomp | Ficomp | Fcomip | Fucomip | Fcompp | Fucompp
+                ) {
+                    self.fpu_pop();
+                }
+                if matches!(m, Fcompp | Fucompp) {
+                    self.fpu_pop();
+                }
+            }
+            Fcmovb | Fcmove | Fcmovbe | Fcmovu | Fcmovnb | Fcmovne | Fcmovnbe | Fcmovnu => {
+                let moves = match m {
+                    Fcmovb => self.cf,
+                    Fcmove => self.zf,
+                    Fcmovbe => self.cf || self.zf,
+                    Fcmovu => self.pf,
+                    Fcmovnb => !self.cf,
+                    Fcmovne => !self.zf,
+                    Fcmovnbe => !self.cf && !self.zf,
+                    _ => !self.pf,
+                };
+                if moves {
+                    let v = self.fpu_get(Self::st_index(insn, 0));
+                    self.fpu_set(0, v);
+                }
+            }
+            // Not computed, but the stack is as deep as it would be.
+            Fptan | Fsincos | Fxtract => {
+                self.fpu_approximated = true;
+                self.fpu_push(1.0);
+            }
+            Fyl2x | Fyl2xp1 | Fpatan => {
+                self.fpu_approximated = true;
+                self.fpu_pop();
+            }
             _ => {
-                // Comparisons, transcendentals and the rest are skipped, and the
+                // Transcendentals and the rest are skipped, and the
                 // run is marked approximated. The mark reaches the caller in
                 // `Report::fpu_approximated`: a stub whose result depended on
                 // one of these took a path the emulator did not, so anything
@@ -2158,82 +2505,173 @@ impl Cpu {
         Ok(())
     }
 
-    fn fpu_push(&mut self, v: f64) {
+    fn fpu_push(&mut self, v: impl Into<X87>) {
         self.fpu_top = (self.fpu_top + 7) % 8;
-        self.fpu[self.fpu_top] = v;
+        self.fpu[self.fpu_top] = v.into();
     }
     fn fpu_pop(&mut self) {
         self.fpu_top = (self.fpu_top + 1) % 8;
     }
-    fn fpu_get(&self, i: usize) -> f64 {
+    fn fpu_get(&self, i: usize) -> X87 {
         self.fpu[(self.fpu_top + i) % 8]
     }
-    fn fpu_set(&mut self, i: usize, v: f64) {
+    /// ST(i) to compute with.
+    fn fpu_value(&mut self, i: usize) -> f64 {
+        let slot = self.fpu_get(i);
+        self.fpu_approximated |= !slot.exact();
+        slot.v
+    }
+    fn fpu_set(&mut self, i: usize, v: impl Into<X87>) {
         let idx = (self.fpu_top + i) % 8;
-        self.fpu[idx] = v;
+        self.fpu[idx] = v.into();
+    }
+    /// Mark the run when the processor would have rounded `r` otherwise: it did
+    /// not fit an `f64`, and the control word asks for something else than
+    /// 53 bits to the nearest.
+    fn note_rounding(&mut self, r: f64, lost: f64) {
+        self.fpu_approximated |= r.is_finite() && lost != 0.0 && self.fpu_cw & 0xf00 != 0x200;
+    }
+    fn fpu_push_extended(&mut self, signif: u64, se: u16) {
+        self.fpu_push(X87 {
+            v: from_extended(signif, se),
+            loaded: Loaded::Ext(signif, se),
+        });
+    }
+    /// The status word: the top of the stack, and what the last comparison
+    /// left in the condition bits.
+    fn fpu_status(&self) -> u16 {
+        (self.fpu_top as u16) << 11 | self.fpu_cc
     }
 
-    fn read_float(&self, mem: &mut Mem, addr: u32, size: u32) -> Result<f64, Stop> {
+    fn read_float(&self, mem: &mut Mem, addr: u32, size: u32) -> Result<X87, Stop> {
         match size {
-            4 => Ok(f32::from_bits(mem.read_u32(addr).map_err(Stop::Fault)?) as f64),
+            4 => Ok(f64::from(f32::from_bits(mem.read_u32(addr).map_err(Stop::Fault)?)).into()),
             8 => {
                 let lo = mem.read_u32(addr).map_err(Stop::Fault)? as u64;
                 let hi = mem.read_u32(addr.wrapping_add(4)).map_err(Stop::Fault)? as u64;
-                Ok(f64::from_bits((hi << 32) | lo))
+                Ok(f64::from_bits((hi << 32) | lo).into())
             }
             _ => {
-                // 80-bit extended: read the 64-bit significand and the exponent
-                // and rebuild an f64. Packers use `fld tbyte` to move data, and
-                // the values involved are small integers where this is exact.
                 let lo = mem.read_u32(addr).map_err(Stop::Fault)? as u64;
                 let hi = mem.read_u32(addr.wrapping_add(4)).map_err(Stop::Fault)? as u64;
                 let se = mem.read_u16(addr.wrapping_add(8)).map_err(Stop::Fault)?;
                 let signif = (hi << 32) | lo;
-                let sign = if se & 0x8000 != 0 { -1.0 } else { 1.0 };
-                let exp = (se & 0x7fff) as i32 - 16383;
-                if signif == 0 {
-                    return Ok(0.0 * sign);
-                }
-                Ok(sign * (signif as f64) * (2f64).powi(exp - 63))
+                Ok(X87 {
+                    v: from_extended(signif, se),
+                    loaded: Loaded::Ext(signif, se),
+                })
             }
         }
     }
 
-    fn write_float(&self, mem: &mut Mem, addr: u32, size: u32, v: f64) -> Result<(), Stop> {
+    fn write_float(&mut self, mem: &mut Mem, addr: u32, size: u32, v: X87) -> Result<(), Stop> {
         match size {
-            4 => mem
-                .write_u32(addr, (v as f32).to_bits())
-                .map_err(Stop::Fault),
-            8 => mem
-                .write_bytes(addr, &v.to_bits().to_le_bytes())
-                .map_err(Stop::Fault),
+            4 => {
+                // Rounded twice when the `f64` was already a rounding.
+                self.fpu_approximated |= !v.exact();
+                mem.write_u32(addr, (v.v as f32).to_bits())
+            }
+            8 => mem.write_whole(addr, &v.v.to_bits().to_le_bytes()),
             _ => {
-                // 80-bit store, rebuilt from the f64 the emulator keeps.
-                let (signif, exp, sign) = extended_parts(v);
+                let (signif, se) = match v.loaded {
+                    Loaded::Float => extended(v.v),
+                    Loaded::Int(0) => (0, 0),
+                    Loaded::Int(i) => {
+                        let magnitude = i.unsigned_abs();
+                        let shift = magnitude.leading_zeros();
+                        let sign = if i < 0 { 0x8000 } else { 0 };
+                        (magnitude << shift, sign | (16383 + 63 - shift as u16))
+                    }
+                    Loaded::Ext(signif, se) => (signif, se),
+                };
                 let mut b = [0u8; 10];
                 b[..8].copy_from_slice(&signif.to_le_bytes());
-                // Infinity and NaN come back with the largest exponent, which
-                // saturates here to the field's all-ones value.
-                let se =
-                    ((exp.saturating_add(16383)) as u16 & 0x7fff) | if sign { 0x8000 } else { 0 };
                 b[8..10].copy_from_slice(&se.to_le_bytes());
-                mem.write_bytes(addr, &b).map_err(Stop::Fault)
+                mem.write_whole(addr, &b)
             }
         }
+        .map_err(Stop::Fault)
     }
 }
 
-/// Split an `f64` into the (significand, exponent, sign) an 80-bit extended
-/// store needs.
-fn extended_parts(v: f64) -> (u64, i32, bool) {
-    if v == 0.0 {
-        return (0, -16383, v.is_sign_negative());
+/// What the rounded sum `r` of two numbers lost (Knuth's two-sum).
+fn sum_error(a: f64, b: f64, r: f64) -> f64 {
+    let part = r - a;
+    (a - (r - part)) + (b - part)
+}
+
+/// The 80-bit form of an `f64`: the significand, then sign and exponent.
+fn extended(v: f64) -> (u64, u16) {
+    const INTEGER_BIT: u64 = 1 << 63;
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = (bits >> 52) as u16 & 0x7ff;
+    let fraction = (bits & ((1 << 52) - 1)) << 11;
+    match exp {
+        0 if fraction == 0 => (0, sign),
+        // A subnormal, which the wider exponent holds normalised.
+        0 => {
+            let shift = fraction.leading_zeros();
+            (fraction << shift, sign | (16383 - 1022 - shift as u16))
+        }
+        0x7ff => (INTEGER_BIT | fraction, sign | 0x7fff),
+        _ => (INTEGER_BIT | fraction, sign | (exp + 16383 - 1023)),
     }
-    let sign = v < 0.0;
-    let a = v.abs();
-    let exp = a.log2().floor() as i32;
-    let signif = (a / (2f64).powi(exp) * (2f64).powi(63)) as u64;
-    (signif, exp, sign)
+}
+
+/// The nearest `f64` to an 80-bit value.
+fn from_extended(signif: u64, se: u16) -> f64 {
+    let sign = if se & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from(se & 0x7fff);
+    if exp == 0x7fff {
+        return if signif << 1 == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    // In two steps, as the power alone can be out of range.
+    let exp = exp - 16383 - 63;
+    let half = exp / 2;
+    sign * (signif as f64) * (2f64).powi(half) * (2f64).powi(exp - half)
+}
+
+/// Whether an instruction is a string primitive. `movsd` and `cmpsd` also name
+/// an SSE scalar double; the string forms take their operands implicitly, so
+/// having none is what tells them apart.
+#[allow(non_upper_case_globals)]
+fn is_string_op(insn: &Insn) -> bool {
+    use m::*;
+    insn.op_count() == 0
+        && matches!(
+            insn.mn,
+            Movsb
+                | Movsw
+                | Movsd
+                | Stosb
+                | Stosw
+                | Stosd
+                | Lodsb
+                | Lodsw
+                | Lodsd
+                | Scasb
+                | Scasw
+                | Scasd
+                | Cmpsb
+                | Cmpsw
+                | Cmpsd
+        )
+}
+
+/// Whether a `jmp` or `call` names a code segment as well as an offset.
+fn is_far(insn: &Insn) -> bool {
+    let near = insn.osize.bytes();
+    match insn.ops[0] {
+        Op::FarPtr { .. } => true,
+        Op::Mem { size, .. } => size.bytes() != near,
+        Op::MemWide { bytes, .. } => u32::from(bytes) != near,
+        _ => false,
+    }
 }
 
 enum StrOp {
@@ -2500,6 +2938,333 @@ mod tests {
         cpu.regs[EAX] = 1;
         cpu.regs[EBX] = 0;
         assert_eq!(cpu.step(&mut mem), Err(Stop::DivideError));
+    }
+
+    /// The stop of the one instruction `code`, and where a handler resumes.
+    fn stop_of(code: &[u8]) -> (Stop, u32) {
+        let mut mem = Mem::new(16);
+        mem.map(0x1000, 0x1000).unwrap();
+        mem.write_bytes(0x1000, code).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.eip = 0x1000;
+        cpu.of = true;
+        cpu.regs[EAX] = 0x1800;
+        let stop = cpu.step(&mut mem).expect_err("stops");
+        (stop, cpu.eip)
+    }
+
+    #[test]
+    fn a_fault_leaves_the_instruction_to_run_again() {
+        let mut mem = Mem::new(16);
+        mem.map(0x1000, 0x2000).unwrap();
+        // push eax ; rep stosb
+        mem.write_bytes(0x1000, &[0x50, 0xf3, 0xaa]).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.eip = 0x1000;
+        cpu.regs[ESP] = 0x9000;
+        assert!(matches!(cpu.step(&mut mem), Err(Stop::Fault(_))));
+        assert_eq!((cpu.eip, cpu.regs[ESP]), (0x1000, 0x9000));
+        mem.map(0x8000, 0x1000).unwrap();
+        cpu.step(&mut mem).unwrap();
+        assert_eq!((cpu.eip, cpu.regs[ESP]), (0x1001, 0x8ffc));
+        // A string operation goes on from the element that faulted.
+        cpu.regs[EDI] = 0x2ff0;
+        cpu.regs[ECX] = 0x20;
+        assert!(matches!(cpu.step(&mut mem), Err(Stop::Fault(_))));
+        assert_eq!(
+            (cpu.eip, cpu.regs[EDI], cpu.regs[ECX]),
+            (0x1001, 0x3000, 0x10)
+        );
+    }
+
+    #[test]
+    fn what_ring_3_may_not_run_stops_as_windows_reports_it() {
+        for code in [
+            &[0xfa][..],         // cli
+            &[0xfb],             // sti
+            &[0xf4],             // hlt
+            &[0x0f, 0x20, 0xc0], // mov eax, cr0
+            &[0x0f, 0x23, 0xc0], // mov dr0, eax
+            &[0x0f, 0x01, 0x10], // lgdt [eax]
+            &[0x0f, 0x30],       // wrmsr
+        ] {
+            assert_eq!(stop_of(code), (Stop::Privileged(0x1000), 0x1000));
+        }
+        assert_eq!(stop_of(&[0x0f, 0x0b]), (Stop::Invalid(0x1000), 0x1000));
+        assert_eq!(stop_of(&[0xcc]), (Stop::Interrupt(3), 0x1000));
+        assert_eq!(stop_of(&[0xf1]), (Stop::Interrupt(1), 0x1001));
+        assert_eq!(stop_of(&[0xce]), (Stop::Interrupt(4), 0x1001));
+        assert!(matches!(stop_of(&[0xcd, 0x01]), (Stop::Fault(_), 0x1000)));
+        // `into` goes on when OF is clear.
+        let (cpu, _) = run(&[0xce, 0x40], |_| {});
+        assert_eq!(cpu.regs[EAX], 1);
+    }
+
+    #[test]
+    fn a_far_transfer_through_memory_is_not_taken_for_a_near_one() {
+        for code in [
+            &[0xff, 0x28][..],   // jmp far [eax]
+            &[0xff, 0x18],       // call far [eax]
+            &[0x66, 0xff, 0x28], // with a 16-bit offset
+        ] {
+            assert!(matches!(stop_of(code).0, Stop::Unsupported(..)));
+        }
+    }
+
+    #[test]
+    fn an_instruction_cut_by_the_end_of_a_mapping_faults_on_the_next_page() {
+        let mut mem = Mem::new(16);
+        mem.map(0x1000, 0x1000).unwrap();
+        mem.write_bytes(0x1ffe, &[0xb8, 1]).unwrap(); // mov eax, imm32
+        let mut cpu = Cpu::new();
+        cpu.eip = 0x1ffe;
+        let fault = Fault {
+            addr: 0x2000,
+            write: false,
+        };
+        assert_eq!(cpu.step(&mut mem), Err(Stop::Fault(fault)));
+    }
+
+    #[test]
+    fn hints_do_nothing_and_salc_and_tzcnt_run() {
+        let (cpu, _) = run(
+            &[
+                0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+                0x0f, 0x0d, 0x00, // prefetch [eax]
+                0xf3, 0x0f, 0xbc, 0xcb, // tzcnt ecx, ebx
+                0xd6, // salc
+            ],
+            |c| {
+                c.regs[EAX] = 0x1234_5678;
+                c.regs[EBX] = 0x50;
+                c.cf = true;
+            },
+        );
+        assert_eq!(cpu.regs[EAX], 0x1234_56ff);
+        assert_eq!(cpu.regs[ECX], 4);
+    }
+
+    #[test]
+    fn the_id_flag_can_be_changed() {
+        // push 0x200000 ; popfd ; pushfd ; pop eax
+        let (cpu, _) = run(&[0x68, 0, 0, 0x20, 0, 0x9d, 0x9c, 0x58], |_| {});
+        assert_ne!(cpu.regs[EAX] & (1 << 21), 0);
+    }
+
+    #[test]
+    fn an_override_and_16_bit_addressing_reach_the_string_operations() {
+        let mut mem = Mem::new(64);
+        mem.map(0x1000, 0x1000).unwrap();
+        mem.map(0x7000, 0x1000).unwrap();
+        mem.write_bytes(0x7010, b"xy").unwrap();
+        let code = [
+            0x64, 0xac, // lods fs:[esi]
+            0x64, 0xd7, // xlatb fs:[ebx+al]
+            0x64, 0x8d, 0x4e, 0x04, // lea ecx, fs:[esi+4]
+            0x67, 0xf3, 0xaa, // rep stosb with DI and CX
+        ];
+        mem.write_bytes(0x1000, &code).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.eip = 0x1000;
+        cpu.fs_base = 0x7000;
+        cpu.regs[ESI] = 0x10;
+        cpu.regs[EBX] = 0x11u32.wrapping_sub(u32::from(b'x'));
+        cpu.step(&mut mem).unwrap();
+        assert_eq!((cpu.regs[EAX], cpu.regs[ESI]), (u32::from(b'x'), 0x11));
+        cpu.step(&mut mem).unwrap();
+        assert_eq!(cpu.regs[EAX], u32::from(b'y'));
+        cpu.step(&mut mem).unwrap();
+        assert_eq!(cpu.regs[ECX], 0x15);
+        cpu.regs[ECX] = 0xffff_0003;
+        cpu.regs[EDI] = 0xffff_7100;
+        assert_eq!(cpu.step(&mut mem), Ok(3));
+        assert_eq!(mem.snapshot(0x7100, 4), b"yyy\0");
+        assert_eq!((cpu.regs[ECX], cpu.regs[EDI]), (0xffff_0000, 0xffff_7103));
+    }
+
+    #[test]
+    fn xadd_stores_before_its_source_register_changes() {
+        let (cpu, mut mem) = run(&[0x0f, 0xc1, 0x00], |c| c.regs[EAX] = 0x8000);
+        assert_eq!(cpu.regs[EAX], 0);
+        assert_eq!(mem.read_u32(0x8000), Ok(0x8000));
+    }
+
+    #[test]
+    fn a_bit_offset_is_masked_as_an_immediate_and_signed_in_a_register() {
+        // bts dword [eax], 33 ; bts word [eax], cx
+        let (_, mut mem) = run(&[0x0f, 0xba, 0x28, 33, 0x66, 0x0f, 0xab, 0x08], |c| {
+            c.regs[EAX] = 0x8010;
+            c.regs[ECX] = 0xffff; // -1
+        });
+        assert_eq!(mem.read_u32(0x8010), Ok(2));
+        assert_eq!(mem.read_u32(0x8014), Ok(0));
+        assert_eq!(mem.read_u16(0x800e), Ok(0x8000));
+    }
+
+    #[test]
+    fn decimal_adjustments_carry_and_mask_as_the_manual_says() {
+        let adjust = |op: u8, ax: u32, af: bool| {
+            let (cpu, _) = run(&[op], |c| {
+                c.regs[EAX] = ax;
+                c.af = af;
+            });
+            (cpu.regs[EAX], cpu.cf, cpu.af)
+        };
+        // aaa: no adjustment still masks AL; the 6 carries into AH.
+        assert_eq!(adjust(0x37, 0x0135, false), (0x0105, false, false));
+        assert_eq!(adjust(0x37, 0x00ff, false), (0x0205, true, true));
+        // aas: the borrow out of AL too.
+        assert_eq!(adjust(0x3f, 0x0302, true), (0x010c, true, true));
+        // das: the borrow of the low step sets CF.
+        assert_eq!(adjust(0x2f, 0x03, true), (0xfd, true, true));
+    }
+
+    #[test]
+    fn a_double_shift_by_one_sets_of_when_the_sign_changes() {
+        // shld eax, ecx, 1
+        let code = [0x0f, 0xa4, 0xc8, 1];
+        let (cpu, _) = run(&code, |c| c.regs[EAX] = 0x4000_0000);
+        assert!(cpu.of);
+        let (cpu, _) = run(&code, |c| {
+            c.regs[EAX] = 1;
+            c.of = true;
+        });
+        assert!(!cpu.of);
+    }
+
+    #[test]
+    fn the_stack_moves_by_the_operand_size() {
+        // push fs ; pop eax
+        let (cpu, _) = run(&[0x0f, 0xa0, 0x58], |_| {});
+        assert_eq!(cpu.regs[ESP], 0x9000);
+        // o16 push 0x1006 ; o16 ret ; inc eax, at 0x1006
+        let (cpu, _) = run(&[0x66, 0x68, 6, 0x10, 0x66, 0xc3, 0x40], |_| {});
+        assert_eq!((cpu.regs[EAX], cpu.regs[ESP]), (1, 0x9000));
+        // o16 call +0 ; o16 leave from a frame at 0x9010
+        let (cpu, _) = run(&[0x66, 0xe8, 0, 0, 0x66, 0xc9], |c| {
+            c.regs[EBP] = 0x9010;
+        });
+        assert_eq!((cpu.regs[EBP], cpu.regs[ESP]), (0, 0x9012));
+        let (cpu, mut mem) = run(&[0x66, 0xe8, 0, 0], |_| {});
+        assert_eq!(cpu.regs[ESP], 0x8ffe);
+        assert_eq!(mem.read_u16(0x8ffe), Ok(0x1004));
+    }
+
+    #[test]
+    fn x87_arithmetic_writes_the_register_it_names() {
+        // push 6 ; fild [esp] ; push 2 ; fild [esp]: ST(0) = 2, ST(1) = 6
+        let load = [0x6a, 6, 0xdb, 0x04, 0x24, 0x6a, 2, 0xdb, 0x04, 0x24];
+        let store = [0xdb, 0x1c, 0x24, 0x58]; // fistp [esp] ; pop eax
+        for (op, want) in [
+            (&[0xde, 0xf9][..], 3),         // fdivp st(1), st
+            (&[0xdc, 0xe9, 0xdd, 0xd8], 4), // fsub st(1), st ; fstp st(0)
+            (&[0xd8, 0xc1], 8),             // fadd st, st(1)
+        ] {
+            let (cpu, _) = run(&[&load[..], op, &store].concat(), |_| {});
+            assert_eq!(cpu.regs[EAX], want, "{op:02x?}");
+        }
+        // fld1 ; fnstsw ax: the top of the stack is 7.
+        let (cpu, _) = run(&[0xd9, 0xe8, 0xdf, 0xe0], |c| c.regs[EAX] = u32::MAX);
+        assert_eq!(cpu.regs[EAX], 0xffff_3800);
+    }
+
+    #[test]
+    fn x87_comparisons_set_their_flags_and_pop() {
+        // fld1 ; fldz: ST(0) = 0, ST(1) = 1
+        let load = [0xd9, 0xe8, 0xd9, 0xee];
+        let status = [0xdf, 0xe0]; // fnstsw ax
+        for (op, want) in [
+            (&[0xd8, 0xd1][..], 0x3100), // fcom st(1): less, top 6
+            (&[0xd8, 0xd9], 0x3900),     // fcomp st(1): top 7
+            (&[0xde, 0xd9], 0x0100),     // fcompp: top 0
+            (&[0xd9, 0xe4], 0x7000),     // ftst: equal
+            (&[0xd9, 0xeb], 0x2800),     // fldpi: top 5
+            (&[0xd9, 0xfb], 0x2800),     // fsincos pushes
+            (&[0xd9, 0xf3], 0x3800),     // fpatan pops
+        ] {
+            let (cpu, _) = run(&[&load[..], op, &status].concat(), |_| {});
+            assert_eq!(cpu.regs[EAX], want, "{op:02x?}");
+        }
+        // fcomip st, st(1)
+        let (cpu, _) = run(&[&load[..], &[0xdf, 0xf1]].concat(), |c| c.zf = true);
+        assert!(cpu.cf && !cpu.zf && !cpu.pf);
+        assert_eq!((cpu.fpu_top, cpu.fpu_get(0).v), (7, 1.0));
+        for (carry, want) in [(true, 1.0), (false, 0.0)] {
+            // fcmovb st, st(1)
+            let (cpu, _) = run(&[&load[..], &[0xda, 0xc1]].concat(), |c| c.cf = carry);
+            assert_eq!((cpu.fpu_top, cpu.fpu_get(0).v), (6, want));
+        }
+        // fldpi ; fisttp dword [esp] ; pop eax
+        let (cpu, _) = run(&[0xd9, 0xeb, 0xdb, 0x0c, 0x24, 0x58], |_| {});
+        assert_eq!((cpu.regs[EAX], cpu.fpu_top), (3, 0));
+    }
+
+    #[test]
+    fn a_result_an_f64_does_not_hold_is_marked() {
+        // push 3 ; fild [esp] ; fld1 ; then ST(0) op ST(1)
+        let load = [0x6a, 3, 0xdb, 0x04, 0x24, 0xd9, 0xe8];
+        let marked = |op: &[u8]| run(&[&load[..], op].concat(), |_| {}).0.fpu_approximated;
+        assert!(!marked(&[0xd8, 0xc1]), "1 + 3");
+        assert!(!marked(&[0xd8, 0xf9]), "3 / 1");
+        assert!(marked(&[0xd8, 0xf1]), "1 / 3");
+        // With 53 bits of precision the f64 is what the processor gives.
+        let (cpu, _) = run(&[&load[..], &[0xd8, 0xf1]].concat(), |c| c.fpu_cw = 0x27f);
+        assert!(!cpu.fpu_approximated);
+    }
+
+    #[test]
+    fn a_value_moved_through_the_x87_stack_keeps_its_bits() {
+        let moved = |code: &[u8], from: &[u8]| {
+            let mut mem = Mem::new(16);
+            mem.map(0x1000, 0x2000).unwrap();
+            mem.write_bytes(0x1000, code).unwrap();
+            mem.write_bytes(0x2000, from).unwrap();
+            let mut cpu = Cpu::new();
+            cpu.eip = 0x1000;
+            cpu.regs[ESI] = 0x2000;
+            cpu.regs[EDI] = 0x2100;
+            while cpu.eip < 0x1000 + code.len() as u32 {
+                cpu.step(&mut mem).unwrap();
+            }
+            (mem.snapshot(0x2100, 10), cpu.fpu_approximated)
+        };
+        let v = [1, 2, 3, 4, 5, 6, 7, 0xf8, 0x33, 0xc0];
+        // fild qword [esi] ; fistp qword [edi]
+        let (got, approximated) = moved(&[0xdf, 0x2e, 0xdf, 0x3f], &v);
+        assert_eq!((&got[..8], approximated), (&v[..8], false));
+        // fld tbyte [esi] ; fstp tbyte [edi]
+        let (got, approximated) = moved(&[0xdb, 0x2e, 0xdb, 0x3f], &v);
+        assert_eq!((&got[..], approximated), (&v[..], false));
+        // Computing with it is not exact, and says so: fild ; fchs ; fistp.
+        assert!(moved(&[0xdf, 0x2e, 0xd9, 0xe0, 0xdf, 0x3f], &v).1);
+
+        // fld qword [esi] ; fistp dword [edi]: to nearest, ties to even.
+        for (from, want) in [(2.5, 2), (3.5, 4), (-1.2, -1), (1e10, i32::MIN)] {
+            let (got, _) = moved(&[0xdd, 0x06, 0xdb, 0x1f], &f64::to_le_bytes(from));
+            assert_eq!(got[..4], i32::to_le_bytes(want), "{from}");
+        }
+    }
+
+    #[test]
+    fn an_f64_and_its_80_bit_form_are_the_same_value() {
+        assert_eq!(extended(1.0), (1 << 63, 0x3fff));
+        assert_eq!(extended(-2.0), (1 << 63, 0xc000));
+        assert_eq!(extended(f64::INFINITY), (1 << 63, 0x7fff));
+        for v in [
+            0.0,
+            -0.0,
+            1.0,
+            8.0f64.next_down(),
+            1e300,
+            -3.7e-300,
+            f64::MIN_POSITIVE,
+            5e-324,
+            f64::MAX,
+            f64::NEG_INFINITY,
+        ] {
+            let (signif, se) = extended(v);
+            assert_eq!(from_extended(signif, se).to_bits(), v.to_bits(), "{v:e}");
+        }
     }
 
     #[test]

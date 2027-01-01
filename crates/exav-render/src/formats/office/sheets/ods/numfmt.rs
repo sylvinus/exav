@@ -301,45 +301,64 @@ fn section(st: &Node) -> String {
 
 /// Every data style of a document, by name, as a format code.
 pub fn collect(roots: &[&Node]) -> HashMap<String, String> {
-    let mut raw: HashMap<String, &Node> = HashMap::new();
+    let mut raw: HashMap<&str, DataStyle> = HashMap::new();
     for r in roots {
         for n in r.nodes() {
             if n.name.starts_with("number:")
                 && n.name.ends_with("-style")
                 && let Some(name) = n.attr("style:name")
             {
-                raw.insert(name.to_string(), n);
+                raw.insert(name, DataStyle::of(n));
             }
         }
     }
     raw.iter()
-        .map(|(name, n)| (name.clone(), code(n, &raw, 0)))
+        .map(|(name, s)| (name.to_string(), code(s, &raw, 0)))
         .collect()
 }
 
-fn code(n: &Node, raw: &HashMap<String, &Node>, depth: u32) -> String {
-    let own = section(n);
-    let own = if own.is_empty() {
-        "General".to_string()
-    } else {
-        own
-    };
-    let maps: Vec<(&str, &str)> = n
-        .all("style:map")
-        .filter_map(|m| {
-            Some((
-                m.attr("style:condition")?,
-                m.attr("style:apply-style-name")?,
-            ))
-        })
-        .collect();
-    if maps.is_empty() || depth > 3 {
+/// The most characters of a format code Excel reads.
+const MAX_CODE: usize = 255;
+
+/// A data style's own section, read once however many styles map to it, and
+/// its first maps (condition, style).
+struct DataStyle<'a> {
+    own: String,
+    maps: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> DataStyle<'a> {
+    fn of(n: &'a Node) -> DataStyle<'a> {
+        let own = section(n);
+        DataStyle {
+            own: if own.is_empty() || own.chars().count() > MAX_CODE {
+                "General".to_string()
+            } else {
+                own
+            },
+            maps: n
+                .all("style:map")
+                .filter_map(|m| {
+                    Some((
+                        m.attr("style:condition")?,
+                        m.attr("style:apply-style-name")?,
+                    ))
+                })
+                .take(3)
+                .collect(),
+        }
+    }
+}
+
+fn code(s: &DataStyle, raw: &HashMap<&str, DataStyle>, depth: u32) -> String {
+    let own = s.own.clone();
+    if s.maps.is_empty() || depth > 3 {
         return own;
     }
     // Maps on the sign are Excel's positive, negative and zero sections;
     // other conditions keep their brackets.
     let (mut pos, mut neg, mut zero, mut custom) = (None, None, None, vec![]);
-    for (cond, target) in maps.iter().take(3) {
+    for (cond, target) in s.maps.iter().filter(|m| m.0.len() <= MAX_CODE) {
         let Some(t) = raw.get(*target) else { continue };
         let c = code(t, raw, depth + 1);
         match cond.replace("value()", "").replace(' ', "").as_str() {
@@ -367,7 +386,11 @@ fn code(n: &Node, raw: &HashMap<String, &Node>, depth: u32) -> String {
         parts.extend(custom);
         parts.push(own);
     }
-    parts.join(";")
+    let all = parts.join(";");
+    if all.chars().count() > MAX_CODE {
+        return s.own.clone();
+    }
+    all
 }
 
 #[cfg(test)]
@@ -406,5 +429,28 @@ mod tests {
             ),
             "0.0%"
         );
+    }
+
+    /// Excel reads a format code of 255 characters at most.
+    #[test]
+    fn a_code_too_long_for_excel_is_left_out() {
+        let text = |n: usize| format!("<number:text>{}</number:text>", "x".repeat(n));
+        let own = |n: usize| {
+            format!(
+                r#"<number:text-style style:name="N1">{}<number:text-content/></number:text-style>"#,
+                text(n)
+            )
+        };
+        assert_eq!(fmt(&own(252)), format!("\"{}\"@", "x".repeat(252)));
+        assert_eq!(fmt(&own(253)), "General");
+        // The section of another style that makes it too long.
+        let mapped = |n: usize| {
+            format!(
+                r#"<number:number-style style:name="P">{}</number:number-style><number:number-style style:name="N1"><number:number number:decimal-places="1"/><style:map style:condition="value()&lt;0" style:apply-style-name="P"/></number:number-style>"#,
+                text(n)
+            )
+        };
+        assert_eq!(fmt(&mapped(3)), "0.0;\"xxx\"");
+        assert_eq!(fmt(&mapped(250)), "0.0");
     }
 }

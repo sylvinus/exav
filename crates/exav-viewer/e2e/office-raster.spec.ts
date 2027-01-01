@@ -1,7 +1,7 @@
 // Pictures of Word, PowerPoint, Excel, CSV and video (`controllers.pictures`)
-// and the viewport store: drawn again from the document's data by a second
-// copy of it, at the size and region asked, whatever the viewer shows. In the
-// page (`mode=page`), the converted formats too, and the sandboxed frame.
+// and the viewport store: drawn from the document at the size and region
+// asked, whatever the viewer shows. In the page (`mode=page`), the converted
+// formats too, and the sandboxed frame.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,8 +146,8 @@ async function openFixture(page: Page, dir: string, name: string): Promise<void>
 const pages = (page: Page, where: Where = "exavDemo") => expect.poll(() => controllers<number>(page, `(c) => c.pictures.get().count`, where), { timeout: 30_000 });
 
 /** The box of the first page's canvas on screen, once it is drawn. */
-const docCanvas = (page: Page) => page.locator(".demo-frame .exav-viewer-office-docx canvas").first();
-const sheetCanvas = (page: Page) => page.locator(".demo-frame .exav-viewer-office-canvas").first();
+const docCanvas = (page: Page) => page.locator(".demo-frame .exav-viewer-pdf-page canvas").first();
+const sheetCanvas = (page: Page) => page.locator(".demo-frame .exav-viewer-sheet-cells");
 
 test.describe("a Word document", () => {
   test("is drawn whole at the width asked, on white, with its heading at the top left", async ({ page }) => {
@@ -208,13 +208,14 @@ test.describe("a Word document", () => {
     await expect.poll(() => viewport(page)).not.toBeNull();
     expect((await viewport(page))!.page).toBe(1);
     // Scroll down so the second page takes over.
-    await page.locator(".demo-frame .exav-viewer-office-docx > div > div").first().evaluate((el) => {
+    await page.locator(".demo-frame .exav-viewer-pdf-scroller").evaluate((el) => {
       el.scrollTop = el.scrollHeight - el.clientHeight;
     });
     await expect.poll(async () => (await viewport(page))?.page).toBe(2);
     const v = (await viewport(page))!;
     expect(v.space).toBe("page");
-    expect(v.region.y).toBeLessThan(0.5);
+    // Its lower part; how much depends on the height of the browser's own font.
+    expect(v.region.y).toBeLessThan(0.6);
     const current = await raster(page, 2, { width: 300, region: "current" });
     expect(current.info.region!.y).toBeCloseTo(v.region.y, 1);
     expect(current.info.page).toBe(2);
@@ -222,11 +223,11 @@ test.describe("a Word document", () => {
     expect(await refused(page, 1, { width: 300, region: "current" })).toBe("invalid");
   });
 
-  test("a transparent background is not drawn, and a too small region is refused before drawing", async ({ page }) => {
+  test("a transparent background and a picture too large are refused, a small region is drawn", async ({ page }) => {
     await open(page, "notes.docx");
     await pages(page).toBe(2);
     expect(await refused(page, 1, { width: 100, background: "transparent" })).toBe("unsupported");
-    expect(await refused(page, 1, { width: 400, region: { x: 0, y: 0, width: 0.01, height: 0.01 } })).toBe("too-large");
+    expect(await refused(page, 1, { width: 400, region: { x: 0, y: 0, width: 0.01, height: 0.01 } })).toBe("none");
     expect(await refused(page, 1, { width: 20000 })).toBe("too-large");
     expect(await refused(page, 3, { width: 100 })).toBe("invalid");
     expect(await refused(page, 1, { width: 100, background: "url(x)" })).toBe("invalid");
@@ -277,7 +278,7 @@ test.describe("a PowerPoint deck", () => {
   test("the whole slide at the on-screen size is what the viewer shows, and the viewport is the slide", async ({ page }) => {
     await open(page, "visit.pptx");
     await pages(page).toBe(2);
-    const canvas = page.locator(".demo-frame .exav-viewer-office-stage canvas");
+    const canvas = page.locator(".demo-frame .exav-viewer-slides-slide canvas");
     await expect.poll(() => canvas.evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThan(300);
     await page.waitForTimeout(500);
     const box = (await canvas.boundingBox())!;
@@ -334,7 +335,7 @@ test.describe("a spreadsheet", () => {
     expect([small.width, small.height]).toEqual([116, 20]);
     expect(ink(small)).toBeGreaterThan(10);
     expect(await refused(page, 1, { width: 100, background: "transparent" })).toBe("unsupported");
-    expect(await refused(page, 1, { width: 464, region: { x: 0, y: 0, width: 1e-6, height: 1e-6 } })).toBe("too-large");
+    expect(await refused(page, 1, { width: 20000, height: 20000 })).toBe("too-large");
     expect(await refused(page, 3, { width: 100 })).toBe("invalid");
   });
 
@@ -344,8 +345,8 @@ test.describe("a spreadsheet", () => {
     const canvas = sheetCanvas(page);
     await page.waitForTimeout(800);
     const box = (await canvas.boundingBox())!;
-    // A1:D4 starts under the 50 x 22 headers.
-    const screen = await shot(page, { x: box.x + 50, y: box.y + 22, width: 464, height: 80 });
+    // A1:D4 starts under the 46 x 22 headers.
+    const screen = await shot(page, { x: box.x + 46, y: box.y + 22, width: 464, height: 80 });
     const p = await raster(page, 1, { width: 464 });
     expect(close(screen, p)).toBeLessThan(6);
   });
@@ -363,8 +364,8 @@ test.describe("a spreadsheet", () => {
     const v = (await viewport(page))!;
     const canvas = sheetCanvas(page);
     const box = (await canvas.boundingBox())!;
-    // Cells show from under the headers (200 x 88 at 4x) to the canvas edge.
-    const clip = { x: box.x + 200, y: box.y + 88, width: Math.round(box.width - 200), height: Math.round(Math.min(box.height - 88, 80 * 4)) };
+    // Cells show from under the headers (184 x 88 at 4x) to the canvas edge.
+    const clip = { x: box.x + 184, y: box.y + 88, width: Math.round(box.width - 184), height: Math.round(Math.min(box.height - 88, 80 * 4)) };
     const screen = await shot(page, clip);
     const current = await raster(page, 1, { width: clip.width, height: clip.height, region: "current" });
     expect(current.info.region!.x).toBeCloseTo(v.region.x, 2);
@@ -379,11 +380,11 @@ test.describe("a CSV", () => {
     await pages(page).toBe(1);
     await page.waitForTimeout(800);
     const box = (await sheetCanvas(page).boundingBox())!;
-    // Four rows of 20 under the 50 x 22 headers, and four columns as wide as
+    // Four rows of 20 under the 46 x 22 headers, and four columns as wide as
     // the machine's font makes them (59 in one, 67 in another).
     const shape = await raster(page, 1, { width: 1000 });
     const width = Math.round((shape.width / shape.height) * 80);
-    const screen = await shot(page, { x: box.x + 50, y: box.y + 22, width, height: 80 });
+    const screen = await shot(page, { x: box.x + 46, y: box.y + 22, width, height: 80 });
     const p = await raster(page, 1, { width });
     expect([p.width, p.height]).toEqual([width, 80]);
     expect(close(screen, p)).toBeLessThan(6);

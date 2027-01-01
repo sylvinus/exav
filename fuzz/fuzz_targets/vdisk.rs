@@ -1,10 +1,10 @@
 #![no_main]
 //! Virtual disks and the filesystems read in place, on hostile bytes: QCOW2,
-//! VMDK, VHD and VHDX through their tables and compressed units, and NTFS, FAT,
-//! HFS+ and APFS (in a DMG) and partition tables through the volume walker. The
-//! budgets are small, so an
-//! image of more than a few KiB declares a disk over the buffer limit and is
-//! walked in place rather than read into one member.
+//! VMDK, VHD, VHDX, VDI and Android sparse images through their tables and
+//! compressed units, and NTFS, FAT, HFS+ and APFS (in a DMG) and partition tables
+//! through the volume walker. The budgets are small, so an image of more than a
+//! few KiB declares a disk over the buffer limit and is walked in place rather
+//! than read into one member.
 //!
 //! The first byte picks the format (above the list: all of them); the rest is the
 //! image. Each is walked twice, from memory and through a block cache of tiny
@@ -14,6 +14,7 @@
 //!
 //! Seeds: `scripts/fuzz-seeds.sh` (`fuzz/seeds/vdisk`, and the disk fixtures of
 //! at most 64 KiB).
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::extreme;
 use exav_unpack::source::BlockCache;
 use exav_unpack::{Budget, ByteSource, Format, LimitHit, Limits, Member, walk};
@@ -28,7 +29,7 @@ libfuzzer_sys::fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, see
     }
 });
 
-const FORMATS: [Format; 8] = [
+const FORMATS: [Format; 10] = [
     Format::Qcow2,
     Format::Vmdk,
     Format::Vhd,
@@ -37,6 +38,8 @@ const FORMATS: [Format; 8] = [
     Format::Fat,
     Format::Partition,
     Format::Dmg,
+    Format::Vdi,
+    Format::AndroidSparse,
 ];
 
 const BUFFER: u64 = 64 * 1024;
@@ -99,7 +102,14 @@ fn found(fmt: Format, src: &dyn ByteSource) -> Found {
     (out, end.map(|_| ()))
 }
 
-fuzz_target!(|data: &[u8]| {
+/// The limits above allow a few MiB, for up to 400 members, walked twice; the
+/// rest is the windows and tables of the decoders, an XZ dictionary of up to
+/// 64 MiB among them.
+const HELD: usize = 96 << 20;
+
+fuzz_target!(|data: &[u8]| bounded(HELD, || run(data)));
+
+fn run(data: &[u8]) {
     let Some((&pick, image)) = data.split_first() else {
         return;
     };
@@ -124,4 +134,4 @@ fuzz_target!(|data: &[u8]| {
             "{fmt:?}: the cache changed how the walk ended"
         );
     }
-});
+}

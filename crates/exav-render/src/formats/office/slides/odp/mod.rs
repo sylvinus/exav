@@ -9,7 +9,7 @@ mod text;
 
 use crate::formats::office::common::base64;
 use crate::formats::office::common::xml::{self, Node};
-use crate::formats::office::slides::cost::text_bytes;
+use crate::formats::office::slides::cost::geometry_bytes;
 use crate::formats::office::slides::error::{Error, Result};
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
@@ -330,10 +330,15 @@ impl<'d> Reader<'d> {
             .child("office:body")
             .and_then(|b| b.child(self.kind.body()))
             .ok_or_else(|| Error::NotFormat(format!("no {} body", self.kind.body())))?;
-        let masters: Vec<&Node> = self
+        let mut masters: Vec<&Node> = self
             .masters_node()
-            .map(|m| m.all("style:master-page").take(1024).collect())
+            .map(|m| m.all("style:master-page").collect())
             .unwrap_or_default();
+        // Each makes a master and a layout, whether a page uses it or not.
+        if masters.len() > 1024 {
+            budget.cut("master pages past the first 1024");
+            masters.truncate(1024);
+        }
         let pages: Vec<&Node> = pres.all("draw:page").collect();
         let (w, h) = match self.kind {
             // Slide size from the first master's page layout; without one,
@@ -400,19 +405,23 @@ impl<'d> Reader<'d> {
                 .or(masters.first().copied());
             let slide = self.slide(page, i + 1, mi, mnode, &decls, budget)?;
             self.p.slides.push(slide);
-            budget.alloc(std::mem::take(&mut self.media_bytes))?;
+            self.charge(budget)?;
         }
         if let Some(e) = self.failed.take() {
             return Err(e);
         }
-        budget.alloc(self.media_bytes)?;
-        self.charge_styles(budget)?;
+        self.charge(budget)?;
         Ok(self.p)
     }
 
-    /// Charges the memory the resolved styles took to the budget.
-    fn charge_styles(&self, budget: &mut Budget) -> Result<()> {
-        budget.alloc(self.master.take_charge() + self.body.take_charge())
+    /// Charges the memory the resolved styles and the pictures took to the
+    /// budget.
+    fn charge(&mut self, budget: &mut Budget) -> Result<()> {
+        budget.alloc(
+            self.master.take_charge()
+                + self.body.take_charge()
+                + std::mem::take(&mut self.media_bytes),
+        )
     }
 
     /// The size of the page a master page's layout gives, a side it leaves
@@ -592,10 +601,9 @@ impl<'d> Reader<'d> {
         })
     }
 
-    /// The bytes of a picture by its href, once, as a media index. Their
-    /// memory is charged when the reading ends.
-    /// A picture by its package path, or "data:" and its base64 text (a
-    /// flat file's inline picture).
+    /// The media index of a picture by its package path, or "data:" and its
+    /// base64 text (a flat file's inline picture). Its memory is counted in
+    /// `media_bytes`.
     fn image(&mut self, href: &str) -> Option<usize> {
         if let Some(b64) = href.strip_prefix("data:") {
             let d = base64::decode(b64, INLINE_PICTURE_MAX)?;
@@ -948,8 +956,7 @@ impl<'d> Reader<'d> {
         }
         let list = pres_style
             .and_then(|s| st.list_of("presentation", Some(s)))
-            .or_else(|| st.list_of("graphic", n.attr("draw:style-name")))
-            .cloned();
+            .or_else(|| st.list_of("graphic", n.attr("draw:style-name")));
         let levels = |lv: usize| -> Option<Rc<Props>> {
             let b = outline_base.as_ref()?;
             (lv > 1).then(|| st.chain("presentation", Some(&format!("{b}-outline{lv}"))))
@@ -958,7 +965,7 @@ impl<'d> Reader<'d> {
             styles: st,
             base: props,
             levels: &levels,
-            list: list.as_ref(),
+            list,
             slide_number: ctx.number,
             footer: &ctx.footer,
             date: &ctx.date,
@@ -972,9 +979,15 @@ impl<'d> Reader<'d> {
                 _ => ctx.auto_color,
             },
             pictures: vec![],
+            level_pictures: HashMap::new(),
+            budget,
+            refused: None,
         };
         let mut paras = text::paragraphs(n, &mut tctx);
-        let pictures = std::mem::take(&mut tctx.pictures);
+        if let Some(e) = tctx.refused {
+            return Err(e);
+        }
+        let pictures = tctx.pictures;
         if !pictures.is_empty() {
             // Picture bullets name their picture by its place in the list;
             // one that cannot be read is a round bullet.
@@ -1003,13 +1016,11 @@ impl<'d> Reader<'d> {
                 p.props.align.get_or_insert("ctr");
             }
         }
-        let text = TextBody {
+        Ok(Some(TextBody {
             body: self.body_props(props, frame),
             paras,
             levels: ListStyle::default(),
-        };
-        budget.alloc(text_bytes(&text))?;
-        Ok(Some(text))
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1023,6 +1034,7 @@ impl<'d> Reader<'d> {
         depth: u32,
     ) -> Result<Option<Shape>> {
         if depth > 32 {
+            budget.cut_deep("groups of drawings", 32);
             return Ok(None);
         }
         let kind = n.name.as_str();
@@ -1051,7 +1063,7 @@ impl<'d> Reader<'d> {
             return Ok(None);
         }
         let (props, pres_style) = self.style_of(n, scope);
-        self.charge_styles(budget)?;
+        self.charge(budget)?;
         let mut xf = transform(n);
         let fill = self.fill(&props, GRAPHIC, scope);
         let line = self.line(&props, scope);
@@ -1089,6 +1101,10 @@ impl<'d> Reader<'d> {
                         )),
                         _ => None,
                     };
+                    // An object is read again for each frame that shows it.
+                    if obj.attr("xlink:href").is_some() {
+                        budget.alloc(content.as_ref().map_or(0, Vec::len) as u64)?;
+                    }
                     if let Some(xml) =
                         content.and_then(|c| crate::formats::office::sheets::odf_chart_part(&c))
                     {
@@ -1252,6 +1268,7 @@ impl<'d> Reader<'d> {
                 let Some(geom) = geom else {
                     return Ok(None);
                 };
+                budget.alloc(geometry_bytes(&geom))?;
                 let text = self.text(
                     n,
                     &props,
@@ -1495,11 +1512,10 @@ impl<'d> Reader<'d> {
                 .attr("table:number-columns-repeated")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(1)
-                .min(1000);
-            for _ in 0..rep {
-                cols.push(w);
-            }
+                .min(1000 - cols.len());
+            cols.extend(std::iter::repeat_n(w, rep));
         }
+        budget.alloc((cols.len() * size_of::<Cell>()) as u64)?;
         let rows_nodes: Vec<&Node> = t
             .nodes()
             .flat_map(|n| {
@@ -1560,7 +1576,7 @@ impl<'d> Reader<'d> {
         };
         let mut rows = vec![];
         for (ri, r) in rows_nodes.into_iter().enumerate() {
-            self.charge_styles(budget)?;
+            self.charge(budget)?;
             let ncols = r
                 .nodes()
                 .filter(|c| c.name == "table:table-cell" || c.name == "table:covered-table-cell")
@@ -1697,10 +1713,10 @@ impl<'d> Reader<'d> {
 fn angle_deg(s: &str) -> f64 {
     let s = s.trim();
     let v = |t: &str| t.trim().parse::<f64>().unwrap_or(0.0);
-    if let Some(r) = s.strip_suffix("rad") {
-        v(r).to_degrees()
-    } else if let Some(g) = s.strip_suffix("grad") {
+    if let Some(g) = s.strip_suffix("grad") {
         v(g) * 0.9
+    } else if let Some(r) = s.strip_suffix("rad") {
+        v(r).to_degrees()
     } else {
         v(s.trim_end_matches("deg"))
     }
@@ -1944,6 +1960,15 @@ fn bounds(shapes: &[Shape]) -> Xfrm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn angles_in_their_units() {
+        assert_eq!(angle_deg("90"), 90.0);
+        assert_eq!(angle_deg("90deg"), 90.0);
+        assert_eq!(angle_deg("100grad"), 90.0);
+        assert!((angle_deg("1.5707963267949rad") - 90.0).abs() < 1e-6);
+        assert_eq!(angle_tenths("450"), 45.0);
+    }
 
     #[test]
     fn rotation_transform_to_box_and_angle() {

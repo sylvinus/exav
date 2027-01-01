@@ -1,0 +1,31 @@
+{
+  "name": "@exav/fonts-cjk",
+  "version": "0.1.0",
+  "description": "Free Chinese, Japanese and Korean fonts, to draw the documents that do not hold their fonts.",
+  "license": "OFL-1.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sylvinus/exav.git",
+    "directory": "packages/fonts-cjk"
+  },
+  "homepage": "https://exav.org/viewer/",
+  "author": "Sylvain Zimmer",
+  "keywords": [
+    "fonts",
+    "cjk",
+    "noto",
+    "pdf",
+    "woff2"
+  ],
+  "exports": {
+    "./fonts.json": "./fonts.json",
+    "./*.woff2": "./*.woff2"
+  },
+  "files": [
+    "fonts.json",
+    "*.woff2"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

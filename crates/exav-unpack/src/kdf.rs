@@ -27,6 +27,11 @@ const ROUNDS_PER_UNIT: u64 = 16;
 /// Cost of one RAR 3 derivation: 2^18 SHA-1 rounds.
 pub(crate) const RAR3_COST: u64 = (1 << 18) / ROUNDS_PER_UNIT;
 
+/// Cost of one ARJ GOST40 key setup: 8192 blocks of 32 rounds, a block taken
+/// as one unit.
+#[cfg(feature = "arj")]
+pub(crate) const GOST40_COST: u64 = 8192;
+
 /// The least a derivation is charged, so that many with a tiny count still
 /// add up.
 const MIN_CHARGE: u64 = 256;
@@ -104,6 +109,13 @@ impl Kdf {
     /// Charges one RAR 3 derivation; false when the scan has spent its share.
     pub(crate) fn charge_rar3(&self) -> bool {
         self.spend(RAR3_COST)
+    }
+
+    /// Charges one ARJ GOST40 key setup; false when the scan has spent its
+    /// share.
+    #[cfg(feature = "arj")]
+    pub(crate) fn charge_gost40(&self) -> bool {
+        self.spend(GOST40_COST)
     }
 
     /// The 7z key for a password, a salt and a count, made by `derive` (which is

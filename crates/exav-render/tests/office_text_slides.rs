@@ -274,6 +274,20 @@ fn text_a_master_draws_on_every_slide_is_read_apart_from_the_placeholders() {
 }
 
 #[test]
+fn paragraphs_past_the_bound_are_said() {
+    let body = rect("<text:p>one</text:p><text:p>two</text:p><text:p>three</text:p>");
+    let doc = fodp(&format!(r#"<draw:page draw:name="p">{body}</draw:page>"#));
+    assert!(of(&doc).text.contains("three") && !of(&doc).truncated);
+    let limits = Limits::default().with_max_items(2);
+    let t = text(&doc, Format::Fodp, &limits, 1 << 20).unwrap();
+    assert!(t.text.contains("two") && !t.text.contains("three"), "{t:?}");
+    let what = "paragraphs of a text past the first 2";
+    assert!(t.truncated && t.cut.as_deref().unwrap().contains(what));
+    let c = convert(&doc, Format::Fodp, &limits).unwrap();
+    assert!(c.warnings[0].contains(what), "{:?}", c.warnings);
+}
+
+#[test]
 fn the_cap_cuts_the_text_and_says_so() {
     let pages = format!(
         "<draw:page>{}</draw:page>",

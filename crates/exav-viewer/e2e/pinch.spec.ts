@@ -6,7 +6,8 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { decodePng, find } from "./pixels.js";
-import { openSample } from "./samples.js";
+import { laidOut, openSample } from "./samples.js";
+import { skipWithoutWebGL } from "./webgl.js";
 
 test.use({ hasTouch: true });
 
@@ -16,10 +17,22 @@ const RULE: Test = (r, g, b) => r < 90 && g > 80 && g < 130 && b > 180;
 const COLUMN: Test = (r, g, b) => r < 160 && g < 160 && b < 160;
 
 async function open(page: Page, name: string) {
+  await skipWithoutWebGL(page, name);
   // The engines in the page, whose elements the tests read.
   await openSample(page, name, { mode: "page" });
-  await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+  await laidOut(page, name);
   await page.waitForTimeout(500);
+}
+
+/**
+ * Stops the page's clock: its timers and animation frames then come when the
+ * test advances it, however slow the machine is.
+ */
+async function stopClock(page: Page) {
+  await page.clock.install();
+  await page.clock.pauseAt(Date.now() + 60_000);
+  // What was asked for before is drawn.
+  await page.clock.runFor(1000);
 }
 
 /**
@@ -174,6 +187,25 @@ test("a pinch on a PDF zooms about the fingers", async ({ page }) => {
   await zoomsAbout(page, page.locator(".demo-frame .exav-viewer-surface"), RULE, 30, false);
 });
 
+test("a pinch on a sheet zooms about the fingers, and a tap takes a cell", async ({ page }) => {
+  await open(page, "quote.xlsx");
+  const grid = page.locator(".demo-frame .exav-viewer-sheet-scroller");
+  const said = page.locator(".demo-frame .exav-viewer-sheet-said");
+  // The page has settled.
+  await expect(said).toHaveText(/^A1/);
+  await page.evaluate(() => document.fonts.ready);
+  const box = (await grid.boundingBox())!;
+  const width = () => page.locator(".demo-frame .exav-viewer-sheet-spacer").evaluate((e) => e.getBoundingClientRect().width);
+  const before = await width();
+  await pinch(page, box.x + 300, box.y + 200, 60, 120);
+  await expect.poll(async () => (await width()) / before).toBeCloseTo(2, 1);
+  expect(await grid.evaluate((e) => [e.scrollLeft, e.scrollTop].map(Math.round))).toEqual([300, 200]);
+  // Neither finger's lift is a tap.
+  await expect(said).not.toHaveText(/^[B-Z]/);
+  await page.touchscreen.tap(box.x + 92 + 352 - 300 + 20, box.y + 100);
+  await expect(said).toHaveText(/^B/);
+});
+
 test("a pinch on a drawing zooms about the fingers", async ({ page }) => {
   await open(page, "plan.dwg");
   // The column alone: the walls' antialiased edges are as grey as it is.
@@ -190,56 +222,61 @@ test("a pinch on a drawing zooms about the fingers", async ({ page }) => {
 // scaled where it is (a CSS transform), and a sharp frame follows the pause.
 test("a ctrl and wheel zoom on a drawing scales the canvas, and draws sharp once it pauses", async ({ page }) => {
   await open(page, "plan.dwg");
-  const result = await page.evaluate(async () => {
-    const canvas = document.querySelector<HTMLCanvasElement>(".demo-frame .exav-viewer-cad-canvas")!;
-    const gl = canvas.getContext("webgl2")!;
+  await stopClock(page);
+  const canvas = page.locator(".demo-frame .exav-viewer-cad-canvas");
+  await canvas.evaluate((el: HTMLCanvasElement) => {
+    const gl = el.getContext("webgl2")!;
     // A frame clears colour and depth together; nothing else here does.
-    let frames = 0;
+    const w = window as unknown as { frames: number };
+    w.frames = 0;
     const clear = gl.clear.bind(gl);
     gl.clear = (mask: number) => {
-      if (mask & gl.DEPTH_BUFFER_BIT) frames++;
+      if (mask & gl.DEPTH_BUFFER_BIT) w.frames++;
       clear(mask);
     };
-    const at = canvas.getBoundingClientRect();
-    const init = { deltaY: -3, ctrlKey: true, clientX: at.left + at.width / 2, clientY: at.top + at.height / 2, bubbles: true, cancelable: true };
-    // A third of a second of events, a frame apart: short of the pause after which a sharp frame is drawn anyway.
-    for (let i = 0; i < 20; i++) {
-      canvas.dispatchEvent(new WheelEvent("wheel", init));
-      await new Promise((r) => setTimeout(r, 17));
-    }
-    const during = { frames, transform: canvas.style.transform };
-    await new Promise((r) => setTimeout(r, 500));
-    return { during, after: { frames, transform: canvas.style.transform } };
   });
+  const look = () => canvas.evaluate((el: HTMLCanvasElement) => ({ frames: (window as unknown as { frames: number }).frames, transform: el.style.transform }));
+  // A third of a second of events, a frame apart: short of the time after which a sharp frame is drawn anyway.
+  for (let i = 0; i < 20; i++) {
+    await canvas.evaluate((el) => {
+      const at = el.parentElement!.getBoundingClientRect();
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -3, ctrlKey: true, clientX: at.left + at.width / 2, clientY: at.top + at.height / 2, bubbles: true, cancelable: true }));
+    });
+    await page.clock.runFor(17);
+  }
   // Not a frame per event, but the canvas moved to where the camera is.
-  expect(result.during.frames).toBeLessThanOrEqual(2);
-  expect(result.during.transform).toMatch(/^translate\(.*\) scale\(1\.[0-9]+\)$/);
+  const during = await look();
+  expect(during.frames).toBe(0);
+  expect(during.transform).toMatch(/^translate\(.*\) scale\(1\.[0-9]+\)$/);
   // Then one sharp frame, and the canvas as drawn.
-  expect(result.after.frames - result.during.frames).toBeGreaterThanOrEqual(1);
-  expect(result.after.frames - result.during.frames).toBeLessThanOrEqual(2);
-  expect(result.after.transform).toBe("");
+  await page.clock.runFor(500);
+  expect(await look()).toEqual({ frames: 1, transform: "" });
 });
 
 // Safari reports a trackpad pinch as gesture events, whose scale is the total
 // since the start, and may send ctrl+wheel events for the same pinch.
 test("Safari's gesture events zoom a drawing by their scale, once", async ({ page }) => {
   await open(page, "plan.dwg");
-  const scale = await page.evaluate(async () => {
-    const canvas = document.querySelector<HTMLCanvasElement>(".demo-frame .exav-viewer-cad-canvas")!;
-    const at = canvas.getBoundingClientRect();
-    const pos = { clientX: at.left + at.width / 2, clientY: at.top + at.height / 2, bubbles: true, cancelable: true };
-    const gesture = (type: string, scale: number) =>
-      canvas.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, clientX: pos.clientX, clientY: pos.clientY }));
-    gesture("gesturestart", 1);
-    for (let i = 1; i <= 10; i++) {
-      gesture("gesturechange", 1 + i * 0.1);
-      canvas.dispatchEvent(new WheelEvent("wheel", { ...pos, deltaY: -3, ctrlKey: true }));
-      await new Promise((r) => setTimeout(r, 17));
-    }
-    const k = /scale\(([0-9.]+)\)/.exec(canvas.style.transform)?.[1];
-    gesture("gestureend", 2);
-    return Number(k);
-  });
+  await stopClock(page);
+  const canvas = page.locator(".demo-frame .exav-viewer-cad-canvas");
+  /** One gesture event about the middle, and with `wheel` the ctrl+wheel one of the same pinch. */
+  const gesture = (type: string, scale: number, wheel = false) =>
+    canvas.evaluate(
+      (el, { type, scale, wheel }) => {
+        const at = el.parentElement!.getBoundingClientRect();
+        const pos = { clientX: at.left + at.width / 2, clientY: at.top + at.height / 2 };
+        el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, ...pos }));
+        if (wheel) el.dispatchEvent(new WheelEvent("wheel", { ...pos, deltaY: -3, ctrlKey: true, bubbles: true, cancelable: true }));
+      },
+      { type, scale, wheel },
+    );
+  await gesture("gesturestart", 1);
+  for (let i = 1; i <= 10; i++) {
+    await gesture("gesturechange", 1 + i * 0.1, true);
+    await page.clock.runFor(17);
+  }
+  const scale = Number(/scale\(([0-9.]+)\)/.exec(await canvas.evaluate((el: HTMLElement) => el.style.transform))?.[1]);
+  await gesture("gestureend", 2);
   expect(scale).toBeGreaterThan(1.9);
   expect(scale).toBeLessThan(2.1);
 });

@@ -341,7 +341,7 @@ pub(crate) fn walk_regions(
         let (name, off, len) = match region {
             Region::Member(name, off, len) => (name, off, len),
             // A part of the table that was not walked arrives as it always did.
-            Region::Unwalked(..) => {
+            Region::Unwalked(..) | Region::Elsewhere(_) => {
                 if let Some(t) =
                     crate::stream::stream_stored(disk, budget, &mut *visit, vec![region])?
                 {
@@ -401,7 +401,7 @@ fn boot_area(
         .iter()
         .filter_map(|r| match r {
             Region::Member(_, off, _) => Some(off.saturating_sub(base)),
-            Region::Unwalked(..) => None,
+            Region::Unwalked(..) | Region::Elsewhere(_) => None,
         })
         .min();
     let cap = budget.limits().max_buffer_bytes;
@@ -455,6 +455,7 @@ fn nested_table(
                         Region::Member(format!("{name}/{n}"), off.saturating_add(o), l)
                     }
                     Region::Unwalked(n, why) => Region::Unwalked(format!("{name}/{n}"), why),
+                    Region::Elsewhere(n) => Region::Elsewhere(format!("{name}/{n}")),
                 })
                 .collect(),
         ))

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
-use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use super::vdisk::Health;
@@ -485,7 +484,7 @@ fn copy_back(out: &mut Vec<u8>, offset: usize, len: usize) {
 }
 
 fn parse_plist(xml: &str) -> Result<Vec<Partition>, LimitHit> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = crate::xml::reader(xml.as_bytes());
     reader.config_mut().trim_text(true);
 
     let mut in_blkx = false;
@@ -505,8 +504,7 @@ fn parse_plist(xml: &str) -> Result<Vec<Partition>, LimitHit> {
                 _ => {}
             },
             Ok(Event::Text(e)) => {
-                // `xml10_content()` decodes and unescapes XML 1.0 entities.
-                let text = e.xml10_content();
+                let text = crate::xml::text(&e);
                 let trimmed = text.trim();
                 if e.is_empty() || trimmed.is_empty() {
                     continue;

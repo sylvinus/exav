@@ -25,6 +25,9 @@ pub(crate) struct CompiledRule {
     pub name: String,
     pub private: bool,
     pub global: bool,
+    /// Which source it was compiled from: what a `global` rule applies to.
+    /// The rules of one source follow each other.
+    pub source: u32,
     pub pattern_ids: Vec<usize>,
     pub meta: Vec<(String, String)>,
     pub cond: Cond,
@@ -212,8 +215,7 @@ impl<'r> Scanner<'r> {
         self
     }
 
-    /// Scans `data`. Never fails in Phase A (kept `Result` for API parity with
-    /// yara-x).
+    /// Scans `data`. Never fails: a `Result` as yara-x returns one.
     pub fn scan<'d>(&mut self, data: &'d [u8]) -> Result<ScanResults<'r, 'd>> {
         Ok(self.scan_inner(data))
     }
@@ -388,8 +390,8 @@ impl<'r> Scanner<'r> {
                 self.carved,
                 pe_bytes,
             );
-            complete &= cut.is_none();
             module_cut = cut.and_then(|c| c.reason());
+            complete &= module_cut.is_none();
             modules
         }
         .with_whole(whole_facts);
@@ -400,48 +402,49 @@ impl<'r> Scanner<'r> {
         //    condition work one buffer can cost is bounded no matter how the
         //    ruleset is shaped.
         let steps = std::cell::Cell::new(whole.yara_steps.unwrap_or(u64::MAX));
+        let cut = std::cell::Cell::new(false);
         let mut results: Vec<bool> = Vec::with_capacity(rules.rules.len());
         // The rule whose evaluation took the budget to zero.
         let mut spent_by: Option<usize> = None;
-        for (i, rule) in rules.rules.iter().enumerate() {
-            let ctx = EvalCtx {
-                data,
-                matches: &matches,
-                rule_results: &results,
-                modules: &modules,
-                externals: &self.externals,
-                env: std::cell::RefCell::new(Vec::new()),
-                steps: &steps,
-            };
-            let r = rule.cond.eval_bool(&ctx);
-            results.push(r);
-            if spent_by.is_none() && steps.get() == 0 {
-                spent_by = Some(i);
+        for source in rules.rules.chunk_by(|a, b| a.source == b.source) {
+            let first = results.len();
+            for rule in source {
+                let ctx = EvalCtx {
+                    data,
+                    matches: &matches,
+                    rule_results: &results,
+                    modules: &modules,
+                    externals: &self.externals,
+                    env: std::cell::RefCell::new(Vec::new()),
+                    steps: &steps,
+                    cut: &cut,
+                };
+                let r = rule.cond.eval_bool(&ctx);
+                if spent_by.is_none() && steps.get() == 0 {
+                    spent_by = Some(results.len());
+                }
+                results.push(r && !cut.get());
+            }
+            // A `global` rule that is false leaves no rule of its source
+            // matching, for the rules of later sources that name one too.
+            if source
+                .iter()
+                .zip(&results[first..])
+                .any(|(r, &res)| r.global && !res)
+            {
+                results[first..].fill(false);
             }
         }
         let steps_exhausted = steps.get() == 0;
 
-        // 4. Global rules gate the whole set: if any global rule is false, no
-        //    rule matches.
-        let global_pass = rules
+        let matching: Vec<usize> = rules
             .rules
             .iter()
             .zip(&results)
-            .filter(|(r, _)| r.global)
-            .all(|(_, &res)| res);
-
-        let matching: Vec<usize> = if global_pass {
-            rules
-                .rules
-                .iter()
-                .zip(&results)
-                .enumerate()
-                .filter(|&(_, (r, &res))| res && !r.private)
-                .map(|(i, _)| i)
-                .collect()
-        } else {
-            Vec::new()
-        };
+            .enumerate()
+            .filter(|&(_, (r, &res))| res && !r.private)
+            .map(|(i, _)| i)
+            .collect();
 
         Evaluated {
             matches,
@@ -495,7 +498,7 @@ pub(crate) struct SourceResults<'r> {
     pub steps_exhausted: bool,
     /// The first rule after whose evaluation no steps were left.
     pub spent_by: Option<&'r str>,
-    /// As [`ScanResults::complete`], and the modules could parse the object.
+    /// As [`ScanResults::complete`], and `module_cut` is `None`.
     pub complete: bool,
     /// A search did not finish for want of bytes the object did not give, and
     /// no other field says why.
@@ -532,9 +535,9 @@ impl<'r, 'd> ScanResults<'r, 'd> {
 
     /// Whether the scan spent its whole condition-evaluation budget.
     ///
-    /// When this is true the results are a LOWER BOUND: the conditions cut short
-    /// evaluated to *undefined* and so did not match, and a rule that would have
-    /// matched given unlimited time may be missing. A loop with literal bounds
+    /// When this is true the results are a LOWER BOUND: a rule whose condition
+    /// was cut short does not match, and one that would have matched given
+    /// unlimited time may be missing. A loop with literal bounds
     /// needs hundreds of millions of iterations to reach the budget; one bounded
     /// by the file (`#a`, `filesize`) reaches it with a file of a few million
     /// matches or bytes.
@@ -702,6 +705,38 @@ mod budget_tests {
             .collect();
         let exhausted = res.budget_exhausted();
         (ids, exhausted)
+    }
+
+    /// As in yara-x, `0 of` is true only when nothing of the set is, however
+    /// the zero is written.
+    #[test]
+    fn zero_of_means_none_of() {
+        let src = r#"
+            rule plain { strings: $a = "aa" $b = "bb" condition: 0 of them }
+            rule set { strings: $a = "aa" $b = "bb" condition: 0 of ($b, $a) }
+            rule sum { strings: $a = "aa" condition: (1 - 1) of them }
+            rule var { strings: $a = "aa" condition: for all i in (0..0) : (i of them) }
+            rule percent { strings: $a = "aa" condition: 0% of them }
+            rule anchored { strings: $a = "aa" condition: 0 of them at 0 }
+            rule exprs { condition: 0 of (filesize > 1, false) }
+        "#;
+        let all = ["plain", "set", "sum", "var", "percent", "anchored", "exprs"];
+        assert_eq!(scan(src, b"x").0, all);
+        assert!(scan(src, b"aa").0.is_empty());
+    }
+
+    /// A rule cut short does not match, also where `not` or `none` turns the
+    /// missing answer into a true.
+    #[test]
+    fn a_negated_loop_cut_short_does_not_match() {
+        for cond in [
+            "not (for any i in (0..200000000) : ( i == 199999999 ))",
+            "for none i in (0..200000000) : ( i == 199999999 )",
+            "not defined (for any i in (0..200000000) : ( i == 199999999 ))",
+        ] {
+            let (ids, exhausted) = scan(&format!("rule r {{ condition: {cond} }}"), b"anything");
+            assert!(exhausted && ids.is_empty(), "{cond}: {ids:?}, {exhausted}");
+        }
     }
 
     /// A range loop takes its bounds from the rule, not from the file, so its

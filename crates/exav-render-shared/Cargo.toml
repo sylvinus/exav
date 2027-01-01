@@ -1,0 +1,112 @@
+[package]
+name = "exav-render-shared"
+description = "Internal part of exav-render: the drawing scene and its rasterizer, the image decoders and the small readers that its other parts share."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["image", "rasterizer", "rendering"]
+categories = ["multimedia::images", "rendering"]
+readme = "README.md"
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE"]
+
+# The vendored `tiff` decoder's doc examples are written for it as a crate of
+# its own: here their `use tiff::...` cannot resolve.
+[lib]
+doctest = false
+
+[dependencies]
+# The decoders are at the versions libclamav 1.5.4 links, so that exav-imagehash
+# reproduces ClamAV's hash bit for bit, except zune-jpeg for JPEG, which is
+# newer (see `src/image_codecs/README.md`). JPEG and TIFF are not `image`
+# features: they go through `src/image_codecs/`, `image`'s own decoders over
+# exav-unpack's copy of zune-jpeg (JPEG) and over 0.4.21 built without its SIMD
+# code (JPEG in TIFF), its only `unsafe`, which `image` and `tiff` cannot turn
+# off. Pinned with `=` for `cargo install`, which resolves without Cargo.lock.
+image = { version = "=0.25.9", default-features = false, features = ["png", "gif", "bmp"], optional = true }
+png = { version = "=0.18.0", optional = true }
+gif = { version = "=0.14.1", optional = true }
+# The vendored `tiff` decoder's dependencies, as tiff 0.10.3 has them less
+# `half`, and `bytemuck` for its byte casts.
+zune-jpeg-04 = { package = "zune-jpeg", version = "=0.4.21", default-features = false, features = ["std"], optional = true }
+fax34 = { package = "fax", version = "=0.2.6", optional = true }
+flate2 = { version = "1.1.10", optional = true }
+# Also `gif`'s LZW. 0.1.12, not libclamav's 0.1.10: it only corrects a debug
+# assertion that a TIFF stream without a clear code tripped; it decodes the same.
+weezl = { version = "=0.1.12", optional = true }
+bytemuck = { version = "1", optional = true }
+# Zstandard strips and tiles of a TIFF, for the viewer's `decode_any` only (as
+# exav-unpack reads them, same version).
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
+# LZMA strips and tiles of a TIFF (libtiff's `LZMA`, written by GDAL), for the
+# viewer's `decode_any` only; the LZMA2 decoder that exav-unpack uses, same version.
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std"], optional = true }
+# BC1 to BC7 blocks for the viewer's DDS fallback (`decode_any`): safe, no
+# dependencies, MIT.
+bcdec_rs = { version = "=0.2.0", optional = true }
+# JPEG 2000, which libclamav does not decode. A `forbid(unsafe_code)` crate,
+# built without `simd` (fearless_simd, whose intrinsics are `unsafe`) and `image`
+# (the `image` and moxcms integration).
+hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["std"], optional = true }
+# JPEG XL: zenjxl-decoder, a fork of the libjxl team's jxl-rs that is
+# `#![forbid(unsafe_code)]` unless its `allow-unsafe` feature is on, with
+# limits on pixels and memory. Built without its SIMD (the default
+# `all-simd`) and without `threads`; no CMS, no JPEG reconstruction.
+zenjxl-decoder = { version = "=0.3.10", default-features = false, optional = true }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, optional = true }
+# The rasterizer of `draw`, without PNG, text and threads, and the curves it
+# takes, which a PDF's interpreter hands over.
+vello_cpu = { version = "=0.4.0", default-features = false, features = ["std", "u8_pipeline"], optional = true }
+kurbo = { version = "0.13", optional = true }
+# The encodings of XML that is not UTF-8.
+encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"], optional = true }
+
+# Each feature is the one of exav-render with the same name (its Cargo.toml says
+# what they do), as far as it reaches this crate. Those with a `_` are for the
+# other parts of exav-render.
+[features]
+default = []
+icc = ["image", "dep:exav-unpack", "exav-unpack/icc"]
+image = [
+    "dep:image", "dep:png", "dep:gif", "dep:exav-unpack", "exav-unpack/jpeg",
+    "dep:zune-jpeg-04", "dep:fax34", "dep:flate2", "dep:weezl",
+    "dep:bytemuck", "dep:ruzstd", "dep:lzma-rust2",
+]
+webp = ["image", "image/webp"]
+ico = ["image", "image/ico"]
+pnm = ["image", "image/pnm"]
+qoi = ["image", "image/qoi"]
+dds = ["image", "image/dds", "dep:bcdec_rs"]
+ff = ["image", "image/ff"]
+hdr = ["image", "image/hdr"]
+jp2 = ["image", "dep:hayro-jpeg2000", "dep:exav-unpack"]
+jbig2 = ["image", "dep:exav-unpack", "exav-unpack/jbig2"]
+ccitt = ["image", "dep:exav-unpack", "exav-unpack/ccitt"]
+raw = ["image", "dep:exav-unpack", "exav-unpack/pictures", "_ljpeg"]
+jxl = ["image", "dep:zenjxl-decoder"]
+raster = ["image", "dep:exav-unpack"]
+# What reads the pixels of an image for QR codes (`image::frames`).
+qr = ["image", "raster"]
+# With `qr`, what a drawn page is searched with.
+text-pdf = []
+thumbnail = []
+draw = ["dep:vello_cpu", "dep:kurbo"]
+# What a scene names of a PDF (`shared`).
+_pdf = ["dep:exav-unpack", "exav-unpack/pdf-pages"]
+# And the parts of `draw` that PDF pages take.
+pdf = ["draw", "_pdf"]
+_json = []
+_json-string = []
+_ljpeg = []
+# The size of a picture from its header (`formats::pixels`), and the media types
+# of the textures of a 3D model.
+_pixels = []
+_textures = ["_pixels"]
+_xmlenc = ["dep:encoding_rs"]
+# What the tests of the other parts read of the rasterizer.
+_test-util = []
+
+[package.metadata.docs.rs]
+all-features = true

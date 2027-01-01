@@ -11,7 +11,7 @@ It comes three ways, built from the same code:
 
 | | Install | For |
 |---|---|---|
-| [The `exav-unpack` command](/unpack/cli/) | `cargo install exav-unpack`, or the release downloads | Extracting, listing and testing archives from a shell, with `unzip`'s options |
+| [The `exav-unpack` command](/unpack/cli/) | `cargo install exav-unpack --locked`, or the release downloads | Extracting, listing and testing archives from a shell, with `unzip`'s options |
 | [The Rust crate](/unpack/rust/) | `cargo add exav-unpack` | A program that walks an archive's members in memory, one at a time, under limits it sets |
 | [`@exav/unpack-wasm`](/unpack/wasm/) | `npm install @exav/unpack-wasm` | A web page that opens user-supplied archives without sending them to a server, or a Node program |
 
@@ -22,7 +22,7 @@ Unarchiver, Windows Explorer, macOS Archive Utility, libarchive), because an
 attacker picks the delivery format: ZIP with every method in common use, 7z,
 RAR3 and RAR5, tar, gzip, bzip2, xz, zstd, lzip, LZ4, Unix `compress`, CAB,
 ARJ, LHA, ZOO, ARC, ALZ, EGG, ISO 9660 and UDF, `ar`, cpio, xar, WIM, Apple
-DMG, virtual disks (VHD, VHDX, QCOW2, VMDK) reconstructed to the guest disk,
+DMG, virtual disks (VHD, VHDX, QCOW2, VMDK, VDI, Android sparse) reconstructed to the guest disk,
 with the filesystems inside them (NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS) walked for their
 files, OLE2 and PDF documents, MIME email and TNEF, installers, UPX and other
 packed executables, and more.
@@ -63,8 +63,9 @@ container instead of a crash. An allocation large enough to abort, stack
 exhaustion and a loop that neither allocates nor returns are outside that
 boundary: the scanner's daemon bounds them with process limits, and an
 embedding has to do the same.
-On wasm32 a panic aborts the module, so `@exav/unpack-wasm` discards the
-instance instead (see [how a trap is contained](/unpack/wasm/#how-a-file-is-read)).
+On wasm32 a panic aborts the module, so `@exav/unpack-wasm` replaces the
+Worker instead, and after a crash in the page reads the next archives in a
+Worker (see [how a trap is contained](/unpack/wasm/#how-a-file-is-read)).
 The library never writes to disk; the command writes only under its
 extraction directory.
 

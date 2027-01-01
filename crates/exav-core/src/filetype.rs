@@ -240,6 +240,8 @@ pub enum FileType {
     // The scripts of an HTML object, normalised: a view that both HTML
     // (`Target:3`) and text (`Target:7`) signatures match.
     ScriptView,
+    Pst,  // Outlook PST or OST (recognised, not opened)
+    Zpaq, // ZPAQ stream (recognised, not decoded)
 }
 
 impl FileType {
@@ -284,6 +286,8 @@ impl FileType {
             FileType::CryptFf => "CryptFF",
             FileType::Ext => "ext",
             FileType::Lrzip => "lrzip",
+            FileType::Pst => "PST",
+            FileType::Zpaq => "ZPAQ",
             FileType::Zoo => "ZOO",
             FileType::AppleSingle => "AppleSingle",
             FileType::StuffIt => "StuffIt",
@@ -329,7 +333,7 @@ impl FileType {
 /// Identify a file type from a header prefix (and, for tar, a 512-byte
 /// record if available).
 pub fn identify(buf: &[u8]) -> FileType {
-    identify_with(buf, || crate::unpack::detect(&buf))
+    identify_source(&buf)
 }
 
 /// Bytes of an object's start the content sniffers below read.
@@ -339,14 +343,18 @@ const SNIFF_HEAD: usize = 64 * 1024;
 /// is read, and the container detection reads what it needs.
 pub(crate) fn identify_source(src: &dyn ByteSource) -> FileType {
     identify_source_with(src, || crate::unpack::detect(src))
+        .or_else(|| text_without_magic(src))
+        .unwrap_or(FileType::Unknown)
 }
 
-/// As [`identify_source`], asking `detect` for what [`crate::unpack::detect`]
-/// makes of `src`, if the checks before it fail.
+/// The type the magics and the start of `src` give it, asking `detect` for
+/// what [`crate::unpack::detect`] makes of `src` if the checks before it fail.
+/// `None` when nothing claims the object, which [`text_without_magic`] may
+/// still type.
 pub(crate) fn identify_source_with(
     src: &dyn ByteSource,
     detect: impl FnOnce() -> Option<crate::unpack::Format>,
-) -> FileType {
+) -> Option<FileType> {
     let head = match src.as_slice() {
         Some(buf) => std::borrow::Cow::Borrowed(buf),
         None => src.window(0, SNIFF_HEAD),
@@ -354,9 +362,54 @@ pub(crate) fn identify_source_with(
     identify_with(&head, detect)
 }
 
-/// [`identify`] given the object's start, which holds at least what every
-/// check but `detect` reads, and `detect`, asked only if those checks fail.
-fn identify_with(buf: &[u8], detect: impl FnOnce() -> Option<crate::unpack::Format>) -> FileType {
+/// The type of an object no magic claims and whose start is not text: the text
+/// it holds between runs of NUL bytes, or else HTML where
+/// [`unpack::markup_at_start`].
+pub(crate) fn text_without_magic(src: &dyn ByteSource) -> Option<FileType> {
+    if let Some(text) = between_nuls(src) {
+        return Some(text);
+    }
+    unpack::markup_at_start(&src.window(0, SNIFF_HEAD)).then_some(FileType::Html)
+}
+
+/// The type of the text `src` holds, when `src` starts or ends with NUL bytes
+/// and all between those runs is one text with no NUL in it.
+fn between_nuls(src: &dyn ByteSource) -> Option<FileType> {
+    let len = src.len();
+    let nul_at = |at: usize| src.window(at, 1).first() == Some(&0);
+    if len == 0 || (!nul_at(0) && !nul_at(len - 1)) {
+        return None;
+    }
+    let mut start = None;
+    src.chunks(0, len, &mut |at, chunk| {
+        start = chunk.iter().position(|&b| b != 0).map(|i| at + i);
+        start.is_none()
+    });
+    let start = start?;
+    let mut end = len;
+    while end > start {
+        let from = end.saturating_sub(SNIFF_HEAD).max(start);
+        let block = src.window(from, end - from);
+        match block.iter().rposition(|&b| b != 0) {
+            Some(last) => {
+                end = from + last + 1;
+                break;
+            }
+            None => end = from,
+        }
+    }
+    if src.find(b"\0", start, end).is_some() {
+        return None;
+    }
+    text_type(&src.window(start, SNIFF_HEAD.min(end - start)))
+}
+
+/// [`identify_source_with`] given the object's start, which holds at least what
+/// every check but `detect` reads.
+fn identify_with(
+    buf: &[u8],
+    detect: impl FnOnce() -> Option<crate::unpack::Format>,
+) -> Option<FileType> {
     // Executables and RTF: types core recognises itself (not extractable
     // containers, so `exav-unpack` doesn't know them).
     // Thin Mach-O magics only. The universal/"fat" magics (CA FE BA BE /
@@ -365,13 +418,13 @@ fn identify_with(buf: &[u8], detect: impl FnOnce() -> Option<crate::unpack::Form
     // per-arch slices (each a thin Mach-O, re-scanned). CA FE BA BE is also the
     // Java `.class` magic; `machofat` detection rejects those.
     match crate::unpack::executable_kind(buf) {
-        Some(crate::unpack::Executable::Pe) => return FileType::Pe,
-        Some(crate::unpack::Executable::Elf) => return FileType::Elf,
-        Some(crate::unpack::Executable::MachO) => return FileType::MachO,
+        Some(crate::unpack::Executable::Pe) => return Some(FileType::Pe),
+        Some(crate::unpack::Executable::Elf) => return Some(FileType::Elf),
+        Some(crate::unpack::Executable::MachO) => return Some(FileType::MachO),
         None => {}
     }
     if crate::unpack::is_rtf(buf) {
-        return FileType::Rtf;
+        return Some(FileType::Rtf);
     }
     // Uncompressed Flash. `CWS`/`ZWS` (the compressed variants) are containers
     // and belong to `unpack::detect`; `FWS` has nothing to decompress, so core
@@ -382,26 +435,45 @@ fn identify_with(buf: &[u8], detect: impl FnOnce() -> Option<crate::unpack::Form
     // length field still types as SWF, so validating the header here would drop
     // detections ClamAV keeps.
     if buf.starts_with(b"FWS") {
-        return FileType::Swf;
+        return Some(FileType::Swf);
     }
     // Archive/container formats: the magic detection is owned solely by
     // `exav-unpack::detect` (single source of truth); map its `Format` to the
     // broader `FileType`.
     // A DXF drawing has no ClamAV type: an ASCII one is text to ClamAV and
     // stays so here, for `Target:7`; what it embeds is extracted from the
-    // magic (`unpack::tree::MAGIC_DISPATCH_ONLY`).
+    // magic (`unpack::tree::MAGIC_DISPATCH_ONLY`). Nor has a signed envelope,
+    // which is a text when it is base64, nor what exav only reports or ClamAV
+    // does not open: an armored message stays a text.
     match detect() {
-        Some(crate::unpack::Format::Dxf) | None => {}
+        Some(
+            crate::unpack::Format::Dxf
+            | crate::unpack::Format::P7m
+            | crate::unpack::Format::Asar
+            | crate::unpack::Format::Vdi
+            | crate::unpack::Format::AndroidSparse
+            | crate::unpack::Format::Encrypted
+            | crate::unpack::Format::Unread,
+        )
+        | None => {}
         Some(fmt) => {
             if crate::unpack::is_found_by_string(fmt)
                 && let Some(own) = text_kept(fmt, buf)
             {
-                return own;
+                return Some(own);
             }
-            return filetype_of_format(fmt);
+            // A text with a disk image's magic deep in it is scanned as what it
+            // starts as, its `Target` signatures and its views; the image is
+            // read as well.
+            if crate::unpack::is_found_deep(fmt)
+                && let Some(own) = text_type(buf)
+            {
+                return Some(own);
+            }
+            return Some(filetype_of_format(fmt));
         }
     }
-    text_type(buf).unwrap_or(FileType::Unknown)
+    text_type(buf)
 }
 
 /// The type core gives a kind of text: what [`unpack::text_kind`] says it is.
@@ -506,6 +578,13 @@ pub(crate) fn filetype_of_format(fmt: crate::unpack::Format) -> FileType {
         // The pictures: ClamAV types them as graphics from its own magic
         // table (`.ftm`), which is what types them here.
         Format::Jpeg | Format::Tiff | Format::Raw => FileType::Unknown,
+        // ClamAV has no type for DICOM.
+        Format::Dicom => FileType::Unknown,
+        // Nor for a signed envelope.
+        Format::P7m => FileType::Unknown,
+        // Nor for these.
+        Format::Asar | Format::Vdi | Format::AndroidSparse => FileType::Unknown,
+        Format::Encrypted | Format::Unread => FileType::Unknown,
         Format::Wim => FileType::Wim,
         Format::Lz4 => FileType::Lz4,
         Format::Arc => FileType::Arc,
@@ -519,6 +598,8 @@ pub(crate) fn filetype_of_format(fmt: crate::unpack::Format) -> FileType {
         Format::CryptFf => FileType::CryptFf,
         Format::Ext => FileType::Ext,
         Format::Lrzip => FileType::Lrzip,
+        Format::Pst => FileType::Pst,
+        Format::Zpaq => FileType::Zpaq,
         Format::Zoo => FileType::Zoo,
         Format::AppleSingle => FileType::AppleSingle,
         Format::StuffIt => FileType::StuffIt,
@@ -629,6 +710,18 @@ mod tests {
         assert_eq!(ftm.identify(b"%PDF-1.7 ..."), Some(FileType::Pdf));
     }
 
+    /// Nor has it one for a signed envelope: as base64 it is a text.
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn a_signed_envelope_keeps_the_type_its_bytes_give() {
+        use base64::Engine;
+        let der = include_bytes!("../../exav-unpack/tests/fixtures/p7m/tiny.p7m");
+        let text = base64::engine::general_purpose::STANDARD.encode(der);
+        let envelope = Some(unpack::Format::P7m);
+        assert_eq!(unpack::detect(&text.as_bytes()), envelope);
+        assert_eq!(identify(text.as_bytes()), FileType::Text);
+    }
+
     /// ClamAV has no DXF type: an ASCII drawing is text to it, so `Target:7`
     /// signatures apply, and a binary one is data.
     #[test]
@@ -676,11 +769,145 @@ mod tests {
             identify(b"const _0x12=_0x37;var a=new Uint32Array(0x10000);for(;;){}"),
             FileType::Text
         );
-        // Binary containing an angle-bracket sequence must not be mis-typed HTML.
+        // Binary holding a tag that is none of clamscan's signatures is not HTML.
         assert_eq!(
-            identify(b"\x00\x01\x02<script>\xff\xfe\x00\x00"),
+            identify(b"\x00\x01\x02<div>\xff\xfe\x00\x00"),
             FileType::Unknown
         );
+    }
+
+    // The expected types below are clamscan 1.5.5's, run as a black box with a
+    // `Target:3` signature, but where a test says exav is wider.
+
+    #[test]
+    fn a_name_that_only_starts_with_an_html_tag_is_not_that_tag() {
+        for text in [
+            "<scripts>x</scripts>",
+            "<table-x>x</table-x>",
+            "<imgx>",
+            "<iframes>",
+            "<objects>",
+            "<htmlx>",
+            "<header>x</header>",
+            "<divider>x</divider>",
+            "<bodyx>x</bodyx>",
+        ] {
+            assert_eq!(identify(text.as_bytes()), FileType::Text, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_clamscan_types_html_by_is_html() {
+        for text in [
+            "<object data=x>",
+            "<OBJECT>",
+            "<a  href=x>y</a>",
+            "<a class=c href=x>y</a>",
+            "<a name=x>y</a> then an href",
+            "<img/src=x>",
+            "<script\tx>",
+            "<%@ LANGUAGE = VBScript %>",
+        ] {
+            assert_eq!(identify(text.as_bytes()), FileType::Html, "{text}");
+        }
+    }
+
+    /// Wider than clamscan, on purpose: a browser renders these. Not in XML,
+    /// whose elements of those names are not HTML's.
+    #[test]
+    fn a_browsers_elements_are_html_outside_xml() {
+        for text in [
+            "<!DOCTYPE html>\nhi",
+            "<html lang=en>hi",
+            "<body onload=x()>",
+            "<div>x</div>",
+            "<meta http-equiv=refresh content=0>",
+            "<?xml version=\"1.0\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">",
+        ] {
+            assert_eq!(identify(text.as_bytes()), FileType::Html, "{text}");
+        }
+        for text in [
+            "<?xml version=\"1.0\"?>\n<feed><title>x</title></feed>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>a{}</style></svg>",
+            "\u{feff}<?xml version=\"1.0\"?>\n<meta name=x/>",
+        ] {
+            assert_eq!(identify(text.as_bytes()), FileType::Text, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_html_whatever_its_bytes() {
+        let latin1 = b"\xe9\xe8\xe7\xe0\xf4 <script>x</script>";
+        assert_eq!(identify(latin1), FileType::Html);
+        let escapes = [&b"\x1b\x01\x02".repeat(40)[..], b"<table>"].concat();
+        assert_eq!(identify(&escapes), FileType::Html);
+    }
+
+    #[test]
+    fn a_utf16_page_is_html() {
+        let wide = |text: &str, unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            text.encode_utf16().flat_map(unit).collect()
+        };
+        let page = "<html><body>hi</body></html>";
+        let le = wide(page, u16::to_le_bytes);
+        let marked = [&[0xff, 0xfe][..], &le].concat();
+        let big = [&[0xfe, 0xff][..], &wide(page, u16::to_be_bytes)].concat();
+        for file in [le, marked, big] {
+            assert_eq!(identify(&file), FileType::Html, "{file:?}");
+        }
+        // As clamscan: big endian without a mark is not told.
+        assert_ne!(identify(&wide(page, u16::to_be_bytes)), FileType::Html);
+        assert_ne!(
+            identify(&wide("plain words", u16::to_le_bytes)),
+            FileType::Html
+        );
+    }
+
+    /// NUL bytes before or after a text are padding: it is typed by what it
+    /// holds. Wider than clamscan for plain text, which it calls binary, and
+    /// for a page with more than a kilobyte of them before it.
+    #[test]
+    fn a_text_between_runs_of_nuls_keeps_its_type() {
+        struct Cached<'a>(&'a [u8]);
+        impl ByteSource for Cached<'_> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+                ByteSource::window(&self.0, off, len)
+            }
+            fn identity(&self) -> (usize, usize) {
+                ByteSource::identity(self.0)
+            }
+        }
+        let nuls = vec![0u8; 200_000];
+        for (text, want) in [
+            (&b"some plain words\n"[..], FileType::Text),
+            (b"<div>x</div>\n", FileType::Html),
+        ] {
+            for file in [
+                [text, &nuls].concat(),
+                [&nuls, text].concat(),
+                [&nuls, text, &nuls].concat(),
+            ] {
+                assert_eq!(identify(&file), want);
+                assert_eq!(identify_source(&Cached(&file)), want);
+            }
+        }
+        // A NUL inside makes it binary again.
+        let broken = [&b"some words\0and more"[..], &nuls].concat();
+        assert_eq!(identify(&broken), FileType::Unknown);
+        assert_eq!(identify(&nuls), FileType::Unknown);
+    }
+
+    /// Where no magic claims an object and it is not text, clamscan looks for
+    /// its HTML signatures in the first 1024 bytes.
+    #[test]
+    fn a_binary_is_html_only_by_a_signature_near_its_start() {
+        let near = [&[1u8, 0, 2][..], &[3; 900], b"<script>", &[0; 40]].concat();
+        assert_eq!(identify(&near), FileType::Html);
+        let far = [&[1u8, 0, 2][..], &[3; 1100], b"<script>", &[0; 40]].concat();
+        assert_eq!(identify(&far), FileType::Unknown);
     }
 
     #[test]
@@ -724,6 +951,18 @@ mod tests {
         eml.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhi");
         assert!(at > 8192, "{at}");
         assert_eq!(identify(eml.as_bytes()), FileType::Email);
+    }
+
+    /// A part of a message on its own, whichever of its headers is first.
+    #[test]
+    fn a_part_on_its_own_is_a_message() {
+        for part in [
+            "Content-Type: a/b\r\nContent-Transfer-Encoding: base64\r\n\r\nQQ==",
+            "Content-Transfer-Encoding: base64\r\nContent-Type: a/b\r\n\r\nQQ==",
+            "content-disposition: inline\r\ncontent-type: a/b\r\n\r\nhi",
+        ] {
+            assert_eq!(identify(part.as_bytes()), FileType::Email, "{part}");
+        }
     }
 
     #[test]
@@ -801,11 +1040,14 @@ mod tests {
         (b"just some notes, ", FileType::Text),
     ];
 
-    #[cfg(all(
-        feature = "screnc",
-        feature = "binhex",
-        feature = "xdp",
-        feature = "autoit"
+    #[cfg(any(
+        feature = "all-formats",
+        all(
+            feature = "screnc",
+            feature = "binhex",
+            feature = "xdp",
+            feature = "autoit"
+        )
     ))]
     const SCRIPT_GUID: [u8; 16] = [
         0xA3, 0x48, 0x4B, 0xBE, 0x98, 0x6C, 0x4A, 0xA9, 0x99, 0x4C, 0x53, 0x0A, 0x86, 0xD6, 0x48,
@@ -839,11 +1081,14 @@ mod tests {
     /// a Script Encoder file and a BinHex file start with theirs, an XDP has
     /// its root element, a compiled script its marker after the script GUID.
     /// A page, and a message with a mail header first, keep their type.
-    #[cfg(all(
-        feature = "screnc",
-        feature = "binhex",
-        feature = "xdp",
-        feature = "autoit"
+    #[cfg(any(
+        feature = "all-formats",
+        all(
+            feature = "screnc",
+            feature = "binhex",
+            feature = "xdp",
+            feature = "autoit"
+        )
     ))]
     #[test]
     fn the_header_of_a_format_found_by_a_string_types_a_text() {

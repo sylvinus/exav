@@ -25,7 +25,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 #[cfg(true)]
 use alloc::sync::Arc;
-#[cfg(true)]
 use alloc::vec;
 use alloc::vec::Vec;
 use regex_automata::meta::Regex as RaRegex;
@@ -40,11 +39,15 @@ use alloc::collections::BTreeMap as Map;
 use std::collections::HashMap as Map;
 
 use crate::fancy_regex::analyze::Info;
-use crate::fancy_regex::seek::build_seek_pattern;
+use crate::fancy_regex::seek::build_seek_pattern_string;
 use crate::fancy_regex::to_hir::{expr_to_hir, HirCtx};
 #[cfg(true)]
-use crate::fancy_regex::vm::{CachePoolFn, ReverseBackwardsDelegate};
-use crate::fancy_regex::vm::{CaptureGroupRange, CaseiLiteral, CharClassMatcher, Delegate, Extent, Insn, Prog, Seek};
+use crate::fancy_regex::vm::{CachePoolFn, HardVariableLookbehind, ReverseBackwardsDelegate};
+use crate::fancy_regex::vm::{
+    CaptureGroupRange, CaseiLiteral, CharClassMatcher, ClassSeqMatcher, Delegate, Extent, Insn,
+    Prog, Seek,
+    SeqElem, SeqLook, CLASS_SEQ_MAX_SLOTS,
+};
 use crate::fancy_regex::LookAround::*;
 use crate::fancy_regex::{
     Absent, BacktrackingControlVerb, BytesMode, CompileError, Error, Expr, LookAround, Result,
@@ -59,18 +62,38 @@ pub(crate) const MAX_SUBROUTINE_RECURSION_DEPTH: usize = 19;
 struct VMBuilder {
     prog: Vec<Insn>,
     n_saves: usize,
+    /// Optional cap on the number of emitted VM instructions. Subroutine calls
+    /// are inlined at compile time, so a self- or mutually-recursive pattern can
+    /// expand without bound even while the recursion-depth cap is respected;
+    /// this bounds the emitted instruction vector instead. `None` disables the
+    /// check, preserving the previous behavior.
+    max_prog_size: Option<usize>,
 }
 
 impl VMBuilder {
-    fn new(max_group: usize) -> VMBuilder {
+    fn new(max_group: usize, max_prog_size: Option<usize>) -> VMBuilder {
         VMBuilder {
             prog: Vec::new(),
             n_saves: max_group * 2,
+            max_prog_size,
         }
     }
 
-    fn build(self, bytes_mode: BytesMode, seek_pattern: String, max_size: usize) -> Prog {
-        Prog::new(self.prog, self.n_saves, bytes_mode, seek_pattern, max_size)
+    fn build(
+        self,
+        bytes_mode: BytesMode,
+        unicode: bool,
+        seek_pattern: String,
+        max_size: usize,
+    ) -> Prog {
+        Prog::new(
+            self.prog,
+            self.n_saves,
+            bytes_mode,
+            unicode,
+            seek_pattern,
+            max_size,
+        )
     }
 
     fn newsave(&mut self) -> usize {
@@ -84,8 +107,18 @@ impl VMBuilder {
     }
 
     // would "emit" be a better name?
-    fn add(&mut self, insn: Insn) {
+    /// Push an instruction, returning an error if doing so would exceed the
+    /// configured `max_prog_size` cap.
+    fn add(&mut self, insn: Insn) -> Result<()> {
+        if let Some(limit) = self.max_prog_size {
+            if self.prog.len() >= limit {
+                return Err(Error::CompileError(Box::new(
+                    CompileError::PatternTooComplex,
+                )));
+            }
+        }
         self.prog.push(insn);
+        Ok(())
     }
 
     fn set_jmp_target(&mut self, jmp_pc: usize, target: usize) {
@@ -137,6 +170,23 @@ struct Compiler<'a> {
     open_self_referencing_groups: Vec<usize>,
 }
 
+#[cfg(true)]
+const LOOKBEHIND_ALT_DELEGATE_MIN_BRANCHES: usize = 4;
+
+#[cfg(true)]
+fn lookbehind_alt_as_delegate(inner: &Info<'_>) -> bool {
+    // Captures inside the alternation are extracted by a forward search that is
+    // anchored only at the reverse match's start, so delegate only expressions
+    // without captures. Small literal alternatives are cheaper as VM probes.
+    !inner.hard
+        && inner.start_group() == inner.end_group()
+        && (inner.children.len() >= LOOKBEHIND_ALT_DELEGATE_MIN_BRANCHES
+            || inner
+                .children
+                .iter()
+                .any(|branch| branch.is_literal_get_casei().is_none()))
+}
+
 /// Whether `body` reads a capture group set inside it, so an iteration can match
 /// differently from an earlier one at the same position.
 fn reads_own_captures(body: &Info<'_>) -> bool {
@@ -152,16 +202,17 @@ fn reads_own_captures(body: &Info<'_>) -> bool {
 
 impl<'a> Compiler<'a> {
     #[inline]
-    fn emit_literal_bytes(&mut self, bytes: &[u8]) {
+    fn emit_literal_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if matches!(self.options.bytes_mode, BytesMode::Unicode) {
             let s: String = bytes
                 .iter()
                 .map(|&b| char::from_u32(b as u32).unwrap())
                 .collect();
-            self.b.add(Insn::Lit(s));
+            self.b.add(Insn::Lit(s))?;
         } else {
-            self.b.add(Insn::LitBytes(bytes.to_vec()));
+            self.b.add(Insn::LitBytes(bytes.to_vec()))?;
         }
+        Ok(())
     }
 
     fn compile_group(&mut self, group: usize, body: &Info<'_>, hard: bool) -> Result<()> {
@@ -173,16 +224,16 @@ impl<'a> Compiler<'a> {
                 slot
             });
             self.b
-                .add(Insn::SaveCaptureGroupStartKeepPrevious { group, previous });
+                .add(Insn::SaveCaptureGroupStartKeepPrevious { group, previous })?;
             self.open_self_referencing_groups.push(group);
         } else {
-            self.b.add(Insn::SaveCaptureGroupStart(group));
+            self.b.add(Insn::SaveCaptureGroupStart(group))?;
         }
         self.visit(body, hard)?;
         if self_referencing {
             self.open_self_referencing_groups.pop();
         }
-        self.b.add(Insn::Save(group * 2 + 1));
+        self.b.add(Insn::Save(group * 2 + 1))?;
         Ok(())
     }
 
@@ -231,28 +282,28 @@ impl<'a> Compiler<'a> {
             Expr::Empty => (),
             Expr::Literal { ref val, casei } => {
                 if !casei {
-                    self.b.add(Insn::Lit(val.clone()));
+                    self.b.add(Insn::Lit(val.clone()))?;
                 } else {
                     self.compile_delegate(info)?;
                 }
             }
             Expr::LiteralBytes { ref bytes, .. } => {
-                self.emit_literal_bytes(bytes);
+                self.emit_literal_bytes(bytes)?;
             }
             Expr::Any { newline: true, .. } => {
-                self.b.add(Insn::Any);
+                self.b.add(Insn::Any)?;
             }
             Expr::Any {
                 newline: false,
                 crlf: true,
             } => {
-                self.b.add(Insn::AnyNoCRLF);
+                self.b.add(Insn::AnyNoCRLF)?;
             }
             Expr::Any {
                 newline: false,
                 crlf: false,
             } => {
-                self.b.add(Insn::AnyNoNL);
+                self.b.add(Insn::AnyNoNL)?;
             }
             Expr::GeneralNewline { unicode } => {
                 self.compile_general_newline(unicode)?;
@@ -279,14 +330,14 @@ impl<'a> Compiler<'a> {
                     casei,
                     // use the pre-computed effective unicode flag (unicode && !Ascii bytes mode)
                     unicode: self.options.unicode,
-                });
+                })?;
             }
             Expr::BackrefExistsCondition {
                 group,
                 relative_recursion_level: None,
             } => {
                 self.b
-                    .add(Insn::BackrefExistsCondition(self.capture_slot(group)));
+                    .add(Insn::BackrefExistsCondition(self.capture_slot(group)))?;
             }
             Expr::BackrefExistsCondition {
                 relative_recursion_level: Some(_),
@@ -299,7 +350,7 @@ impl<'a> Compiler<'a> {
                 )));
             }
             Expr::BacktrackingControlVerb(BacktrackingControlVerb::Fail) => {
-                self.b.add(Insn::Fail);
+                self.b.add(Insn::Fail)?;
             }
             Expr::BacktrackingControlVerb(_) => {
                 return Err(Error::CompileError(Box::new(
@@ -311,26 +362,26 @@ impl<'a> Compiler<'a> {
             Expr::AtomicGroup(_) => {
                 // TODO optimization: atomic insns are not needed if the
                 // child doesn't do any backtracking.
-                self.b.add(Insn::BeginAtomic);
+                self.b.add(Insn::BeginAtomic)?;
                 self.visit(&info.children[0], false)?;
-                self.b.add(Insn::EndAtomic);
+                self.b.add(Insn::EndAtomic)?;
             }
             Expr::Delegate { .. } => {
                 // TODO: might want to have more specialized impls
                 self.compile_delegate(info)?;
             }
             Expr::Assertion(assertion) => {
-                self.b.add(Insn::Assertion(assertion));
+                self.b.add(Insn::Assertion(assertion))?;
             }
             Expr::KeepOut => {
-                self.b.add(Insn::Save(0));
+                self.b.add(Insn::Save(0))?;
             }
             Expr::ContinueFromPreviousMatchEnd => {
                 self.b.add(Insn::ContinueFromPreviousMatchEnd {
                     at_start: info.start_group() <= 1
                         && info.min_pos_in_group == 0
                         && !self.inside_alternation,
-                });
+                })?;
             }
             Expr::Conditional { .. } => {
                 self.compile_conditional(
@@ -349,7 +400,7 @@ impl<'a> Compiler<'a> {
                 if recursion_count >= MAX_SUBROUTINE_RECURSION_DEPTH {
                     // Hit recursion limit - don't expand further, effectively making this match fail
                     // This matches Oniguruma's behavior of limiting recursion depth
-                    self.b.add(Insn::Fail);
+                    self.b.add(Insn::Fail)?;
                     return Ok(());
                 }
 
@@ -403,7 +454,7 @@ impl<'a> Compiler<'a> {
                 if child_info.hard {
                     // Nested absent operators are not yet supported
                     let is_absent = |e: &Expr| matches!(e, Expr::Absent(_));
-                    if is_absent(child_info.expr) || child_info.expr.has_descendant(is_absent) {
+                    if child_info.expr.has_descendant_or_self(is_absent) {
                         return Err(Error::CompileError(Box::new(
                             CompileError::FeatureNotYetSupported(
                                 "Nested absent operators".to_string(),
@@ -419,7 +470,7 @@ impl<'a> Compiler<'a> {
                         .build_delegate(&self.options, &mut self.delegate_memo)?;
 
                     // Add the Absent instruction
-                    self.b.add(Insn::AbsentRepeater(delegate));
+                    self.b.add(Insn::AbsentRepeater(delegate))?;
                 }
             }
             Expr::BackrefWithRelativeRecursionLevel { .. } => unreachable!(),
@@ -459,7 +510,7 @@ impl<'a> Compiler<'a> {
             let has_next = i != count - 1;
             let pc = self.b.pc();
             if has_next {
-                self.b.add(Insn::Split(pc + 1, usize::MAX));
+                self.b.add(Insn::Split(pc + 1, usize::MAX))?;
             }
             if last_pc != usize::MAX {
                 self.b.set_split_target(last_pc, pc, true);
@@ -474,7 +525,7 @@ impl<'a> Compiler<'a> {
                 // instruction.
                 let pc = self.b.pc();
                 jmps.push(pc);
-                self.b.add(Insn::Jmp(0));
+                self.b.add(Insn::Jmp(0))?;
             }
         }
         let next_pc = self.b.pc();
@@ -500,33 +551,33 @@ impl<'a> Compiler<'a> {
         // relating to the split instruction's second position if the conditional succeeds
         // This is to ensure that if the condition succeeds, but the "true" branch from the
         // conditional fails, that it wouldn't jump to the "false" branch.
-        self.b.add(Insn::BeginAtomic);
+        self.b.add(Insn::BeginAtomic)?;
 
         let was_inside_alternation = self.inside_alternation;
         self.inside_alternation = true;
 
         let split_pc = self.b.pc();
         // add the split instruction - we will update it's second pc later
-        self.b.add(Insn::Split(split_pc + 1, usize::MAX));
+        self.b.add(Insn::Split(split_pc + 1, usize::MAX))?;
 
         // add the conditional expression
         condition(self)?;
 
         // mark it as successful to remove the state we added as a split earlier
-        self.b.add(Insn::EndAtomic);
+        self.b.add(Insn::EndAtomic)?;
 
         // add the truth branch
         truth(self)?;
         // add an instruction to jump over the false branch - we will update the jump target later
         let jump_over_false_pc = self.b.pc();
-        self.b.add(Insn::Jmp(0));
+        self.b.add(Insn::Jmp(0))?;
 
         // add the false branch, update the split target
         self.b.set_split_target(split_pc, self.b.pc(), true);
         // The condition failed. Backtracking to the split does not undo `BeginAtomic`,
         // so end the atomic group here too, or an enclosing atomic group would later
         // read this group's entry on the explicit stack. There are no branches to cut.
-        self.b.add(Insn::EndAtomic);
+        self.b.add(Insn::EndAtomic)?;
         false_branch(self)?;
 
         // update the jump target for jumping over the false branch
@@ -547,7 +598,7 @@ impl<'a> Compiler<'a> {
     fn compile_hard_absent_repeater(&mut self, inner: &Info<'_>) -> Result<()> {
         let repeat = self.b.newsave();
         let check = self.b.newsave();
-        self.b.add(Insn::Save0(repeat));
+        self.b.add(Insn::Save0(repeat))?;
         let loop_pc = self.b.pc();
         self.b.add(Insn::RepeatEpsilonGr {
             lo: 0,
@@ -555,7 +606,7 @@ impl<'a> Compiler<'a> {
             repeat,
             check,
             reads_own_captures: false,
-        });
+        })?;
 
         // Compile the body as: (?((?!inner))\O|)
         // Condition: negative lookahead - succeeds when inner does NOT match
@@ -564,13 +615,13 @@ impl<'a> Compiler<'a> {
         self.compile_conditional(
             |compiler| compiler.compile_negative_lookaround(inner, LookAheadNeg),
             |compiler| {
-                compiler.b.add(Insn::Any);
+                compiler.b.add(Insn::Any)?;
                 Ok(())
             },
             |_| Ok(()),
         )?;
 
-        self.b.add(Insn::Jmp(loop_pc));
+        self.b.add(Insn::Jmp(loop_pc))?;
         let next_pc = self.b.pc();
         self.b.set_repeat_target(loop_pc, next_pc);
         Ok(())
@@ -604,11 +655,83 @@ impl<'a> Compiler<'a> {
 
         self.compile_delegates(&info.children[..prefix_end])?;
 
-        for child in info.children[prefix_end..suffix_begin].iter() {
-            self.visit(child, true)?;
+        let hard_children = &info.children[prefix_end..suffix_begin];
+        for (i, child) in hard_children.iter().enumerate() {
+            let next = hard_children.get(i + 1);
+            if hard && next.map_or(false, |n| self.can_compile_repeat_nonbacktracking(child, n)) {
+                self.visit(child, false)?;
+            } else {
+                self.visit(child, true)?;
+            }
         }
 
         self.compile_delegates(&info.children[suffix_begin..])
+    }
+
+    /// Whether a greedy repeat can be compiled as a non-backtracking `ClassSeq`
+    /// (or similar single instruction) instead of a `CharClass + Split` loop.
+    ///
+    /// This is safe when the repeat's atom and the next element are disjoint
+    /// at the character level, so no backtracking into the repeat is ever
+    /// needed to make the overall match succeed.
+    fn can_compile_repeat_nonbacktracking(&self, child: &Info<'_>, next: &Info<'_>) -> bool {
+        let Expr::Repeat { greedy, .. } = child.expr else {
+            return false;
+        };
+        if !*greedy || child.children.is_empty() {
+            return false;
+        }
+        let repeat_child = &child.children[0];
+        // A non-backtracking repeat can't backtrack into its last iteration,
+        // so it must not produce an observably different match: an atom that sets
+        // capture groups (also through a subroutine call) could set them
+        // another way, which a later backreference or conditional sees.
+        // An atom of more than one length is one too: the delegated search
+        // returns one end of the repeat, and `(?:a|ab)+c` needs another.
+        if repeat_child.min_size == 0
+            || !repeat_child.const_size
+            || repeat_child.start_group() != repeat_child.end_group()
+            || repeat_child
+                .expr
+                .has_descendant_or_self(|e| matches!(e, Expr::SubroutineCall(_)))
+        {
+            return false;
+        }
+        let Some(next_set) =
+            crate::fancy_regex::byte_set::byte_set_from_compile_options(next.expr, &self.options)
+        else {
+            return false;
+        };
+        // Char-level disjointness is strictly more precise than lead-byte sets:
+        // \w and \s share lead byte 0xC2 but no actual characters.
+        if let Some(disjoint) =
+            crate::fancy_regex::byte_set::char_classes_disjoint(repeat_child.expr, next.expr, &self.options)
+        {
+            if disjoint {
+                return true;
+            }
+        }
+        // If the atom is const-size with no captures, internal backtracking can
+        // only change the matched content at the same length; it can't give
+        // characters back to the next element. Only the repeat boundary matters.
+        if repeat_child.const_size {
+            let Some(repeat_start) =
+                crate::fancy_regex::byte_set::byte_set_from_compile_options(repeat_child.expr, &self.options)
+            else {
+                return false;
+            };
+            return repeat_start.is_disjoint(&next_set);
+        }
+        // For a variable-size atom, internal backtracking can also give back a
+        // character that appeared inside the atom's match. That's safe only when
+        // no byte that can appear in the atom's match can start the next element.
+        let Some(repeat_bytes) = crate::fancy_regex::byte_set::possible_match_bytes_from_compile_options(
+            repeat_child.expr,
+            &self.options,
+        ) else {
+            return false;
+        };
+        repeat_bytes.is_disjoint(&next_set)
     }
 
     fn compile_repeat(
@@ -629,7 +752,7 @@ impl<'a> Compiler<'a> {
         if lo == 0 && hi == 1 {
             // e?
             let pc = self.b.pc();
-            self.b.add(Insn::Split(pc + 1, pc + 1));
+            self.b.add(Insn::Split(pc + 1, pc + 1))?;
             // TODO: do we want to do an epsilon check here? If we do
             // it here and in Alt, we might be able to make a good
             // bound on stack depth
@@ -644,7 +767,7 @@ impl<'a> Compiler<'a> {
             let repeat = self.b.newsave();
             let check = self.b.newsave();
             let reads_own_captures = reads_own_captures(child);
-            self.b.add(Insn::Save0(repeat));
+            self.b.add(Insn::Save0(repeat))?;
             let pc = self.b.pc();
             if greedy {
                 self.b.add(Insn::RepeatEpsilonGr {
@@ -653,7 +776,7 @@ impl<'a> Compiler<'a> {
                     repeat,
                     check,
                     reads_own_captures,
-                });
+                })?;
             } else {
                 self.b.add(Insn::RepeatEpsilonNg {
                     lo,
@@ -661,18 +784,18 @@ impl<'a> Compiler<'a> {
                     repeat,
                     check,
                     reads_own_captures,
-                });
+                })?;
             }
             self.visit(child, hard)?;
-            self.b.add(Insn::Jmp(pc));
+            self.b.add(Insn::Jmp(pc))?;
             let next_pc = self.b.pc();
             self.b.set_repeat_target(pc, next_pc);
         } else if lo == 0 && hi == usize::MAX {
             // e*
             let pc = self.b.pc();
-            self.b.add(Insn::Split(pc + 1, pc + 1));
+            self.b.add(Insn::Split(pc + 1, pc + 1))?;
             self.visit(child, hard)?;
-            self.b.add(Insn::Jmp(pc));
+            self.b.add(Insn::Jmp(pc))?;
             let next_pc = self.b.pc();
             self.b.set_split_target(pc, next_pc, greedy);
         } else if lo == 1 && hi == usize::MAX {
@@ -681,10 +804,10 @@ impl<'a> Compiler<'a> {
             self.visit(child, hard)?;
             let next = self.b.pc() + 1;
             let (x, y) = if greedy { (pc, next) } else { (next, pc) };
-            self.b.add(Insn::Split(x, y));
+            self.b.add(Insn::Split(x, y))?;
         } else {
             let repeat = self.b.newsave();
-            self.b.add(Insn::Save0(repeat));
+            self.b.add(Insn::Save0(repeat))?;
             let pc = self.b.pc();
             if greedy {
                 self.b.add(Insn::RepeatGr {
@@ -692,17 +815,17 @@ impl<'a> Compiler<'a> {
                     hi,
                     next: usize::MAX,
                     repeat,
-                });
+                })?;
             } else {
                 self.b.add(Insn::RepeatNg {
                     lo,
                     hi,
                     next: usize::MAX,
                     repeat,
-                });
+                })?;
             }
             self.visit(child, hard)?;
-            self.b.add(Insn::Jmp(pc));
+            self.b.add(Insn::Jmp(pc))?;
             let next_pc = self.b.pc();
             self.b.set_repeat_target(pc, next_pc);
         }
@@ -719,6 +842,12 @@ impl<'a> Compiler<'a> {
                     ..
                 } = inner
                 {
+                    // One reverse-DFA delegate over the whole alternation is much cheaper per
+                    // attempt than trying every branch as its own const-size lookbehind
+                    #[cfg(true)]
+                    if lookbehind_alt_as_delegate(inner) {
+                        return self.compile_positive_lookaround(inner, la);
+                    }
                     // Make const size by transforming `(?<=a|bb)` to `(?<=a)|(?<=bb)`
                     let alternatives = &inner.children;
                     self.compile_alt(alternatives.len(), |compiler, i| {
@@ -736,6 +865,10 @@ impl<'a> Compiler<'a> {
                     ..
                 } = inner
                 {
+                    #[cfg(true)]
+                    if lookbehind_alt_as_delegate(inner) {
+                        return self.compile_negative_lookaround(inner, la);
+                    }
                     // Make const size by transforming `(?<!a|bb)` to `(?<!a)(?<!bb)`
                     let alternatives = &inner.children;
                     for alternative in alternatives {
@@ -753,26 +886,26 @@ impl<'a> Compiler<'a> {
 
     fn compile_positive_lookaround(&mut self, inner: &Info<'_>, la: LookAround) -> Result<()> {
         let save = self.b.newsave();
-        self.b.add(Insn::Save(save));
+        self.b.add(Insn::Save(save))?;
         // A lookahead is atomic: once it has matched, a later failure must not backtrack
         // into it. Only the VM backtracks, so a delegated (easy) lookahead needs no cut.
         let atomic = la == LookAhead && inner.hard;
         if atomic {
-            self.b.add(Insn::BeginAtomic);
+            self.b.add(Insn::BeginAtomic)?;
         }
         self.compile_lookaround_inner(inner, la)?;
         if atomic {
-            self.b.add(Insn::EndAtomic);
+            self.b.add(Insn::EndAtomic)?;
         }
-        self.b.add(Insn::Restore(save));
+        self.b.add(Insn::Restore(save))?;
         Ok(())
     }
 
     fn compile_negative_lookaround(&mut self, inner: &Info<'_>, la: LookAround) -> Result<()> {
         let pc = self.b.pc();
-        self.b.add(Insn::Split(pc + 1, usize::MAX));
+        self.b.add(Insn::Split(pc + 1, usize::MAX))?;
         self.compile_lookaround_inner(inner, la)?;
-        self.b.add(Insn::FailNegativeLookAround);
+        self.b.add(Insn::FailNegativeLookAround)?;
         let next_pc = self.b.pc();
         self.b.set_split_target(pc, next_pc, true);
         Ok(())
@@ -781,7 +914,7 @@ impl<'a> Compiler<'a> {
     fn compile_lookaround_inner(&mut self, inner: &Info<'_>, la: LookAround) -> Result<()> {
         if la == LookBehind || la == LookBehindNeg {
             if inner.const_size {
-                self.b.add(Insn::GoBack(inner.min_size));
+                self.b.add(Insn::GoBack(inner.min_size))?;
                 self.visit(inner, false)
             } else if !inner.hard {
                 #[cfg(true)]
@@ -798,8 +931,8 @@ impl<'a> Compiler<'a> {
                 }
             } else {
                 // If the variable lookbehind is a Concat expression where all children
-                // are either easy or are guaranteed to consume 0 characters, then we can
-                // compile it as variable lookbehind without additional goback instructions.
+                // are either easy or have constant size, compile the easy pieces as
+                // variable lookbehinds and use goback instructions for the hard children.
                 if let Expr::Concat(_) = inner.expr {
                     let can_compile = inner
                         .children
@@ -809,6 +942,21 @@ impl<'a> Compiler<'a> {
                     if can_compile {
                         #[cfg(true)]
                         {
+                            // If a hard child can reject a variable delegate's chosen start,
+                            // retry with the VM only when the reverse check fails.
+                            let needs_fallback = !inner
+                                .children
+                                .iter()
+                                .skip_while(|child| !child.hard)
+                                .all(|child| child.const_size);
+                            let fallback = if needs_fallback {
+                                self.b.add(Insn::BeginAtomic)?;
+                                let pc = self.b.pc();
+                                self.b.add(Insn::Split(pc + 1, usize::MAX))?;
+                                Some(pc)
+                            } else {
+                                None
+                            };
                             let mut delegate_nodes = vec![];
                             let mut go_back: usize = 0;
                             for child in inner.children.iter().rev() {
@@ -820,19 +968,30 @@ impl<'a> Compiler<'a> {
 
                                     go_back = go_back.saturating_add(child.min_size);
                                     if go_back > 0 {
-                                        self.b.add(Insn::GoBack(go_back));
+                                        self.b.add(Insn::GoBack(go_back))?;
                                     }
                                     self.visit(child, false)?;
                                     go_back = child.min_size;
                                 } else {
                                     if go_back > 0 {
-                                        self.b.add(Insn::GoBack(go_back));
+                                        self.b.add(Insn::GoBack(go_back))?;
                                         go_back = 0;
                                     }
                                     delegate_nodes.push(child);
                                 }
                             }
                             self.compile_variable_lookbehind_from_concat_nodes(&delegate_nodes)?;
+                            if let Some(split_pc) = fallback {
+                                // A successful reverse check must not retry the slower
+                                // verifier when the surrounding pattern later fails.
+                                self.b.add(Insn::EndAtomic)?;
+                                let jump_pc = self.b.pc();
+                                self.b.add(Insn::Jmp(usize::MAX))?;
+                                self.b.set_split_target(split_pc, self.b.pc(), true);
+                                self.b.add(Insn::EndAtomic)?;
+                                self.compile_hard_variable_lookbehind(inner, la)?;
+                                self.b.set_jmp_target(jump_pc, self.b.pc());
+                            }
                             Ok(())
                         }
                         #[cfg(not(true))]
@@ -842,19 +1001,28 @@ impl<'a> Compiler<'a> {
                             )))
                         }
                     } else {
-                        Err(Error::CompileError(Box::new(
-                            CompileError::FeatureNotYetSupported(
-                                "Variable length lookbehinds with fancy features".to_string(),
-                            ),
-                        )))
+                        #[cfg(true)]
+                        {
+                            self.compile_hard_variable_lookbehind(inner, la)
+                        }
+                        #[cfg(not(true))]
+                        {
+                            Err(Error::CompileError(Box::new(
+                                CompileError::VariableLookBehindRequiresFeature,
+                            )))
+                        }
                     }
                 } else {
-                    // variable sized lookbehinds with fancy features are currently unsupported
-                    Err(Error::CompileError(Box::new(
-                        CompileError::FeatureNotYetSupported(
-                            "Variable length lookbehinds with fancy features".to_string(),
-                        ),
-                    )))
+                    #[cfg(true)]
+                    {
+                        self.compile_hard_variable_lookbehind(inner, la)
+                    }
+                    #[cfg(not(true))]
+                    {
+                        Err(Error::CompileError(Box::new(
+                            CompileError::VariableLookBehindRequiresFeature,
+                        )))
+                    }
                 }
             }
         } else {
@@ -879,6 +1047,88 @@ impl<'a> Compiler<'a> {
     }
 
     #[cfg(true)]
+    fn compile_hard_variable_lookbehind(
+        &mut self,
+        inner: &Info<'_>,
+        _la: LookAround,
+    ) -> Result<()> {
+        let end_save = self.b.newsave();
+        self.b.add(Insn::Save(end_save))?;
+        let candidate_save = self.b.newsave();
+        self.b.add(Insn::Save(candidate_save))?;
+
+        let seek_pattern = build_seek_pattern_string(inner, &self.group_info_map, true);
+
+        use regex_automata::hybrid::dfa;
+        use regex_automata::nfa::thompson;
+        use regex_automata::util::syntax::Config as SyntaxConfig;
+        use regex_automata::MatchKind;
+        // See `compile_variable_lookbehind` for why the capacity check is skipped by default.
+        let mut dfa_config = dfa::Config::new()
+            .match_kind(MatchKind::All)
+            .unicode_word_boundary(true)
+            .skip_cache_capacity_check(self.options.delegate_dfa_skip_cache_capacity_check);
+        if let Some(limit) = self.options.delegate_dfa_size_limit {
+            dfa_config = dfa_config.cache_capacity(limit);
+        }
+        let mut thompson_config = thompson::Config::new().reverse(true);
+        if let Some(limit) = self.options.delegate_size_limit {
+            thompson_config = thompson_config.nfa_size_limit(Some(limit));
+        }
+        // This builder parses `seek_pattern` itself instead of going through
+        // `options_to_rabuilder`, so the caller's Unicode and bytes-mode settings
+        // have to be applied to its syntax config too. Without them the reverse
+        // DFA would use regex-automata's defaults while the forward
+        // capture-extraction engine below uses the configured ones.
+        let syntax = SyntaxConfig::new()
+            .utf8(matches!(self.options.bytes_mode, BytesMode::Unicode))
+            .unicode(self.options.unicode);
+        let dfa = match dfa::DFA::builder()
+            .configure(dfa_config)
+            .thompson(thompson_config)
+            .syntax(syntax)
+            .build(&seek_pattern)
+        {
+            Ok(dfa) => Arc::new(dfa),
+            Err(e) => {
+                return Err(Error::CompileError(Box::new(CompileError::DfaBuildError(
+                    seek_pattern,
+                    e.to_string(),
+                ))));
+            }
+        };
+
+        let create: CachePoolFn = alloc::boxed::Box::new({
+            let dfa = Arc::clone(&dfa);
+            move || dfa.create_cache()
+        });
+        let cache_pool = Pool::new(create);
+
+        let hard_lb_pc = self.b.pc();
+        self.b
+            .add(Insn::HardVariableLookbehind(HardVariableLookbehind {
+                dfa,
+                cache_pool,
+                pattern: seek_pattern,
+                end_pos_slot: end_save,
+                candidate_pos_slot: candidate_save,
+            }))?;
+
+        // Use a hard context so that we can backtrack through variable
+        // length nodes instead of just accepting a single end position
+        // from the delegate.
+        self.visit(inner, true)?;
+        self.b.add(Insn::ReverseLookbehindPosCheck {
+            slot: end_save,
+            candidate_pos_slot: candidate_save,
+            hard_lb_pc,
+        })?;
+        self.b.add(Insn::Restore(end_save))?;
+        self.b.add(Insn::Restore(candidate_save))?;
+        Ok(())
+    }
+
+    #[cfg(true)]
     fn compile_variable_lookbehind(&mut self, delegate_builder: DelegateBuilder) -> Result<()> {
         let pattern = &delegate_builder.re;
         let capture_groups = delegate_builder
@@ -889,16 +1139,34 @@ impl<'a> Compiler<'a> {
         use regex_automata::hybrid::dfa;
         use regex_automata::nfa::thompson;
         use regex_automata::util::syntax::Config as SyntaxConfig;
-        // This builder parses the pattern itself instead of going through
-        // `options_to_rabuilder`, so the Unicode and bytes-mode settings have to
-        // be applied to its syntax config too, as for the forward engine below.
+
+        // A directly built lazy DFA cannot fall back to another engine the way
+        // `meta::Regex` does, so a too-small cache capacity must not be an error.
+        // Users cannot know the minimum in advance (it depends on the NFA size),
+        // so by default round it up instead. `delegate_dfa_skip_cache_capacity_check(false)`
+        // keeps the limit strict and turns a too-small capacity into a compile error.
+        let mut dfa_config = dfa::Config::new()
+            .unicode_word_boundary(true)
+            .skip_cache_capacity_check(self.options.delegate_dfa_skip_cache_capacity_check);
+        if let Some(limit) = self.options.delegate_dfa_size_limit {
+            dfa_config = dfa_config.cache_capacity(limit);
+        }
+        let mut thompson_config = thompson::Config::new().reverse(true);
+        if let Some(limit) = self.options.delegate_size_limit {
+            thompson_config = thompson_config.nfa_size_limit(Some(limit));
+        }
+        // This builder parses `pattern` itself instead of going through
+        // `options_to_rabuilder`, so the caller's Unicode and bytes-mode settings
+        // have to be applied to its syntax config too. Without them the reverse
+        // DFA would use regex-automata's defaults while the forward
+        // capture-extraction engine below uses the configured ones.
         let syntax = SyntaxConfig::new()
             .utf8(matches!(self.options.bytes_mode, BytesMode::Unicode))
             .unicode(self.options.unicode);
         // Build a reverse DFA for the pattern
         let dfa = match dfa::DFA::builder()
-            .configure(dfa::Config::new().unicode_word_boundary(true))
-            .thompson(thompson::Config::new().reverse(true))
+            .configure(dfa_config)
+            .thompson(thompson_config)
             .syntax(syntax)
             .build(pattern)
         {
@@ -937,7 +1205,7 @@ impl<'a> Compiler<'a> {
                 pattern: pattern.to_string(),
                 capture_group_extraction_inner: forward_regex,
                 capture_groups: capture_groups.to_option_if_non_empty(),
-            }));
+            }))?;
         Ok(())
     }
 
@@ -947,7 +1215,7 @@ impl<'a> Compiler<'a> {
         }
         if infos.len() == 1 {
             if let Expr::LiteralBytes { bytes, .. } = infos[0].expr {
-                self.emit_literal_bytes(bytes);
+                self.emit_literal_bytes(bytes)?;
                 return Ok(());
             }
         }
@@ -967,7 +1235,7 @@ impl<'a> Compiler<'a> {
                 for info in infos {
                     info.push_literal(&mut val);
                 }
-                self.b.add(Insn::Lit(val));
+                self.b.add(Insn::Lit(val))?;
                 return Ok(());
             }
             let mut chars = Vec::new();
@@ -975,7 +1243,7 @@ impl<'a> Compiler<'a> {
                 info.push_literal_chars(&mut chars);
             }
             if let Some(lit) = self.try_casei_literal(&chars) {
-                self.b.add(Insn::LitCasei(lit));
+                self.b.add(Insn::LitCasei(lit))?;
                 return Ok(());
             }
         }
@@ -988,7 +1256,7 @@ impl<'a> Compiler<'a> {
         // only DefineGroups), as it would just match the empty string.
         if !delegate_builder.is_empty() {
             self.b
-                .add(delegate_builder.build(&self.options, &mut self.delegate_memo)?);
+                .add(delegate_builder.build(&self.options, &mut self.delegate_memo)?)?;
         }
         Ok(())
     }
@@ -1035,18 +1303,18 @@ impl<'a> Compiler<'a> {
         // The entire \R is atomic - once it matches, we don't backtrack
         // This prevents \r\n from backtracking to \r
 
-        self.b.add(Insn::BeginAtomic);
+        self.b.add(Insn::BeginAtomic)?;
 
         // Split: try \r\n first, then single chars
         let split_pc = self.b.pc();
-        self.b.add(Insn::Split(split_pc + 1, usize::MAX)); // Will fix second target later
+        self.b.add(Insn::Split(split_pc + 1, usize::MAX))?; // Will fix second target later
 
         // First alternative: \r\n
-        self.b.add(Insn::Lit("\r\n".to_string()));
+        self.b.add(Insn::Lit("\r\n".to_string()))?;
 
         // Jump over other alternatives
         let jmp_pc = self.b.pc();
-        self.b.add(Insn::Jmp(usize::MAX)); // Will fix target later
+        self.b.add(Insn::Jmp(usize::MAX))?; // Will fix target later
 
         // Second alternative: single newline characters
         let single_newline_char_pc = self.b.pc();
@@ -1069,7 +1337,7 @@ impl<'a> Compiler<'a> {
         // has no capture groups fancy-regex reads. Match it natively when possible
         // (skipping engine construction), falling back to a delegate otherwise.
         if let Some(matcher) = try_char_class_matcher(pattern, &self.options) {
-            self.b.add(Insn::CharClass(matcher));
+            self.b.add(Insn::CharClass(matcher))?;
         } else {
             let compiled = compile_inner(pattern, &self.options, DelegateUsage::anchored(false))?;
             self.b.add(Insn::Delegate(Delegate {
@@ -1077,12 +1345,12 @@ impl<'a> Compiler<'a> {
                 pattern: pattern.to_string(),
                 capture_groups: None,
                 extent: extent_of(pattern, &self.options),
-            }));
+            }))?;
         }
 
         // Fix the jump target
         let end_atomic_pc = self.b.pc();
-        self.b.add(Insn::EndAtomic);
+        self.b.add(Insn::EndAtomic)?;
 
         self.b.set_jmp_target(jmp_pc, end_atomic_pc);
 
@@ -1173,20 +1441,13 @@ pub(crate) fn compile_inner_from_hir(
     Ok(re)
 }
 
-pub(crate) fn options_to_rabuilder(options: &CompileOptions, usage: DelegateUsage) -> RaBuilder {
-    use regex_automata::util::syntax::Config as SyntaxConfig;
-
-    let utf8 = matches!(options.bytes_mode, BytesMode::Unicode);
-    // Outside `BytesMode::Unicode` the haystack is bytes, and a position inside
-    // what would be a UTF-8 sequence is a position like any other: with the
-    // default (`true`) the engine skips an empty match there, so a delegated
-    // `x*` found no match before a byte over 0x7F and the whole pattern failed.
-    let mut config = RaConfig::new().utf8_empty(utf8);
+pub(crate) fn options_to_raconfig(options: &CompileOptions, usage: DelegateUsage) -> RaConfig {
+    let mut config = RaConfig::new();
     if let Some(limit) = options.delegate_size_limit {
         config = config.nfa_size_limit(Some(limit));
     }
     if let Some(limit) = options.delegate_dfa_size_limit {
-        config = config.dfa_size_limit(Some(limit));
+        config = config.hybrid_cache_capacity(limit);
     }
     if !usage.prefilter {
         // Anchored searches never consult a prefilter, so don't spend build time
@@ -1207,7 +1468,25 @@ pub(crate) fn options_to_rabuilder(options: &CompileOptions, usage: DelegateUsag
         // search_half/search; skip compiling explicit capture-group slots.
         config = config.which_captures(WhichCaptures::Implicit);
     }
+    // Disable regex-automata's "UTF-8 empty" optimization when the input is not
+    // guaranteed to be valid UTF-8 (i.e. in `Ascii` or `UnicodeBytes` bytes
+    // modes). That optimization skips zero-width matches whose offset falls
+    // inside a UTF-8 codepoint, on the premise that the haystack is valid UTF-8
+    // and such a match could never be part of a real match. With arbitrary
+    // bytes that premise is false: `^` / `(?m:^)` legitimately match at the
+    // start of a haystack whose first byte is a non-ASCII byte (e.g. `\x80`,
+    // also a UTF-8 continuation/lead byte), so the offset is not a codepoint
+    // boundary and the optimization wrongly rejects the match.
+    if !matches!(options.bytes_mode, BytesMode::Unicode) {
+        config = config.utf8_empty(false);
+    }
+    config
+}
 
+pub(crate) fn options_to_rabuilder(options: &CompileOptions, usage: DelegateUsage) -> RaBuilder {
+    use regex_automata::util::syntax::Config as SyntaxConfig;
+
+    let config = options_to_raconfig(options, usage);
     let mut builder = RaBuilder::new();
     builder.configure(config);
     // NOTE: our Expr to_str function handles creating the correct pattern string for regex-automata
@@ -1215,6 +1494,8 @@ pub(crate) fn options_to_rabuilder(options: &CompileOptions, usage: DelegateUsag
     //       the SyntaxConfig here, and the pattern includes the (?-i) flag, then that flag would
     //       effectively be ignored unless to_str would encode the flag for every node, even when it
     //       is the default, which feels too verbose and hurts readability, is more to parse etc.
+    let utf8 = matches!(options.bytes_mode, BytesMode::Unicode);
+
     let syntax = SyntaxConfig::new().utf8(utf8).unicode(options.unicode);
     builder.syntax(syntax);
 
@@ -1277,14 +1558,257 @@ fn char_class_matcher_from_hir(
                 return None;
             }
             let ranges = cu.ranges().iter().map(|r| (r.start(), r.end())).collect();
-            Some(CharClassMatcher::Codepoint { ranges, name })
+            Some(CharClassMatcher::codepoint(ranges, name))
         }
         HirKind::Class(Class::Bytes(cb)) => {
             let ranges = cb.ranges().iter().map(|r| (r.start(), r.end())).collect();
-            Some(CharClassMatcher::Byte { ranges, name })
+            Some(CharClassMatcher::byte(ranges, name))
         }
         _ => None,
     }
+}
+
+/// Build a [`ClassSeqMatcher`] from delegate `Hir` fragments that form a plain
+/// sequence of literals, character classes, capture-group markers, class
+/// repetitions and optional deterministic sub-sequences (`(async)?`). Returns
+/// `None` for anything else (alternations, other repetitions, too many
+/// groups/optionals, an overlapping mid-sequence repetition, ...) so the
+/// caller falls back to building an engine.
+fn class_seq_matcher_from_hirs(
+    hirs: &[Hir],
+    options: &CompileOptions,
+    pattern: String,
+    capture_groups: Option<CaptureGroupRange>,
+) -> Option<ClassSeqMatcher> {
+    fn collect(hir: &Hir, options: &CompileOptions, out: &mut Vec<SeqElem>) -> Option<()> {
+        use regex_syntax::hir::{HirKind, Look};
+
+        match hir.kind() {
+            HirKind::Empty => Some(()),
+            HirKind::Look(look) => {
+                let look = match look {
+                    Look::Start => SeqLook::Start,
+                    Look::End => SeqLook::End,
+                    Look::StartLF => SeqLook::StartLF,
+                    Look::EndLF => SeqLook::EndLF,
+                    _ => return None,
+                };
+                out.push(SeqElem::Look(look));
+                Some(())
+            }
+            HirKind::Literal(lit) => {
+                out.push(SeqElem::Lit(lit.0.clone()));
+                Some(())
+            }
+            HirKind::Class(_) => {
+                let class = char_class_matcher_from_hir(hir, options, None)?;
+                out.push(SeqElem::Class(class));
+                Some(())
+            }
+            HirKind::Concat(subs) => {
+                for sub in subs {
+                    collect(sub, options, out)?;
+                }
+                Some(())
+            }
+            HirKind::Capture(cap) => {
+                out.push(SeqElem::GroupStart(cap.index));
+                collect(&cap.sub, options, out)?;
+                out.push(SeqElem::GroupEnd(cap.index));
+                Some(())
+            }
+            HirKind::Repetition(rep) => {
+                if let Some(class) = char_class_matcher_from_hir(&rep.sub, options, None) {
+                    out.push(SeqElem::ClassRepeat {
+                        class,
+                        min: rep.min,
+                        max: rep.max,
+                        greedy: rep.greedy,
+                    });
+                    return Some(());
+                }
+                // `X?` over a deterministic sub-sequence (typically an
+                // optional capture group like `(async)?`) becomes a bounded
+                // choice point. Anything beyond literals/classes/group
+                // markers inside would make the take-branch itself
+                // non-deterministic, so bail.
+                if rep.min == 0 && rep.max == Some(1) {
+                    let mut inner = Vec::new();
+                    collect(&rep.sub, options, &mut inner)?;
+                    if inner.iter().any(|e| {
+                        !matches!(
+                            e,
+                            SeqElem::Lit(_)
+                                | SeqElem::Class(_)
+                                | SeqElem::GroupStart(_)
+                                | SeqElem::GroupEnd(_)
+                        )
+                    }) {
+                        return None;
+                    }
+                    out.push(SeqElem::Optional {
+                        elems: inner.into_boxed_slice(),
+                        greedy: rep.greedy,
+                    });
+                    return Some(());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    let mut elems = Vec::new();
+    for hir in hirs {
+        collect(hir, options, &mut elems)?;
+    }
+    if elems.is_empty() {
+        return None;
+    }
+
+    // A repetition before the end of the sequence is only handled natively
+    // when its class is disjoint from the effective first-character set of
+    // everything that can follow it: a maximal-munch loop is then exactly
+    // equivalent to the engine, because giving characters back would put the
+    // next element on a character of the repeated class, which by
+    // disjointness can never match. The effective first set is accumulated
+    // right to left, absorbing elements that can match empty (`min: 0`
+    // repetitions). Lazy repetitions are only handled when they are
+    // effectively trailing (possibly followed by capture markers). A later
+    // consuming or asserting element may require trying multiple repetition
+    // lengths, which this deterministic matcher deliberately does not do.
+    // A start-of-text/line assertion can only be allowed before anything has
+    // consumed: after a give-back of a preceding repetition down to zero, it
+    // could succeed at the delegate start regardless of the character there,
+    // which the first-set analysis below cannot express.
+    if elems.iter().enumerate().any(|(i, e)| {
+        i > 0
+            && matches!(
+                e,
+                SeqElem::Look(SeqLook::Start) | SeqElem::Look(SeqLook::StartLF)
+            )
+    }) {
+        return None;
+    }
+
+    // Each Optional is a binary choice point in the matcher's bounded
+    // backtracking, so cap how many we accept; and group spans must fit the
+    // matcher's fixed slot array. `capture_groups` already tells us how many
+    // delegate-local groups there are, so there is no need to walk the
+    // elements (and nested optionals) a second time.
+    let optionals = elems
+        .iter()
+        .filter(|e| matches!(e, SeqElem::Optional { .. }))
+        .count();
+    if optionals > 4 {
+        return None;
+    }
+    let capture_count = capture_groups.map_or(0, |range| range.end() - range.start());
+    if (capture_count + 1) * 2 > CLASS_SEQ_MAX_SLOTS {
+        return None;
+    }
+
+    let unicode_mode = matches!(options.bytes_mode, BytesMode::Unicode);
+    let mut eff_first: Vec<(u32, u32)> = Vec::new();
+    for i in (0..elems.len()).rev() {
+        if let SeqElem::ClassRepeat { class, greedy, .. } = &elems[i] {
+            let effectively_trailing = elems[i + 1..]
+                .iter()
+                .all(|e| matches!(e, SeqElem::GroupStart(_) | SeqElem::GroupEnd(_)));
+            if !effectively_trailing {
+                if !greedy {
+                    return None;
+                }
+                if ranges_overlap(&class_ranges_u32(class), &eff_first) {
+                    return None;
+                }
+            }
+        }
+        let this = elem_first_ranges(&elems[i], unicode_mode)?;
+        // Zero-width or possibly-zero-width elements are transparent: the
+        // element after them also contributes to the first set seen from the
+        // left.
+        if elem_nullable(&elems[i]) {
+            eff_first.extend(this);
+        } else {
+            eff_first = this;
+        }
+    }
+
+    Some(ClassSeqMatcher::new(
+        elems.into_boxed_slice(),
+        capture_groups,
+        pattern,
+    ))
+}
+
+/// Whether an element can succeed without consuming input.
+fn elem_nullable(elem: &SeqElem) -> bool {
+    matches!(
+        elem,
+        SeqElem::ClassRepeat { min: 0, .. }
+            | SeqElem::Look(_)
+            | SeqElem::GroupStart(_)
+            | SeqElem::GroupEnd(_)
+            | SeqElem::Optional { .. }
+    )
+}
+
+/// First set of a sequence: union of element first sets from the left, up to
+/// and including the first non-nullable element.
+fn seq_first_ranges(elems: &[SeqElem], unicode_mode: bool) -> Option<Vec<(u32, u32)>> {
+    let mut out = Vec::new();
+    for elem in elems {
+        out.extend(elem_first_ranges(elem, unicode_mode)?);
+        if !elem_nullable(elem) {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// The code units a class matches, as inclusive u32 ranges — chars in Unicode
+/// mode, bytes otherwise. The two spaces never mix within one sequence: in
+/// Unicode mode `Byte` matchers only arise from ASCII-only classes.
+fn class_ranges_u32(class: &CharClassMatcher) -> Vec<(u32, u32)> {
+    match class {
+        CharClassMatcher::Codepoint { ranges, .. } => {
+            ranges.iter().map(|&(a, b)| (a as u32, b as u32)).collect()
+        }
+        CharClassMatcher::Byte { ranges, .. } => {
+            ranges.iter().map(|&(a, b)| (a as u32, b as u32)).collect()
+        }
+    }
+}
+
+/// The code units an element can start with, or `None` if undeterminable. For
+/// zero-width assertions this is the set of code units that can sit at a
+/// position where the assertion holds — empty for start/end of text (a
+/// position given back by a repetition always has a preceding character and is
+/// never past the end), `\n` for `(?m:$)`.
+fn elem_first_ranges(elem: &SeqElem, unicode_mode: bool) -> Option<Vec<(u32, u32)>> {
+    match elem {
+        SeqElem::Look(SeqLook::EndLF) => Some(vec![(u32::from(b'\n'), u32::from(b'\n'))]),
+        SeqElem::Look(_) => Some(Vec::new()),
+        SeqElem::GroupStart(_) | SeqElem::GroupEnd(_) => Some(Vec::new()),
+        SeqElem::Optional { elems, .. } => seq_first_ranges(elems, unicode_mode),
+        SeqElem::Lit(bytes) => {
+            let cu = if unicode_mode {
+                core::str::from_utf8(bytes).ok()?.chars().next()? as u32
+            } else {
+                *bytes.first()? as u32
+            };
+            Some(vec![(cu, cu)])
+        }
+        SeqElem::Class(class) | SeqElem::ClassRepeat { class, .. } => Some(class_ranges_u32(class)),
+    }
+}
+
+/// Whether two sets of inclusive ranges intersect. The sets are tiny and not
+/// necessarily sorted, so a quadratic walk is fine.
+fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    a.iter()
+        .any(|&(alo, ahi)| b.iter().any(|&(blo, bhi)| alo <= bhi && blo <= ahi))
 }
 
 /// Recursively populate the group_info_map with all capture groups in the Info tree
@@ -1332,6 +1856,15 @@ pub struct CompileOptions {
     pub delegate_size_limit: Option<usize>,
     /// Optional size limit in bytes for the DFA of each delegated sub-expression.
     pub delegate_dfa_size_limit: Option<usize>,
+    /// Whether the reverse lazy DFAs of variable-length lookbehinds skip the minimum cache
+    /// capacity check, rounding the capacity up instead of failing to build.
+    pub delegate_dfa_skip_cache_capacity_check: bool,
+    /// Optional cap on the number of VM instructions emitted while compiling.
+    /// Subroutine calls are inlined at compile time, so a self- or
+    /// mutually-recursive pattern can expand without bound even while the
+    /// recursion-depth cap is respected; this bounds the emitted instruction
+    /// vector instead. `None` disables the check.
+    pub max_prog_size: Option<usize>,
 }
 
 impl core::fmt::Debug for CompileOptions {
@@ -1357,6 +1890,11 @@ impl core::fmt::Debug for CompileOptions {
             .field("unicode", &self.unicode)
             .field("delegate_size_limit", &self.delegate_size_limit)
             .field("delegate_dfa_size_limit", &self.delegate_dfa_size_limit)
+            .field(
+                "delegate_dfa_skip_cache_capacity_check",
+                &self.delegate_dfa_skip_cache_capacity_check,
+            )
+            .field("max_prog_size", &self.max_prog_size)
             .finish()
     }
 }
@@ -1372,6 +1910,8 @@ impl Default for CompileOptions {
             unicode: true,
             delegate_size_limit: None,
             delegate_dfa_size_limit: None,
+            delegate_dfa_skip_cache_capacity_check: true,
+            max_prog_size: None,
         }
     }
 }
@@ -1384,19 +1924,18 @@ pub fn compile(info: &Info<'_>, options: CompileOptions) -> Result<Prog> {
     populate_group_info_map(&mut group_info_map, info);
 
     let mut c = Compiler {
-        b: VMBuilder::new(info.end_group()),
+        b: VMBuilder::new(info.end_group(), options.max_prog_size),
         options,
         inside_alternation: false,
         group_info_map,
         subroutine_recursion_stack: Vec::new(),
-        root_info: info,
-        delegate_memo: Map::new(),
         previous_capture_slots: Map::new(),
         open_self_referencing_groups: Vec::new(),
+        root_info: info,
+        delegate_memo: Map::new(),
     };
 
-    let mut seek_pattern = String::new();
-    build_seek_pattern(info, &c.group_info_map, 0, &mut seek_pattern, 0);
+    let seek_pattern = build_seek_pattern_string(info, &c.group_info_map, false);
 
     if !c.options.anchored {
         let mut used_seek = false;
@@ -1410,7 +1949,7 @@ pub fn compile(info: &Info<'_>, options: CompileOptions) -> Result<Prog> {
                     c.b.add(Insn::Seek(Seek {
                         inner,
                         pattern: seek_pattern.clone(),
-                    }));
+                    }))?;
                     used_seek = true;
                 }
             }
@@ -1423,25 +1962,25 @@ pub fn compile(info: &Info<'_>, options: CompileOptions) -> Result<Prog> {
             // so that we bump the haystack index by one when failing to match at the current position
             let current_pc = c.b.pc();
             // we are adding 3 instructions, so the current program counter plus 3 gives us the first real instruction
-            c.b.add(Insn::SplitUnanchored(current_pc + 3, current_pc + 1));
-            c.b.add(Insn::Any);
-            c.b.add(Insn::Jmp(current_pc));
+            c.b.add(Insn::SplitUnanchored(current_pc + 3, current_pc + 1))?;
+            c.b.add(Insn::Any)?;
+            c.b.add(Insn::Jmp(current_pc))?;
         }
     }
     if info.start_group() == 1 {
         // add implicit capture group 0 begin
-        c.b.add(Insn::Save(0));
+        c.b.add(Insn::Save(0))?;
     }
     c.visit(info, false)?;
     if info.start_group() == 1 {
         // add implicit capture group 0 end
-        c.b.add(Insn::Save(1));
+        c.b.add(Insn::Save(1))?;
     }
     if c.options.disallow_empty_match_at_eof_after_newline {
-        c.b.add(Insn::RejectEmptyMatchAtEOFFollowingNewline);
+        c.b.add(Insn::RejectEmptyMatchAtEOFFollowingNewline)?;
     }
-    c.b.add(Insn::End);
-    Ok(c.b.build(bytes_mode, seek_pattern, info.max_size))
+    c.b.add(Insn::End)?;
+    Ok(c.b.build(bytes_mode, c.options.unicode, seek_pattern, info.max_size))
 }
 
 struct DelegateBuilder {
@@ -1538,6 +2077,20 @@ impl DelegateBuilder {
                 return Ok(Insn::CharClass(matcher));
             }
         }
+        // Not a single class: try a plain literal/class sequence, which is
+        // also matched natively (see ClassSeqMatcher) and, unlike the single
+        // class above, can record capture-group spans.
+        if let Some(hirs) = &self.hirs {
+            let capture_groups = self.capture_groups.and_then(|r| r.to_option_if_non_empty());
+            if let Some(matcher) = class_seq_matcher_from_hirs(
+                hirs,
+                options,
+                strip_delegate_flags(&self.re).to_string(),
+                capture_groups,
+            ) {
+                return Ok(Insn::ClassSeq(matcher));
+            }
+        }
         Ok(Insn::Delegate(self.build_delegate(options, memo)?))
     }
 
@@ -1598,8 +2151,34 @@ mod tests {
     use crate::fancy_regex::analyze::{analyze, AnalyzeContext};
     use crate::fancy_regex::parse::ExprTree;
     use crate::fancy_regex::vm::Insn::*;
+    use crate::fancy_regex::{BytesMode, Regex, RegexBuilder};
 
     use matches::assert_matches;
+
+    #[test]
+    fn delegate_dfa_size_limit_sets_hybrid_cache_capacity() {
+        let options = CompileOptions {
+            delegate_dfa_size_limit: Some(123_456),
+            ..Default::default()
+        };
+        let config = options_to_raconfig(&options, DelegateUsage::unanchored());
+        assert_eq!(config.get_hybrid_cache_capacity(), 123_456);
+        // the fully compiled DFA size limit must be left alone
+        assert_eq!(
+            config.get_dfa_size_limit(),
+            RaConfig::new().get_dfa_size_limit()
+        );
+    }
+
+    #[test]
+    fn delegate_size_limit_sets_nfa_size_limit() {
+        let options = CompileOptions {
+            delegate_size_limit: Some(54_321),
+            ..Default::default()
+        };
+        let config = options_to_raconfig(&options, DelegateUsage::unanchored());
+        assert_eq!(config.get_nfa_size_limit(), Some(54_321));
+    }
 
     #[cfg_attr(false, track_caller)]
     fn assert_compile_error<T, F>(result: crate::fancy_regex::Result<T>, check: F)
@@ -1646,6 +2225,180 @@ mod tests {
             "no branch should need a forward delegate: {:?}",
             prog
         );
+    }
+
+    #[test]
+    fn class_seq_accepts_safe_mid_sequence_repetition() {
+        let prog = compile_prog_forced_hard(r"\s*=");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_class_seq_insn(&prog[0], r"\s*=");
+        assert_matches!(prog[1], End);
+    }
+
+    #[test]
+    fn class_seq_rejects_overlapping_mid_sequence_repetition() {
+        let prog = compile_prog_forced_hard(r"\s*\s");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_delegate_insn(&prog[0], r"\s*\s", None);
+        assert_matches!(prog[1], End);
+    }
+
+    #[test]
+    fn class_seq_only_accepts_effectively_trailing_lazy_repetition() {
+        let prog = compile_prog_forced_hard(r"x\s*?");
+        assert_eq!(prog.len(), 3, "prog: {:?}", prog);
+        assert_matches!(prog[0], Lit(ref l) if l == "x");
+        assert_class_seq_insn(&prog[1], r"\s*?");
+        assert_matches!(prog[2], End);
+
+        let prog = compile_prog_forced_hard(r"\s*?\d*");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_delegate_insn(&prog[0], r"\s*?\d*", None);
+        assert_matches!(prog[1], End);
+    }
+
+    #[test]
+    fn class_seq_accepts_captures_and_optional_sequences() {
+        let prog = compile_prog_forced_hard(r"\s*(async)?");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_class_seq_capture_insn(&prog[0], r"\s*(async)?", Some(CaptureGroupRange(0, 1)));
+        assert_matches!(prog[1], End);
+
+        let prog = compile_prog_forced_hard(r"(a)?a");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_class_seq_capture_insn(&prog[0], r"(a)?a", Some(CaptureGroupRange(0, 1)));
+        assert_matches!(prog[1], End);
+    }
+
+    #[test]
+    fn class_seq_optimizes_repeat_before_disjoint_repeat_in_hard_context() {
+        // Inside a lookbehind (hard context), \s+ before \w+ can use ClassSeq
+        // because they're disjoint at char level.
+        let prog = compile_prog_forced_hard(r"(?<=x)\s+\w+");
+        assert_eq!(prog.len(), 6, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(prog[1], GoBack(1));
+        assert_matches!(prog[2], Lit(ref l) if l == "x");
+        assert_matches!(prog[3], Restore(0));
+        assert_class_seq_insn(&prog[4], r"\s+\w+");
+        assert_matches!(prog[5], End);
+    }
+
+    #[test]
+    fn class_seq_not_optimized_for_overlapping_repeat_in_trailing_hard_context() {
+        // Inside lookbehind, \s+ before \s - overlapping, so no ClassSeq
+        let prog = compile_prog_forced_hard(r"(?<=x)\s+\s");
+        assert_eq!(prog.len(), 6, "prog: {:?}", prog);
+
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(prog[1], GoBack(1));
+        assert_matches!(prog[2], Lit(ref l) if l == "x");
+        assert_matches!(prog[3], Restore(0));
+        // Should be delegate for overlapping \s+\s
+        assert_delegate_insn(&prog[4], r"\s+\s", None);
+        assert_matches!(prog[5], End);
+    }
+
+    #[test]
+    fn class_seq_not_optimized_for_overlapping_repeat_in_hard_context() {
+        // Inside lookbehind, \s+ before \s - overlapping, so no ClassSeq
+        let prog = compile_prog_forced_hard(r"(?<=x)\s+\s(?!foo)");
+        assert_eq!(prog.len(), 11, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(prog[1], GoBack(1));
+        assert_matches!(prog[2], Lit(ref l) if l == "x");
+        assert_matches!(prog[3], Restore(0));
+        // Should be delegate for overlapping \s+\s
+        assert_char_class_insn(&prog[4], r"\s");
+        assert_matches!(prog[5], Split(4, 6));
+        assert_char_class_insn(&prog[6], r"\s");
+        assert_matches!(prog[7], Split(8, 10));
+        assert_matches!(prog[8], Lit(ref l) if l == "foo");
+        assert_matches!(prog[9], FailNegativeLookAround);
+        assert_matches!(prog[10], End);
+    }
+
+    #[test]
+    fn class_seq_not_optimized_when_negative_lookbehind_follows() {
+        // \s+\w+ but followed by negative lookbehind (?<!foo) - can't optimize
+        // because backtracking into \w+ might be needed to satisfy lookbehind.
+        let prog = compile_prog_forced_hard(r"(?<=x)\s+\w+(?<!foo)");
+        assert_eq!(prog.len(), 13, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(prog[1], GoBack(1));
+        assert_matches!(prog[2], Lit(ref l) if l == "x");
+        assert_matches!(prog[3], Restore(0));
+        // \s+ as backtracking loop
+        assert_char_class_insn(&prog[4], r"\s");
+        assert_matches!(prog[5], Split(4, 6));
+        // \w+ as backtracking loop
+        assert_char_class_insn(&prog[6], r"\w");
+        assert_matches!(prog[7], Split(6, 8));
+        // negative lookbehind
+        assert_matches!(prog[8], Split(9, 12));
+        assert_matches!(prog[9], GoBack(3));
+        assert_matches!(prog[10], Lit(ref l) if l == "foo");
+        assert_matches!(prog[11], FailNegativeLookAround);
+        assert_matches!(prog[12], End);
+    }
+
+    #[cfg(false)]
+    #[test]
+    fn class_seq_not_used_for_non_const_size_in_leftmost_longest() {
+        // Non-const-size fragments are `hard` in leftmost-longest mode
+        // and must be delegated to an engine whose search honors
+        // leftmost-longest semantics - not matched by
+        // `ClassSeqMatcher::run`, which is leftmost-first / deterministic.
+
+        //for re in [r"a*", r"a+", r"a{1,3}", r"a?"] {
+        let re = "a*";
+        let prog = compile_prog_leftmost_longest(re);
+        assert_eq!(prog.len(), 4, "prog: {:?}", prog);
+        assert_matches!(prog[0], Split(1, 3));
+        assert_matches!(prog[1], Lit(ref l) if l == "a");
+        assert_matches!(prog[2], Jmp(0));
+        assert_matches!(prog[3], End);
+
+        let re = "a+";
+        let prog = compile_prog_leftmost_longest(re);
+        assert_eq!(prog.len(), 3, "prog: {:?}", prog);
+        assert_matches!(prog[0], Lit(ref l) if l == "a");
+        assert_matches!(prog[1], Split(0, 2));
+        assert_matches!(prog[2], End);
+
+        let re = "a{1,3}";
+        let prog = compile_prog_leftmost_longest(re);
+        assert_eq!(prog.len(), 5, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save0(0));
+        assert_matches!(
+            prog[1],
+            RepeatGr {
+                lo: 1,
+                hi: 3,
+                next: 4,
+                repeat: 0
+            }
+        );
+        assert_matches!(prog[2], Lit(ref l) if l == "a");
+        assert_matches!(prog[3], Jmp(1));
+        assert_matches!(prog[4], End);
+
+        let re = "a?";
+        let prog = compile_prog_leftmost_longest(re);
+        assert_eq!(prog.len(), 3, "prog: {:?}", prog);
+        assert_matches!(prog[0], Split(1, 2));
+        assert_matches!(prog[1], Lit(ref l) if l == "a");
+        assert_matches!(prog[2], End);
+    }
+
+    #[cfg(false)]
+    #[test]
+    fn class_seq_used_for_const_size_in_leftmost_longest() {
+        // const-size fragments stay easy and may still reach ClassSeq.
+        let prog = compile_prog_leftmost_longest(r"\s{3}");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_class_seq_insn(&prog[0], r"\s{3}");
+        assert_matches!(prog[1], End);
     }
 
     #[test]
@@ -1705,7 +2458,7 @@ mod tests {
         assert_matches!(prog[0], Split(1, 3));
         assert_matches!(prog[1], Lit(ref l) if l == "x");
         assert_matches!(prog[2], FailNegativeLookAround);
-        assert_delegate_insn(&prog[3], "(?:a|b)c", None);
+        assert_class_seq_insn(&prog[3], "(?:a|b)c");
         assert_delegate_insn(&prog[4], "x*", None);
         assert_matches!(prog[5], End);
     }
@@ -1952,54 +2705,35 @@ mod tests {
     #[cfg(true)]
     fn variable_lookbehind_with_required_feature_no_captures_hard_const_size_zero_length() {
         let prog = compile_prog(r"(?<=\bab+)x");
-
-        assert_eq!(prog.len(), 6, "prog: {:?}", prog);
-
-        assert_matches!(prog[0], Save(0));
-        assert_matches!(&prog[1], BackwardsDelegate(ReverseBackwardsDelegate { pattern, dfa: _, cache_pool: _, capture_group_extraction_inner: None, capture_groups: None }) if pattern == "ab+");
-        assert_matches!(prog[2], Insn::Assertion(crate::fancy_regex::Assertion::WordBoundary));
-        assert_matches!(prog[3], Restore(0));
-        assert_matches!(prog[4], Lit(ref l) if l == "x");
-        assert_matches!(prog[5], End);
+        assert!(prog.iter().any(|i| matches!(i,
+            BackwardsDelegate(ReverseBackwardsDelegate { pattern, .. }) if pattern == "ab+"
+        )));
+        assert!(prog
+            .iter()
+            .any(|i| matches!(i, Insn::HardVariableLookbehind(_))));
+        assert!(prog
+            .iter()
+            .any(|i| matches!(i, Insn::Assertion(crate::fancy_regex::Assertion::WordBoundary))));
     }
 
     #[test]
     #[cfg(true)]
     fn variable_lookbehind_with_required_feature_no_captures_hard_const_size_non_zero_length() {
         let prog = compile_prog(r"((.)b+(?<=\1\1b+)x)");
-
-        assert_eq!(prog.len(), 16, "prog: {:?}", prog);
-
-        assert_matches!(prog[0], SaveCaptureGroupStart(0));
-        assert_matches!(prog[1], SaveCaptureGroupStart(1));
-        assert_matches!(prog[2], AnyNoNL);
-        assert_matches!(prog[3], Save(3));
-        assert_matches!(prog[4], Lit(ref l) if l == "b");
-        assert_matches!(prog[5], Split(4, 6));
-        assert_matches!(prog[6], Save(4));
-        assert_matches!(&prog[7], BackwardsDelegate(ReverseBackwardsDelegate { pattern, dfa: _, cache_pool: _, capture_group_extraction_inner: None, capture_groups: None }) if pattern == "b+");
-        assert_matches!(prog[8], GoBack(1));
-        assert_matches!(
-            prog[9],
+        assert!(prog.iter().any(|i| matches!(i,
+            BackwardsDelegate(ReverseBackwardsDelegate { pattern, .. }) if pattern == "b+"
+        )));
+        assert!(prog
+            .iter()
+            .any(|i| matches!(i, Insn::HardVariableLookbehind(_))));
+        assert!(prog.iter().any(|i| matches!(
+            i,
             Backref {
                 slot: 2,
                 casei: false,
-                unicode: true,
+                unicode: true
             }
-        );
-        assert_matches!(prog[10], GoBack(2));
-        assert_matches!(
-            prog[11],
-            Backref {
-                slot: 2,
-                casei: false,
-                unicode: true,
-            }
-        );
-        assert_matches!(prog[12], Restore(4));
-        assert_matches!(prog[13], Lit(ref l) if l == "x");
-        assert_matches!(prog[14], Save(1));
-        assert_matches!(prog[15], End);
+        )));
     }
 
     #[test]
@@ -2018,22 +2752,140 @@ mod tests {
 
     #[test]
     #[cfg(true)]
-    fn variable_lookbehind_with_required_feature_backref_captures() {
-        // currently hard variable lookbehinds are unsupported.
-        // the backref to a capture group inside the variable lookbehind makes the capture group hard
-        let tree = Expr::parse_tree(r"(?<=a(b+))\1").unwrap();
-        let info = analyze(&tree, AnalyzeContext::default()).unwrap();
-        assert_compile_error(
+    fn variable_hard_lookbehind_patterns_compile() {
+        let patterns = vec![
+            r"(a+)(?<=\1)b",
+            r"(a+)\1(?<=\1)b",
+            r"(a+)(b)(?<=\1)c",
+            r"(a+)(?<=\1\1)b",
+            r"(?<=(\G|^\s*\*?)\s*)(?i:(todo\b:?)|(fixme\b:?)|(note\b:?))",
+            r"(?<=([!\&*-/:-=?^|~]|\b(?i:and|contain|in|is|or|not))[\t ]*)\n",
+            r"(?<=a(b+))\1",
+        ];
+        for p in patterns {
+            let prog = compile_prog_no_explicit_group0(p);
+            assert!(
+                prog.iter()
+                    .any(|i| matches!(i, crate::fancy_regex::vm::Insn::HardVariableLookbehind(_))),
+                "HardVariableLookbehind not found in {}: {:?}",
+                p,
+                prog
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn variable_hard_lookbehind_applies_dfa_size_limit() {
+        let prog = compile_prog_with(r"(?<=(a+)\1)x", AnalyzeContext::default(), |info, tree| {
             compile(
-                &info,
+                info,
                 CompileOptions {
-                    anchored: true,
+                    anchored: false,
                     contains_subroutines: tree.contains_subroutines,
+                    delegate_dfa_size_limit: Some(1),
                     ..CompileOptions::default()
                 },
-            ),
-            |e| matches!(e, CompileError::FeatureNotYetSupported(_)),
+            )
+            .unwrap()
+            .body
+        });
+        let lookbehind = prog
+            .iter()
+            .find_map(|i| match i {
+                Insn::HardVariableLookbehind(lb) => Some(lb),
+                _ => None,
+            })
+            .expect("HardVariableLookbehind not found");
+        let config = lookbehind.dfa.get_config();
+        assert!(config.get_skip_cache_capacity_check());
+        // Checks that the configured value was forwarded; there is no API to
+        // read the effective capacity after regex-automata rounds it up.
+        assert_eq!(config.get_cache_capacity(), 1);
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn variable_hard_lookbehind_can_disable_skip_cache_capacity_check() {
+        let tree = Expr::parse_tree(r"(?<=(a+)\1)x").unwrap();
+        let mut info = analyze(&tree, AnalyzeContext::default()).unwrap();
+        let result = compile(
+            &mut info,
+            CompileOptions {
+                anchored: false,
+                contains_subroutines: tree.contains_subroutines,
+                delegate_dfa_size_limit: Some(1),
+                delegate_dfa_skip_cache_capacity_check: false,
+                ..CompileOptions::default()
+            },
         );
+        assert_compile_error(result, |e| matches!(e, CompileError::DfaBuildError(..)));
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn variable_hard_lookbehind_applies_nfa_size_limit() {
+        let tree = Expr::parse_tree(r"(?<=(a+)\1)x").unwrap();
+        let mut info = analyze(&tree, AnalyzeContext::default()).unwrap();
+        let result = compile(
+            &mut info,
+            CompileOptions {
+                anchored: false,
+                contains_subroutines: tree.contains_subroutines,
+                delegate_size_limit: Some(1),
+                ..CompileOptions::default()
+            },
+        );
+        assert_compile_error(result, |e| matches!(e, CompileError::DfaBuildError(..)));
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn variable_hard_lookbehind_debug_output() {
+        // Exercises the Debug impls of `HardVariableLookbehind` and
+        // `ReverseLookbehindPosCheck`, which format the seek pattern and the
+        // save slots but deliberately omit the DFA and cache pool.
+        let prog = compile_prog_no_explicit_group0(r"(a+)(?<=\1)b");
+        assert!(
+            prog.iter().any(|i| matches!(
+                i,
+                Insn::HardVariableLookbehind(crate::fancy_regex::vm::HardVariableLookbehind {
+                    pattern,
+                    end_pos_slot: 5,
+                    candidate_pos_slot: 6,
+                    ..
+                }) if pattern == "a+"
+            )),
+            "HardVariableLookbehind not found or wrong fields: {:?}",
+            prog
+        );
+        assert!(
+            prog.iter().any(|i| matches!(
+                i,
+                Insn::ReverseLookbehindPosCheck {
+                    slot: 5,
+                    candidate_pos_slot: 6,
+                    hard_lb_pc: 11,
+                }
+            )),
+            "ReverseLookbehindPosCheck not found or wrong fields: {:?}",
+            prog
+        );
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn variable_hard_lookbehind_regex_clone() {
+        // `Regex::clone` shares the compiled `Arc<Prog>` rather than cloning
+        // the program, so the clone must still match the same inputs.  This
+        // is the only Clone path exercised at runtime for patterns that emit
+        // a `HardVariableLookbehind` instruction.
+        let r = RegexBuilder::new(r"(a+)(?<=\1)b").build().expect("compile");
+        let r2 = r.clone();
+        let m1 = r.find("aaab").expect("find").unwrap();
+        let m2 = r2.find("aaab").expect("find2").unwrap();
+        assert_eq!(m1.as_str(), m2.as_str());
+        assert_eq!(m1.as_str(), "aaab");
     }
 
     #[test]
@@ -2212,7 +3064,7 @@ mod tests {
         assert_eq!(prog.len(), 12, "prog: {:?}", prog);
 
         assert_matches!(prog[0], SaveCaptureGroupStart(0));
-        assert_delegate_insn(&prog[1], ".(b)", Some(CaptureGroupRange(1, 2)));
+        assert_class_seq_capture_insn(&prog[1], ".(b)", Some(CaptureGroupRange(1, 2)));
         assert_matches!(prog[2], SaveCaptureGroupStart(2));
         assert_char_class_insn(&prog[3], "[^a]");
         assert_matches!(prog[4], Split(3, 5));
@@ -2220,7 +3072,7 @@ mod tests {
         assert_matches!(prog[6], Split(7, 9));
         assert_matches!(prog[7], Lit(ref l) if l == "c");
         assert_matches!(prog[8], FailNegativeLookAround);
-        assert_delegate_insn(&prog[9], r"(\w)", Some(CaptureGroupRange(3, 4)));
+        assert_class_seq_capture_insn(&prog[9], r"(\w)", Some(CaptureGroupRange(3, 4)));
         assert_matches!(prog[10], Save(1));
         assert_matches!(prog[11], End);
     }
@@ -2232,7 +3084,7 @@ mod tests {
         assert_eq!(prog.len(), 7, "prog: {:?}", prog);
 
         assert_matches!(prog[0], SaveCaptureGroupStart(0));
-        assert_delegate_insn(&prog[1], "(.)", Some(CaptureGroupRange(1, 2)));
+        assert_class_seq_capture_insn(&prog[1], "(.)", Some(CaptureGroupRange(1, 2)));
         assert_matches!(prog[2], SaveCaptureGroupStart(1));
         assert_matches!(prog[3], AnyNoNL);
         assert_matches!(prog[4], Save(3));
@@ -2250,9 +3102,79 @@ mod tests {
         assert_matches!(prog[1], SaveCaptureGroupStart(1));
         assert_matches!(prog[2], AnyNoNL);
         assert_matches!(prog[3], Save(3));
-        assert_delegate_insn(&prog[4], "(.)", Some(CaptureGroupRange(1, 2)));
+        assert_class_seq_capture_insn(&prog[4], "(.)", Some(CaptureGroupRange(1, 2)));
         assert_matches!(prog[5], Save(1));
         assert_matches!(prog[6], End);
+    }
+
+    /// Compile a pattern with an explicit `max_prog_size` cap. Returns the
+    /// resulting program, or the compile error if the cap was exceeded.
+    fn compile_prog_with_cap(re: &str, cap: usize) -> Result<Vec<Insn>> {
+        let tree = Expr::parse_tree(re).unwrap();
+        let info = analyze(
+            &tree,
+            AnalyzeContext {
+                explicit_capture_group_0: false,
+                ..Default::default()
+            },
+        )?;
+        compile(
+            &info,
+            CompileOptions {
+                anchored: true,
+                contains_subroutines: tree.contains_subroutines,
+                max_prog_size: Some(cap),
+                ..CompileOptions::default()
+            },
+        )
+        .map(|p| p.body)
+    }
+
+    #[test]
+    fn max_prog_size_caps_recursive_subroutine_expansion() {
+        // `(a|b\g<1>\g<1>)` is not provably non-terminating (the `a` branch
+        // terminates), so analysis passes and the recursive expansion is
+        // materialized at compile time. A tiny cap rejects it with a typed
+        // error instead of letting it grow without bound.
+        let err = compile_prog_with_cap(r"(a|b\g<1>\g<1>)", 4).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::CompileError(ref e) if matches!(e.as_ref(), CompileError::PatternTooComplex)
+            ),
+            "expected PatternTooComplex, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn max_prog_size_disabled_by_default_allows_recursive_pattern() {
+        // With no cap (the default), the recursive pattern compiles as before.
+        let prog = compile_prog(r"(a|b\g<0>\g<0>)");
+        assert!(prog.iter().any(|insn| matches!(insn, Insn::End)));
+    }
+
+    #[test]
+    fn max_prog_size_allows_smaller_programs() {
+        let prog = compile_prog_with_cap(r"abc", 5).unwrap();
+        assert_eq!(prog.len(), 4, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(prog[1], Insn::Lit(ref l) if l == "abc");
+        assert_matches!(prog[2], Save(1));
+        assert_matches!(prog[3], Insn::End);
+    }
+
+    #[test]
+    fn max_prog_size_disallows_larger_programs() {
+        let err = compile_prog_with_cap(r"abc", 3).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::CompileError(ref e) if matches!(e.as_ref(), CompileError::PatternTooComplex)
+            ),
+            "expected PatternTooComplex, got: {:?}",
+            err
+        );
     }
 
     #[test]
@@ -2306,7 +3228,7 @@ mod tests {
         assert_eq!(prog.len(), 3, "prog: {:?}", prog);
 
         assert_matches!(prog[0], ContinueFromPreviousMatchEnd { at_start: true });
-        assert_delegate_insn(&prog[1], r"\s\d", None);
+        assert_class_seq_insn(&prog[1], r"\s\d");
         assert_matches!(prog[2], End);
 
         let prog = compile_prog(r"^\G\s\d");
@@ -2314,8 +3236,44 @@ mod tests {
         assert_eq!(prog.len(), 4, "prog: {:?}", prog);
 
         assert_matches!(prog[1], ContinueFromPreviousMatchEnd { at_start: true });
-        assert_delegate_insn(&prog[2], r"\s\d", None);
+        assert_class_seq_insn(&prog[2], r"\s\d");
         assert_matches!(prog[3], End);
+    }
+
+    #[test]
+    fn word_boundary_outside_lookbehind_delegates_with_alternation() {
+        // Word boundaries are const-size and regex-automata supports them, so
+        // `\b(?:alt)\b` compiles to a single delegated engine regardless of
+        // how many alternatives it has. Previously the whole alternation was
+        // compiled branch by branch on the VM, growing linearly with branch
+        // count (e.g. MATLAB's 6741-instruction `begin` regex).
+        let prog = compile_prog(r"\b(?:abs|accumarray|acos|abcdef|ghijklmnop)\b");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_delegate_insn(
+            &prog[0],
+            r"\b(?:abs|accumarray|acos|abcdef|ghijklmnop)\b",
+            None,
+        );
+        assert_matches!(prog[1], End);
+    }
+
+    #[test]
+    fn word_boundary_inside_lookbehind_stays_on_vm() {
+        // regex-automata's reverse DFA can't run a variable-length lookbehind,
+        // so the alternation *inside* a lookbehind is compiled branch by
+        // branch on the VM (GoBack + Split + per-branch literals), even though
+        // the word boundaries around it would otherwise delegate.
+        let prog = compile_prog(r"\b(?<=\b(?:foo|bar)\b)\b");
+        assert!(
+            prog.iter().any(|insn| matches!(insn, GoBack(_))),
+            "lookbehind should be compiled on the VM: {:?}",
+            prog
+        );
+        assert!(
+            prog.iter().any(|insn| matches!(insn, Lit(s) if s == "foo")),
+            "lookbehind alternation should be compiled branch by branch: {:?}",
+            prog
+        );
     }
 
     #[test]
@@ -2326,8 +3284,171 @@ mod tests {
 
         assert_char_class_insn(&prog[0], r"\w");
         assert_matches!(prog[1], ContinueFromPreviousMatchEnd { at_start: false });
-        assert_delegate_insn(&prog[2], r"\s\d", None);
+        assert_class_seq_insn(&prog[2], r"\s\d");
         assert_matches!(prog[3], End);
+    }
+
+    #[test]
+    fn word_boundary_delegates_as_single_engine_with_backref() {
+        // A backref makes the pattern hard, but the word boundaries are still
+        // const-size and easy. The trailing `\b` is folded into a delegated
+        // engine; the leading `\b` is hard context (the backref follows it),
+        // so it is emitted as a native VM assertion.
+        let prog = compile_prog_no_explicit_group0(r"(\w)\b\1\b");
+        assert_eq!(prog.len(), 12, "prog: {:?}", prog);
+        assert_matches!(prog[0], SplitUnanchored(3, 1));
+        assert_matches!(prog[3], Save(0));
+        assert_matches!(prog[4], SaveCaptureGroupStart(1));
+        assert_matches!(prog[5], CharClass(_));
+        assert_matches!(prog[6], Save(3));
+        assert_matches!(prog[7], Insn::Assertion(crate::fancy_regex::Assertion::WordBoundary));
+        assert_matches!(
+            prog[8],
+            Backref {
+                slot: 2,
+                casei: false,
+                unicode: true
+            }
+        );
+        assert_delegate_insn(&prog[9], r"\b", None);
+        assert_matches!(prog[10], Save(1));
+        assert_matches!(prog[11], End);
+    }
+
+    #[test]
+    fn word_boundary_delegates_inside_hard_concat_with_hard_middle() {
+        // The hard context flows right-to-left, so the trailing `\b` is part
+        // of the delegated suffix. The leading `\b` is easy context (it is
+        // the leftmost element) and is also delegated; the hard backref in
+        // the middle is compiled on the VM.
+        let prog = compile_prog_no_explicit_group0(r"\b(\w)\1\b");
+        assert_eq!(prog.len(), 12, "prog: {:?}", prog);
+        assert_matches!(prog[0], SplitUnanchored(3, 1));
+        assert_matches!(prog[1], Any);
+        assert_matches!(prog[2], Jmp(0));
+        assert_matches!(prog[3], Save(0));
+        assert_delegate_insn(&prog[4], r"\b", None);
+        assert_matches!(prog[5], SaveCaptureGroupStart(1));
+        assert_matches!(prog[6], CharClass(_));
+        assert_matches!(prog[7], Save(3));
+        assert_matches!(
+            prog[8],
+            Backref {
+                slot: 2,
+                casei: false,
+                unicode: true
+            }
+        );
+        assert_delegate_insn(&prog[9], r"\b", None);
+        assert_matches!(prog[10], Save(1));
+        assert_matches!(prog[11], End);
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn word_boundary_inside_lookbehind_compiled_on_vm_with_backref() {
+        // A backref makes the lookbehind hard; the word boundary inside it
+        // stays hard too, so the whole lookbehind is compiled on the VM with
+        // the HardVariableLookbehind reverse-DFA seek path.
+        let prog = compile_prog_no_explicit_group0(r"(?<=(a+)\1)b");
+        assert!(
+            prog.iter()
+                .any(|i| matches!(i, Insn::HardVariableLookbehind(_))),
+            "expected HardVariableLookbehind: {:?}",
+            prog
+        );
+        assert!(
+            prog.iter()
+                .any(|i| matches!(i, Insn::ReverseLookbehindPosCheck { .. })),
+            "lookbehind should use ReverseLookbehindPosCheck: {:?}",
+            prog
+        );
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn word_boundary_after_easy_variable_lookbehind_stays_on_vm() {
+        // A trailing assertion runs before the reverse delegate, so it cannot
+        // reject a start position chosen by that delegate.
+        let prog = compile_prog(r"(?<=\w+\b)x");
+        assert_eq!(prog.len(), 6, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(prog[1], Insn::Assertion(crate::fancy_regex::Assertion::WordBoundary));
+        assert_matches!(
+            &prog[2],
+            BackwardsDelegate(ReverseBackwardsDelegate { pattern, .. }) if pattern == "\\w+"
+        );
+        assert_matches!(prog[3], Restore(0));
+        assert_matches!(prog[4], Lit(ref l) if l == "x");
+        assert_matches!(prog[5], End);
+    }
+
+    #[test]
+    fn word_boundary_in_negated_lookahead_delegates() {
+        // A negative lookahead makes the pattern hard, but the word boundary
+        // inside it is easy and is folded into the delegated negative
+        // lookahead rather than compiled as a separate VM assertion. The
+        // trailing `bar` is a single literal, so it stays a native Lit.
+        let prog = compile_prog(r"\b(?!\bfoo\b)bar");
+        assert_eq!(prog.len(), 6, "prog: {:?}", prog);
+        assert_delegate_insn(&prog[0], r"\b", None);
+        assert_matches!(prog[1], Split(2, 4));
+        assert_delegate_insn(&prog[2], r"\bfoo\b", None);
+        assert_matches!(prog[3], FailNegativeLookAround);
+        assert_matches!(prog[4], Lit(ref l) if l == "bar");
+        assert_matches!(prog[5], End);
+    }
+
+    #[test]
+    fn word_boundary_unicode_and_ascii_modes_match() {
+        // `\b` delegates in both Unicode and ASCII bytes mode, and both must
+        // agree on where word boundaries fall. The ASCII variant is the
+        // regex-automata `WordAscii` look; the Unicode variant is `WordUnicode`.
+        for (re, text, expect) in [
+            (r"\bat\b", "at", true),
+            (r"\bat\b", "cat", false),
+            (r"\bat\b", "at ", true),
+            (r"\bat\b", " at", true),
+            (r"\bat\b", "x at y", true),
+            (r"\bat\b", " bat ", false),
+            (r"\b\d+\b", "42", true),
+            (r"\b\d+\b", "x42y", false),
+            (r"\b\d+\b", "x 42 y", true),
+        ] {
+            let str_re = regex::Regex::new(re).unwrap();
+            assert_eq!(str_re.is_match(text), expect, "str {re} on {text:?}");
+            let ascii_re = RegexBuilder::new(re)
+                .bytes_mode(BytesMode::Ascii)
+                .build()
+                .unwrap();
+            assert_eq!(
+                ascii_re.is_match(text.as_bytes()).unwrap(),
+                expect,
+                "ascii {re} on {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_boundary_at_start_and_end_of_haystack() {
+        // Word boundaries at the very start and end of the haystack must match
+        // when the adjacent character is a word char and fail otherwise.
+        let re = Regex::new(r"\bat\b").unwrap();
+        assert!(re.is_match("at").unwrap());
+        assert!(re.is_match("at ").unwrap());
+        assert!(re.is_match(" at").unwrap());
+        assert!(re.find("x at y").unwrap().is_some());
+        assert!(!re.find("cat").unwrap().is_some());
+    }
+
+    #[test]
+    fn word_boundary_not_boundary_delegates() {
+        // `\B` is the negated word boundary; it is also const-size and easy
+        // outside a lookbehind, so it delegates.
+        let prog = compile_prog(r"\Bfoo\B");
+        assert_eq!(prog.len(), 2, "prog: {:?}", prog);
+        assert_delegate_insn(&prog[0], r"\Bfoo\B", None);
+        assert_matches!(prog[1], End);
     }
 
     #[test]
@@ -2340,13 +3461,48 @@ mod tests {
         assert_matches!(prog[1], Split(2, 6));
         assert_matches!(prog[2], ContinueFromPreviousMatchEnd { at_start: false });
         assert_matches!(prog[3], EndAtomic);
-        assert_delegate_insn(&prog[4], r"\s\d", None);
+        assert_class_seq_insn(&prog[4], r"\s\d");
         assert_matches!(prog[5], Jmp(8));
         assert_matches!(prog[6], EndAtomic);
-        assert_delegate_insn(&prog[7], r"$", None);
+        assert_class_seq_insn(&prog[7], r"$");
         assert_matches!(prog[8], End);
     }
 
+    #[test]
+    #[cfg(true)]
+    fn compile_many_alts_inside_lookbehind_as_variable_lookbehind() {
+        let prog = compile_prog("(?<=hello|world|foo|bar)");
+        assert_eq!(prog.len(), 4, "prog: {:?}", prog);
+        assert_matches!(prog[0], Save(0));
+        assert_matches!(&prog[1], BackwardsDelegate(ReverseBackwardsDelegate { pattern, capture_groups: None, .. }) if pattern == "(?:hello|world|foo|bar)");
+        assert_matches!(prog[2], Restore(0));
+        assert_matches!(prog[3], End);
+    }
+
+    #[test]
+    fn compile_non_const_size_alts_inside_lookbehind() {
+        let prog = compile_prog("(?<=hello|world|foo)");
+        assert_eq!(prog.len(), 17, "prog: {:?}", prog);
+        assert_matches!(prog[0], Split(1, 6));
+        assert_matches!(prog[1], Save(0));
+        assert_matches!(prog[2], GoBack(5));
+        assert_matches!(prog[3], Lit(ref l) if l == "hello");
+        assert_matches!(prog[4], Restore(0));
+        assert_matches!(prog[5], Jmp(16));
+        assert_matches!(prog[6], Split(7, 12));
+        assert_matches!(prog[7], Save(1));
+        assert_matches!(prog[8], GoBack(5));
+        assert_matches!(prog[9], Lit(ref l) if l == "world");
+        assert_matches!(prog[10], Restore(1));
+        assert_matches!(prog[11], Jmp(16));
+        assert_matches!(prog[12], Save(2));
+        assert_matches!(prog[13], GoBack(3));
+        assert_matches!(prog[14], Lit(ref l) if l == "foo");
+        assert_matches!(prog[15], Restore(2));
+        assert_matches!(prog[16], End);
+    }
+
+    #[track_caller]
     fn compile_prog(re: &str) -> Vec<Insn> {
         compile_prog_with(
             re,
@@ -2369,6 +3525,7 @@ mod tests {
         )
     }
 
+    #[track_caller]
     fn compile_prog_no_explicit_group0(re: &str) -> Vec<Insn> {
         compile_prog_with(re, AnalyzeContext::default(), |info, tree| {
             compile(
@@ -2384,6 +3541,7 @@ mod tests {
         })
     }
 
+    #[track_caller]
     fn compile_prog_forced_hard(re: &str) -> Vec<Insn> {
         compile_prog_with(
             re,
@@ -2407,6 +3565,35 @@ mod tests {
         )
     }
 
+    /// Like [`compile_prog_forced_hard`] but with leftmost-longest enabled, so
+    /// non-const-size fragments are promoted to `hard` and must not reach
+    /// `ClassSeqMatcher` (whose run is leftmost-first / deterministic).
+    #[cfg(false)]
+    #[track_caller]
+    fn compile_prog_leftmost_longest(re: &str) -> Vec<Insn> {
+        compile_prog_with(
+            re,
+            AnalyzeContext {
+                explicit_capture_group_0: true,
+                leftmost_longest: true,
+                ..Default::default()
+            },
+            |info, tree| {
+                compile(
+                    info,
+                    CompileOptions {
+                        anchored: true,
+                        contains_subroutines: tree.contains_subroutines,
+                        ..CompileOptions::default()
+                    },
+                )
+                .unwrap()
+                .body
+            },
+        )
+    }
+
+    #[track_caller]
     fn compile_prog_ascii(re: &str) -> Vec<Insn> {
         let tree = Expr::parse_tree_with_flags(re, 0).unwrap();
         let info = analyze(
@@ -2429,6 +3616,7 @@ mod tests {
         .body
     }
 
+    #[track_caller]
     fn compile_prog_with<F>(re: &str, analyze_context: AnalyzeContext, compile_fn: F) -> Vec<Insn>
     where
         F: FnOnce(&mut Info<'_>, &ExprTree) -> Vec<Insn>,
@@ -2443,6 +3631,25 @@ mod tests {
             Insn::Delegate(delegate) => assert_delegate(delegate, re, captures),
             _ => {
                 panic!("Expected Insn::Delegate but was {:#?}", insn);
+            }
+        }
+    }
+
+    /// Assert that `insn` is a native `ClassSeq` for the delegate pattern `re`.
+    fn assert_class_seq_insn(insn: &Insn, re: &str) {
+        assert_class_seq_capture_insn(insn, re, None);
+    }
+
+    /// Assert that `insn` is a native `ClassSeq` for the delegate pattern `re`
+    /// mapping its local groups to `captures`.
+    fn assert_class_seq_capture_insn(insn: &Insn, re: &str, captures: Option<CaptureGroupRange>) {
+        match insn {
+            Insn::ClassSeq(matcher) => {
+                assert_eq!(format!("{:?}", matcher), format!("ClassSeq {}", re));
+                assert_eq!(matcher.capture_groups(), captures);
+            }
+            _ => {
+                panic!("Expected Insn::ClassSeq but was {:#?}", insn);
             }
         }
     }

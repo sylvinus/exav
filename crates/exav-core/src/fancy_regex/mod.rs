@@ -18,8 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-//! fancy-regex 0.19.2 with two fixes merged upstream after it, vendored: see
-//! `README.md` in this directory.
+//! fancy-regex 0.22.0, vendored with exav's own changes: see `README.md` in
+//! this directory.
 
 extern crate alloc;
 
@@ -42,6 +42,7 @@ use regex_automata::Anchored as RaAnchored;
 use regex_automata::Input as RaInput;
 
 mod analyze;
+mod byte_set;
 mod bytes;
 mod compile;
 mod error;
@@ -59,21 +60,24 @@ mod vm;
 use crate::fancy_regex::analyze::can_compile_as_anchored;
 use crate::fancy_regex::analyze::{analyze, AnalyzeContext};
 use crate::fancy_regex::compile::{compile, CompileOptions};
-use crate::fancy_regex::optimize::optimize;
+use crate::fancy_regex::optimize::{optimize, OptimizeOptions};
 use crate::fancy_regex::parse::{ExprTree, NamedGroups, Parser};
 use crate::fancy_regex::parse_flags::*;
 #[cfg(false)]
 use crate::fancy_regex::vm::OPTION_LEFTMOST_LONGEST;
 use crate::fancy_regex::vm::{Prog, OPTION_FIND_NOT_EMPTY, OPTION_NOT_CONTINUED_FROM_PREVIOUS_MATCH};
-pub use crate::fancy_regex::vm::{MAX_STACK, STEP_BYTES};
 
+use bit_set::BitSet;
+
+pub use crate::fancy_regex::byte_set::ByteSet;
 pub use crate::fancy_regex::bytes::MatchBytes;
 pub use crate::fancy_regex::error::{CompileError, Error, ParseError, Result, RuntimeError};
 pub use crate::fancy_regex::expand::Expander;
 pub use crate::fancy_regex::input::{Input, RegexInput};
-pub use crate::fancy_regex::regexset::{RegexSet, RegexSetMatch, RegexSetOptions};
+pub use crate::fancy_regex::regexset::{RegexSet, RegexSetMatch, RegexSetOptions, SetMatches};
 pub use crate::fancy_regex::replacer::{NoExpand, Replacer, ReplacerRef};
 pub use crate::fancy_regex::seek::seek_pattern_is_useful;
+pub use crate::fancy_regex::vm::{MAX_STACK, STEP_BYTES};
 
 /// Controls how the regex engine handles input encoding.
 ///
@@ -167,6 +171,11 @@ enum RegexImpl {
         explicit_capture_group_0: bool,
         /// The actual pattern passed to regex-automata for delegation
         delegated_pattern: String,
+        /// Group indices that are inside {0} (zero-repetition) quantifiers.
+        /// These groups never participate in matching, so their captures
+        /// return None even though they exist in the regex-automata engine
+        /// for correct group-counting.
+        zero_rep_groups: BitSet,
     },
     Fancy {
         prog: Arc<Prog>,
@@ -341,6 +350,9 @@ enum CapturesImpl {
         /// Therefore what is actually capture group 1 should be treated as capture group 0, and all other
         /// capture groups should have their index reduced by one as well to line up with what the pattern specifies.
         explicit_capture_group_0: bool,
+        /// Group indices that are inside {0} (zero-repetition) quantifiers.
+        /// These groups never participate in matching, so their captures return None.
+        zero_rep_groups: BitSet,
     },
     Fancy {
         saves: Vec<usize>,
@@ -353,9 +365,15 @@ impl CapturesImpl {
             CapturesImpl::Wrap {
                 locations,
                 explicit_capture_group_0,
-            } => locations
-                .get_group(i + if *explicit_capture_group_0 { 1 } else { 0 })
-                .map(|span| (span.start, span.end)),
+                zero_rep_groups,
+            } => {
+                if zero_rep_groups.contains(i) {
+                    return None;
+                }
+                locations
+                    .get_group(i + if *explicit_capture_group_0 { 1 } else { 0 })
+                    .map(|span| (span.start, span.end))
+            }
             CapturesImpl::Fancy { saves } => {
                 let slot = i * 2;
                 if slot >= saves.len() {
@@ -376,6 +394,7 @@ impl CapturesImpl {
             CapturesImpl::Wrap {
                 locations,
                 explicit_capture_group_0,
+                ..
             } => locations.group_len() - if *explicit_capture_group_0 { 1 } else { 0 },
             CapturesImpl::Fancy { saves } => saves.len() / 2,
         }
@@ -504,6 +523,13 @@ struct RegexOptions {
     syntaxc: SyntaxConfig,
     delegate_size_limit: Option<usize>,
     delegate_dfa_size_limit: Option<usize>,
+    delegate_dfa_skip_cache_capacity_check: bool,
+    /// Optional cap on the number of VM instructions emitted while compiling.
+    /// Subroutine calls are inlined at compile time, so a self- or
+    /// mutually-recursive pattern can expand without bound even while the
+    /// recursion-depth cap is respected; this bounds the emitted instruction
+    /// vector instead. `None` disables the check.
+    max_prog_size: Option<usize>,
     oniguruma_mode: bool,
     ignore_numbered_groups_when_named_groups_exist: bool,
     hard_regex_runtime_options: HardRegexRuntimeOptions,
@@ -514,6 +540,13 @@ struct RegexOptions {
     /// the set only ever searches them anchored at candidate positions, where
     /// a prefilter is never consulted, so building one wastes time and memory.
     delegate_prefilter: bool,
+    /// Whether the expression tree should be optimized before analysis/compilation.
+    /// When disabled, the parsed expression is compiled as-is, without the
+    /// KeepOut/\K, trailing-lookahead, and nested-repeat rewrites that `optimize`
+    /// performs. This is mainly useful for differential testing: it lets callers
+    /// compare a pattern against its optimized form, or compile a pattern without
+    /// optimization entirely.
+    optimize: bool,
     #[cfg(false)]
     leftmost_longest: bool,
 }
@@ -532,6 +565,11 @@ impl fmt::Debug for RegexOptions {
             .field("syntaxc", &self.syntaxc)
             .field("delegate_size_limit", &self.delegate_size_limit)
             .field("delegate_dfa_size_limit", &self.delegate_dfa_size_limit)
+            .field(
+                "delegate_dfa_skip_cache_capacity_check",
+                &self.delegate_dfa_skip_cache_capacity_check,
+            )
+            .field("max_prog_size", &self.max_prog_size)
             .field("oniguruma_mode", &self.oniguruma_mode)
             .field(
                 "ignore_numbered_groups_when_named_groups_exist",
@@ -542,7 +580,8 @@ impl fmt::Debug for RegexOptions {
                 &self.hard_regex_runtime_options,
             )
             .field("seek_filter", &seek_filter_desc)
-            .field("delegate_prefilter", &self.delegate_prefilter);
+            .field("delegate_prefilter", &self.delegate_prefilter)
+            .field("optimize", &self.optimize);
         #[cfg(false)]
         debug.field("leftmost_longest", &self.leftmost_longest);
         debug.finish()
@@ -555,12 +594,15 @@ impl Default for RegexOptions {
             syntaxc: SyntaxConfig::new().unicode(true),
             delegate_size_limit: None,
             delegate_dfa_size_limit: None,
+            delegate_dfa_skip_cache_capacity_check: true,
+            max_prog_size: None,
             oniguruma_mode: false,
             ignore_numbered_groups_when_named_groups_exist: false,
             hard_regex_runtime_options: HardRegexRuntimeOptions::default(),
             bytes_mode: BytesMode::default(),
             seek_filter: None, // when we are ready to enable seek by default, use: `Some(seek_pattern_is_useful)`
             delegate_prefilter: true,
+            optimize: true,
             #[cfg(false)]
             leftmost_longest: false,
         }
@@ -575,6 +617,7 @@ struct HardRegexRuntimeOptions {
     allow_input_assertion_overrides: bool,
     #[cfg(false)]
     leftmost_longest: bool,
+    backref_fold: Option<fn(char) -> char>,
 }
 
 impl RegexOptions {
@@ -584,6 +627,17 @@ impl RegexOptions {
         } else {
             0
         }
+    }
+
+    /// Whether the parsed expression tree should be run through the optimization
+    /// pass before analysis/compilation. The optimization is skipped when the
+    /// user has explicitly disabled it via
+    /// `RegexOptionsBuilder::optimize(false)`. When `find_not_empty` is set the
+    /// pass still runs, but `optimize()` is told to skip the KeepOut and
+    /// trailing-lookahead rewrites (which would make the pattern
+    /// delegatable, and the Wrap path can't reject empty matches).
+    fn should_optimize(&self) -> bool {
+        self.optimize
     }
 
     fn compute_flags(&self) -> u32 {
@@ -619,6 +673,7 @@ impl Default for HardRegexRuntimeOptions {
         HardRegexRuntimeOptions {
             backtrack_limit: 1_000_000,
             find_not_empty: false,
+            backref_fold: None,
             disallow_empty_match_at_eof_after_newline: false,
             allow_input_assertion_overrides: false,
             #[cfg(false)]
@@ -765,21 +820,56 @@ impl RegexOptionsBuilder {
         self
     }
 
-    /// Set the approximate size of the cache used by the DFA.
+    /// Set the approximate capacity, in bytes, of the cache used by the lazy DFA of delegated
+    /// regexes.
     ///
-    /// This option is forwarded from the wrapped `regex` crate. Note that depending on the used
-    /// regex features there may be multiple delegated sub-regexes fed to the `regex` crate. As
-    /// such the actual limit is closer to `<number of delegated regexes> *
-    /// delegate_dfa_size_limit`.
+    /// This corresponds to `hybrid_cache_capacity` in regex-automata, and has the same meaning as
+    /// `RegexBuilder::dfa_size_limit` in the `regex` crate. Note that depending on the used
+    /// regex features there may be multiple delegated sub-regexes. As such the actual limit is
+    /// closer to `<number of delegated regexes> * delegate_dfa_size_limit`.
+    ///
+    /// Patterns with a variable-length lookbehind additionally build a dedicated reverse lazy
+    /// DFA. If the limit is below the minimum cache capacity that DFA needs (which depends on the
+    /// NFA size of the lookbehind body and can reach several MiB to tens of MiB for large
+    /// repetitions of Unicode classes), it is rounded up to that minimum instead of causing a
+    /// compile error.
     pub fn delegate_dfa_size_limit(&mut self, limit: usize) -> &mut Self {
         self.options.delegate_dfa_size_limit = Some(limit);
+        self
+    }
+
+    /// Configure whether the reverse lazy DFA built for a variable-length lookbehind may exceed
+    /// the limit set by [`delegate_dfa_size_limit`](Self::delegate_dfa_size_limit) (or the
+    /// default) when it needs a larger minimum cache capacity.
+    ///
+    /// When `true` (the default), the cache capacity is rounded up to the minimum that the DFA
+    /// requires. When `false`, the limit is strictly honoured and a pattern whose DFA needs more
+    /// capacity fails to compile with [`CompileError::DfaBuildError`]. Like
+    /// [`RegexSetOptions::overlapping_dfa_skip_cache_capacity_check`], this only affects DFAs
+    /// that fancy-regex builds itself; ordinary delegated sub-regexes are unaffected.
+    pub fn delegate_dfa_skip_cache_capacity_check(&mut self, yes: bool) -> &mut Self {
+        self.options.delegate_dfa_skip_cache_capacity_check = yes;
+        self
+    }
+
+    /// Set the maximum number of VM instructions the compiled program may
+    /// contain. Subroutine calls are inlined at compile time, so a self- or
+    /// mutually-recursive pattern can expand without bound even while the
+    /// recursion-depth cap is respected; this bounds the emitted instruction
+    /// vector instead. If exceeded, compilation returns
+    /// `CompileError::PatternTooComplex`. `None` (the default) disables the
+    /// check, preserving the previous behavior.
+    pub fn max_prog_size(&mut self, limit: usize) -> &mut Self {
+        self.options.max_prog_size = Some(limit);
         self
     }
 
     /// Require that matches are non-empty (i.e. match at least one character).
     ///
     /// When this is enabled, any match attempt that would result in a zero-length match is
-    /// rejected.
+    /// rejected. The rejection happens on the VM path, so any sub-expression that could
+    /// produce an empty match is promoted to `hard` during analysis and the whole pattern is
+    /// compiled to the VM — the delegated (`Wrap`) path has no way to reject empty matches.
     ///
     /// Default is `false`.
     ///
@@ -788,8 +878,83 @@ impl RegexOptionsBuilder {
     /// `CompileError::PatternCanNeverMatch` instead of silently constructing a regex that can never
     /// return a result. This catches the user error at compile time rather than allowing the
     /// combination to execute pointlessly at runtime.
+    ///
+    /// N.B. Because the pattern must stay on the VM, the KeepOut (`\K`) and trailing
+    /// positive-lookahead rewrites are skipped during optimization when `find_not_empty` is set
+    /// (see `OptimizeOptions` in `fancy_regex::internal`): both wrap the prefix in an explicit
+    /// capture group 0, which is what would otherwise flip `info.hard` to `false` and let the
+    /// pattern delegate to regex-automata. The safe rewrites (nested-repeat simplification and
+    /// ambiguous-concat-repeat rewriting) are still applied.
     pub fn find_not_empty(&mut self, yes: bool) -> &mut Self {
         self.options.hard_regex_runtime_options.find_not_empty = yes;
+        self
+    }
+
+    /// Set the function used to compare a case-insensitive backreference with the text
+    /// captured by the group it refers to.
+    ///
+    /// When this is set, a case-insensitive backreference matches if the function maps each
+    /// character of the text at the current position and the character at the same place in
+    /// the captured text to the same character. The matched text can have a different length
+    /// in bytes than the captured text. Backreferences that are not case-insensitive are not
+    /// affected.
+    ///
+    /// This is useful for emulating engines that don't use Unicode simple case folding for
+    /// backreferences. For example, Python's `re` module compares the lowercase of each
+    /// character.
+    ///
+    /// Default is `None`, which compares using Unicode simple case folding (or ASCII case
+    /// folding if unicode mode is disabled).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fancy_regex::RegexBuilder;
+    /// // With simple case folding, `ς` (final sigma) is equal to `σ`
+    /// let re = RegexBuilder::new(r"(?i)(σ)\1").build().unwrap();
+    /// assert!(re.is_match("σς").unwrap());
+    ///
+    /// // But `ς` is its own lowercase
+    /// let re = RegexBuilder::new(r"(?i)(σ)\1")
+    ///     .backref_fold(Some(|c| c.to_lowercase().next().unwrap_or(c)))
+    ///     .build()
+    ///     .unwrap();
+    /// assert!(!re.is_match("σς").unwrap());
+    /// assert!(re.is_match("σΣ").unwrap());
+    /// ```
+    pub fn backref_fold(&mut self, fold: Option<fn(char) -> char>) -> &mut Self {
+        self.options.hard_regex_runtime_options.backref_fold = fold;
+        self
+    }
+
+    /// Enable or disable the expression-tree optimization pass.
+    ///
+    /// When enabled (the default), the parsed expression tree is rewritten before
+    /// analysis/compilation. The rewrite has two tiers (see
+    /// [`OptimizeOptions`](crate::fancy_regex::internal::OptimizeOptions)):
+    ///
+    /// - **Always applied**: nested-repeat simplification and ambiguous-concat-repeat
+    ///   rewriting.
+    /// - **Skipped when `find_not_empty` is set**: KeepOut (`\K`) and trailing
+    ///   positive-lookahead hoisting, because both would make the pattern
+    ///   delegatable and the delegated path can't reject empty matches.
+    ///
+    /// When disabled, the tree is compiled as-is, and the VM does not check the
+    /// first instruction before it starts a match attempt at each position.
+    ///
+    /// This is primarily intended for differential testing, where comparing a
+    /// pattern against its optimized form (or against a non-optimized build)
+    /// helps verify that the optimization preserves match semantics.
+    ///
+    /// Disabling this flag also affects the prefilter helpers
+    /// ([`start_bytes`](Self::start_bytes) and
+    /// [`required_bytes`](Self::required_bytes)): they analyze the same tree
+    /// that would be compiled, so with optimization disabled they report the
+    /// start/required bytes of the un-optimized tree.
+    ///
+    /// Default is `true`.
+    pub fn optimize(&mut self, yes: bool) -> &mut Self {
+        self.options.optimize = yes;
         self
     }
 
@@ -890,10 +1055,11 @@ impl RegexOptionsBuilder {
     ///
     /// # Swapped order quantifiers
     ///
-    /// `fancy-regex` would normally treat `x{0,3}` as a syntax error because the minimum is
+    /// `fancy-regex` would normally treat `x{3,0}` as a syntax error because the minimum is
     /// greater than the maximum. In Oniguruma mode, the limits are swapped (behaving as
-    /// `x{3,0}`) and the resulting repeat is treated as atomic (possessive), matching
-    /// Oniguruma's behavior.
+    /// `x{0,3}`) and the resulting repeat is treated as atomic (possessive), matching
+    /// Oniguruma's behavior. A `?` after it is another quantifier rather than a lazy
+    /// modifier, so `x{3,0}?` is equivalent to `(?:x{3,0})?`.
     ///
     /// # Adjacent quantifiers
     ///
@@ -905,12 +1071,49 @@ impl RegexOptionsBuilder {
     /// possessive). In Oniguruma mode, `+` after a user-specified `{...}` repeat is treated
     /// as another repeat modifier — `x{2}+` is equivalent to `(?:x{2})+`.
     ///
+    /// The same goes for `?` after a fixed `{n}` repeat: outside Oniguruma mode `x{2}?` is lazy,
+    /// and in Oniguruma mode it is equivalent to `(?:x{2})?`. `x{2,2}?` is lazy in both modes.
+    ///
+    /// Oniguruma also reads a `+` after a lazy quantifier as another repeat, so `x*?+` means
+    /// `(?:x*?)+` there. That isn't supported yet, so in Oniguruma mode `x*?+` is a parse error;
+    /// write `(?:x*?)+` instead. Outside Oniguruma mode it makes the lazy `x*?` possessive.
+    ///
+    /// Whitespace and comments between a quantifier and a `?` or `+` modifier are normally
+    /// skipped, so `(?x)x* ?` is lazy. Oniguruma only reads the modifier right after the
+    /// quantifier, so in Oniguruma mode it is another repeat there, and `(?x)x* ?` is
+    /// equivalent to `(?:x*)?`.
+    ///
+    /// # Empty interval
+    ///
+    /// `fancy-regex` normally treats `x{,}` as `x{0,}`. Oniguruma requires at least one of
+    /// the limits, so in Oniguruma mode `{,}` matches the literal text `{,}`. `x{,3}` is
+    /// `x{0,3}` in both modes.
+    ///
+    /// Inside an interval, `(?#...)` comments are normally skipped, and so are whitespace
+    /// and `#` comments with the `x` flag, so `(?x)x{1, 3}` is `x{1,3}`. Oniguruma doesn't
+    /// skip them there, so in Oniguruma mode the `{` is literal text, like for other invalid
+    /// intervals, and `(?x)x{1, 3}` matches the literal text `x{1,3}`.
+    ///
     /// # Start of line (`^`) in multiline mode
     ///
     /// In multiline mode (`(?m)`), `^` normally matches at the start of the input and after
     /// any newline. In Oniguruma mode, it additionally rejects a match at the absolute end of
     /// the input when it is preceded by a trailing newline.
     /// Inside lookarounds, `^` behaves as a plain line start without the end-of-input rejection.
+    ///
+    /// # Control character escapes
+    ///
+    /// `\cX` and `\C-X` are normally rejected as invalid escapes. In Oniguruma mode they match
+    /// the control character for *X*, e.g. `\ca` and `\C-a` match `\x01` and `\c?` matches
+    /// `\x7F`.
+    ///
+    /// # Whitespace in hex escapes
+    ///
+    /// Inside a hex escape, `(?#...)` comments are normally skipped, and so are whitespace
+    /// and `#` comments with the `x` flag, so `(?x)\x{41 42}` is U+4142. Oniguruma doesn't
+    /// skip them there, and reads `\x{41 42}` as the two characters `AB`. That isn't
+    /// supported yet, so in Oniguruma mode whitespace or a comment inside a `\x`, `\u` or
+    /// `\U` escape is a parse error.
     ///
     /// ## Example
     ///
@@ -988,6 +1191,66 @@ impl RegexOptionsBuilder {
             .hard_regex_runtime_options
             .allow_input_assertion_overrides = yes;
         self
+    }
+
+    /// Whether to build a prefilter for this Regex.
+    /// If you only do anchored search, the prefilter would not be used and would just waste
+    /// time and memory to build it.
+    pub fn build_delegate_prefilter(&mut self, yes: bool) -> &mut Self {
+        self.options.delegate_prefilter = yes;
+        self
+    }
+
+    /// Computes the bytes a match of `pattern` can start with, without compiling it.
+    ///
+    /// The possible return values are:
+    ///
+    /// - `Ok(Some(set))`: a byte set could be built and you can quickly check whether a byte
+    ///   could match the pattern without calling the regex
+    /// - `Ok(None)`: we couldn't built a byte set from the pattern so any byte could match
+    /// - `Err(..)`: the pattern is invalid
+    ///
+    /// This is useful if you are building your own prefilter.
+    ///
+    /// The pattern is parsed and then run through the same expression-tree
+    /// optimization pass that [`Regex::new`](Regex::new) applies before
+    /// compiling (see [`RegexOptionsBuilder::optimize`](Self::optimize)), so the
+    /// returned set reflects the tree that would actually be compiled — for
+    /// example, a trailing positive lookahead is hoisted out before the start
+    /// bytes are computed. When optimization is disabled, the parsed tree is
+    /// analyzed as-is.
+    ///
+    /// ```
+    /// # use fancy_regex::RegexOptionsBuilder;
+    /// let builder = RegexOptionsBuilder::new();
+    /// let set = builder.start_bytes(r"fn|let|impl").unwrap().unwrap();
+    /// assert_eq!(set.iter().collect::<Vec<_>>(), vec![b'f', b'i', b'l']);
+    /// assert!(builder.start_bytes(r"a?").unwrap().is_none());
+    /// ```
+    pub fn start_bytes(&self, pattern: &str) -> Result<Option<ByteSet>> {
+        crate::fancy_regex::byte_set::start_bytes(pattern, &self.options)
+    }
+
+    /// Returns the [ByteSet] for the required bytes of the given pattern.
+    /// For example, a pattern `a?b` will unconditionally require `b` to be found in the
+    /// haystack. This means that for a haystack like `aaa` the pattern will _never_ match and
+    /// we can know that without even compiling the regex.
+    /// An empty set means there's nothing actionable.
+    ///
+    /// As with [`start_bytes`](Self::start_bytes), the pattern is parsed and run
+    /// through the same expression-tree optimization pass that
+    /// [`Regex::new`](Regex::new) applies before compiling, so the returned set
+    /// reflects the tree that would actually be compiled. When optimization is
+    /// disabled, the parsed tree is analyzed as-is.
+    ///
+    /// ```
+    /// # use fancy_regex::RegexOptionsBuilder;
+    /// let builder = RegexOptionsBuilder::new();
+    /// let set = builder.required_bytes(r"a?b").unwrap();
+    /// assert_eq!(set.iter().collect::<Vec<_>>(), vec![b'b']);
+    /// ```
+    pub fn required_bytes(&self, pattern: &str) -> Result<ByteSet> {
+        crate::fancy_regex::byte_set::required_bytes(pattern, &self.options)
     }
 }
 
@@ -1068,6 +1331,18 @@ impl RegexBuilder {
         self
     }
 
+    /// See [`RegexOptionsBuilder::delegate_dfa_skip_cache_capacity_check`]
+    pub fn delegate_dfa_skip_cache_capacity_check(&mut self, yes: bool) -> &mut Self {
+        self.options.delegate_dfa_skip_cache_capacity_check(yes);
+        self
+    }
+
+    /// See [`RegexOptionsBuilder::max_prog_size`]
+    pub fn max_prog_size(&mut self, limit: usize) -> &mut Self {
+        self.options.max_prog_size(limit);
+        self
+    }
+
     /// See [`RegexOptionsBuilder::oniguruma_mode`]
     pub fn oniguruma_mode(&mut self, yes: bool) -> &mut Self {
         self.options.oniguruma_mode(yes);
@@ -1089,6 +1364,18 @@ impl RegexBuilder {
     /// See [`RegexOptionsBuilder::find_not_empty`]
     pub fn find_not_empty(&mut self, yes: bool) -> &mut Self {
         self.options.find_not_empty(yes);
+        self
+    }
+
+    /// See [`RegexOptionsBuilder::backref_fold`]
+    pub fn backref_fold(&mut self, fold: Option<fn(char) -> char>) -> &mut Self {
+        self.options.backref_fold(fold);
+        self
+    }
+
+    /// See [`RegexOptionsBuilder::optimize`]
+    pub fn optimize(&mut self, yes: bool) -> &mut Self {
+        self.options.optimize(yes);
         self
     }
 
@@ -1175,16 +1462,20 @@ impl Regex {
         #[cfg(false)]
         let leftmost_longest = options.leftmost_longest;
 
-        let requires_capture_group_fixup = if find_not_empty {
-            // if the find_not_empty flag is set, we skip optimizations
-            // partially because we have to go though the VM anyway
-            // partially because having the last instruction of the expression not have
-            // ix be at the end of capture group 0 ruins our empty match checking logic.
+        let requires_capture_group_fixup = if !options.should_optimize() {
+            // Optimization is disabled, either because the user explicitly asked
+            // for it (`RegexOptionsBuilder::optimize(false)`) or because
+            // `find_not_empty` is set — in that case the pattern is always
+            // compiled via the VM anyway, and having the last instruction of the
+            // expression not be at the end of capture group 0 ruins the empty
+            // match checking logic. Compile the tree as-is.
             false
         } else {
             // try to optimize the expression tree so that a hard pattern could become easy
-            // with a fixup of the capture groups
-            optimize(&mut tree)
+            // with a fixup of the capture groups. `find_not_empty` is passed through so
+            // the KeepOut/trailing-lookahead rewrites (which would make the pattern
+            // delegatable, and the Wrap path can't reject empty matches) are skipped.
+            optimize(&mut tree, OptimizeOptions { find_not_empty })
         };
         let info = analyze(
             &tree,
@@ -1218,6 +1509,8 @@ impl Regex {
                     && !matches!(options.bytes_mode, BytesMode::Ascii),
                 delegate_size_limit: options.delegate_size_limit,
                 delegate_dfa_size_limit: options.delegate_dfa_size_limit,
+                delegate_dfa_skip_cache_capacity_check: options
+                    .delegate_dfa_skip_cache_capacity_check,
                 // The remaining fields (anchored, contains_subroutines, seek_filter,
                 // disallow_empty_match_at_eof_after_newline) are irrelevant for a plain
                 // delegate compile in the easy path and their defaults are correct.
@@ -1237,6 +1530,7 @@ impl Regex {
             // string path for anything the translator doesn't cover.
             let utf8 = matches!(compile_options.bytes_mode, BytesMode::Unicode);
             let mut hir_ctx = to_hir::HirCtx::new(compile_options.unicode, utf8);
+            hir_ctx.enable_preserve_zero_rep_captures();
             let inner = match to_hir::expr_to_hir(&tree.expr, &mut hir_ctx) {
                 Some(hir) => compile::compile_inner_from_hir(&hir, &compile_options, usage)?,
                 None => compile::compile_inner(&re_cooked, &compile_options, usage)?,
@@ -1247,12 +1541,13 @@ impl Regex {
                     pattern,
                     explicit_capture_group_0: requires_capture_group_fixup,
                     delegated_pattern: re_cooked,
+                    zero_rep_groups: hir_ctx.into_zero_rep_groups(),
                 },
                 named_groups: Arc::new(tree.named_groups),
             });
         }
 
-        let prog = compile(
+        let mut prog = compile(
             &info,
             CompileOptions {
                 anchored: can_compile_as_anchored(&tree.expr),
@@ -1264,8 +1559,14 @@ impl Regex {
                     && !matches!(options.bytes_mode, BytesMode::Ascii),
                 delegate_size_limit: options.delegate_size_limit,
                 delegate_dfa_size_limit: options.delegate_dfa_size_limit,
+                delegate_dfa_skip_cache_capacity_check: options
+                    .delegate_dfa_skip_cache_capacity_check,
+                max_prog_size: options.max_prog_size,
             },
         )?;
+        if !options.should_optimize() {
+            prog.unanchored_first = None;
+        }
         Ok(Regex {
             inner: RegexImpl::Fancy {
                 prog: Arc::new(prog),
@@ -1645,11 +1946,13 @@ impl Regex {
             RegexImpl::Wrap {
                 inner,
                 explicit_capture_group_0,
+                zero_rep_groups,
                 ..
             } => {
                 // find_not_empty patterns are always compiled as Fancy, so find_not_empty is
                 // always false here.
                 let explicit = *explicit_capture_group_0;
+                let zero_rep_groups = zero_rep_groups.clone();
                 let mut locations = inner.create_captures();
                 let mut delegated_input = ra_input(input);
                 if input.is_anchored() {
@@ -1660,6 +1963,7 @@ impl Regex {
                     inner: CapturesImpl::Wrap {
                         locations,
                         explicit_capture_group_0: explicit,
+                        zero_rep_groups,
                     },
                     named_groups,
                     input: haystack,
@@ -1724,8 +2028,12 @@ impl Regex {
     pub fn capture_names(&self) -> CaptureNames<'_> {
         let mut names = Vec::new();
         names.resize(self.captures_len(), None);
-        for (name, &i) in self.named_groups.iter() {
-            names[i] = Some(name.as_str());
+        for (name, groups) in self.named_groups.iter() {
+            for &i in groups {
+                if let Some(slot) = names.get_mut(i) {
+                    *slot = Some(name.as_str());
+                }
+            }
         }
         CaptureNames(names.into_iter())
     }
@@ -2089,7 +2397,10 @@ impl<'t, S: input::Input + ?Sized> Captures<'t, S> {
     /// Returns the match for a named capture group.  Returns `None` the capture
     /// group did not match or if there is no group with the given name.
     pub fn name(&self, name: &str) -> Option<S::Match<'t>> {
-        self.named_groups.get(name).and_then(|i| self.get(*i))
+        self.named_groups
+            .get(name)
+            .and_then(|groups| groups.last())
+            .and_then(|i| self.get(*i))
     }
 
     /// Iterate over the captured groups in order in which they appeared in the regex. The first
@@ -2361,6 +2672,25 @@ pub enum AstNode {
         /// Optional relative recursion level for the backreference
         relative_recursion_level: Option<isize>,
     },
+    /// An escape like `\12` which is a backreference if that many capture groups have been
+    /// opened before it, and an octal escape otherwise (Oniguruma mode only).
+    ///
+    /// Whether a capture group is counted depends on the whole pattern, for example plain groups
+    /// are not counted when named groups are present and unnamed groups are ignored, so this is
+    /// decided when resolving instead of when parsing.
+    BackrefOrOctalEscape {
+        /// The number of the group if this is a backreference
+        number: usize,
+        /// Whether the backreference matching is case-insensitive or not
+        casei: bool,
+        /// The character if this is an octal escape, or `None` if its value does not fit in a byte
+        octal: Option<Box<Expr>>,
+        /// The source text of the octal escape, used to report an invalid value
+        escape: String,
+        /// The digits that follow the octal escape and are matched as literals, if this is an
+        /// octal escape. For example the `4` in `\1234`.
+        trailing_digits: String,
+    },
     /// Subroutine Call
     SubroutineCall(CaptureGroupTarget),
     /// Backreference exists condition `(?(name)...)` or `(?(1)...)` - unresolved target.
@@ -2597,6 +2927,9 @@ pub enum Assertion {
 }
 
 impl Assertion {
+    /// Whether this assertion is const-size and must be considered for
+    /// delegation. Word boundaries and `\Z` are const-size; everything else
+    /// (start/end of line/text) is handled by other analysis branches.
     pub(crate) fn is_always_hard(&self) -> bool {
         use Assertion::*;
         matches!(
@@ -2611,6 +2944,27 @@ impl Assertion {
                 // `\Z` needs custom trailing-newline handling.
                 | EndTextIgnoreTrailingNewlines { .. }
         )
+    }
+
+    /// Whether this assertion forces the containing expression onto the VM.
+    ///
+    /// Word boundaries (`\b`, `\B`, `\<`, `\>`) are only hard inside a
+    /// lookbehind: regex-automata's reverse DFA can't run a variable-length
+    /// lookbehind, so the whole lookbehind is compiled on the VM. Outside a
+    /// lookbehind the engine supports word boundaries, so they can be
+    /// delegated — which is what keeps patterns like `\b(?:foo|bar|baz)\b`
+    /// a single delegate instead of one branch per alternative. The
+    /// half-boundary variants (`\<half`, `\>half`) and `\Z` are always hard:
+    /// regex-automata has no half-boundary look, and `\Z` needs custom
+    /// trailing-newline handling.
+    pub(crate) fn is_hard_in_lookbehind(&self, in_lookbehind: bool) -> bool {
+        use Assertion::*;
+        match self {
+            LeftWordHalfBoundary | RightWordHalfBoundary => true,
+            EndTextIgnoreTrailingNewlines { .. } => true,
+            LeftWordBoundary | RightWordBoundary | WordBoundary | NotWordBoundary => in_lookbehind,
+            _ => true,
+        }
     }
 }
 
@@ -2773,22 +3127,27 @@ impl Expr {
     /// Returns `true` if any descendant of this expression (not including itself)
     /// satisfies the given predicate.
     ///
-    /// This performs an iterative depth-first search using [`children_iter`](Self::children_iter).
+    /// This performs a recursive depth-first search using [`children_iter`](Self::children_iter).
     pub fn has_descendant(&self, predicate: impl Fn(&Expr) -> bool) -> bool {
-        let mut stack: Vec<&Expr> = self.children_iter().collect();
-        while let Some(expr) = stack.pop() {
-            if predicate(expr) {
-                return true;
-            }
-            stack.extend(expr.children_iter());
+        fn go(expr: &Expr, predicate: &dyn Fn(&Expr) -> bool) -> bool {
+            expr.children_iter()
+                .any(|child| predicate(child) || go(child, predicate))
         }
-        false
+        go(self, &predicate)
     }
 
     /// Returns `true` if this expression or any of its descendants satisfies the
     /// given predicate.
+    ///
+    /// This performs a recursive depth-first search using [`children_iter`](Self::children_iter).
     pub fn has_descendant_or_self(&self, predicate: impl Fn(&Expr) -> bool) -> bool {
-        predicate(self) || self.has_descendant(predicate)
+        fn go(expr: &Expr, predicate: &dyn Fn(&Expr) -> bool) -> bool {
+            if predicate(expr) {
+                return true;
+            }
+            expr.children_iter().any(|child| go(child, predicate))
+        }
+        go(self, &predicate)
     }
 
     /// Returns an iterator over the immediate children of this expression.
@@ -2840,6 +3199,12 @@ impl Expr {
                 Assertion::StartLine { crlf: true } | Assertion::StartLineOniguruma { crlf: true },
             ) => buf.push_str("(?Rm:^)"),
             Expr::Assertion(Assertion::EndLine { crlf: true }) => buf.push_str("(?Rm:$)"),
+            Expr::Assertion(Assertion::WordBoundary) => buf.push_str("\\b"),
+            Expr::Assertion(Assertion::NotWordBoundary) => buf.push_str("\\B"),
+            Expr::Assertion(Assertion::LeftWordBoundary) => buf.push_str("\\<"),
+            Expr::Assertion(Assertion::RightWordBoundary) => buf.push_str("\\>"),
+            Expr::Assertion(Assertion::LeftWordHalfBoundary) => buf.push_str("\\b{start-half}"),
+            Expr::Assertion(Assertion::RightWordHalfBoundary) => buf.push_str("\\b{end-half}"),
             Expr::Concat(ref children) => {
                 if precedence > 1 {
                     buf.push_str("(?:");
@@ -2966,7 +3331,7 @@ pub fn detect_possible_backref(re: &str) -> bool {
 pub mod internal {
     pub use crate::fancy_regex::analyze::{analyze, can_compile_as_anchored, AnalyzeContext, Info};
     pub use crate::fancy_regex::compile::{compile, CompileOptions};
-    pub use crate::fancy_regex::optimize::optimize;
+    pub use crate::fancy_regex::optimize::{optimize, OptimizeOptions};
     pub use crate::fancy_regex::parse_flags::{
         FLAG_CASEI, FLAG_CRLF, FLAG_DOTNL, FLAG_IGNORE_NUMBERED_GROUPS_WHEN_NAMED_GROUPS_EXIST,
         FLAG_IGNORE_SPACE, FLAG_MULTI, FLAG_ONIGURUMA_MODE, FLAG_UNICODE,
@@ -3390,5 +3755,21 @@ mod tests {
                 .map(|m| (m.start(), m.end())),
             Some((1, 4))
         );
+    }
+
+    #[test]
+    fn optimize_false_turns_off_start_check() {
+        let has_check = |optimize: bool| {
+            let regex = RegexBuilder::new(r"(?<=hello )\w+")
+                .optimize(optimize)
+                .build()
+                .unwrap();
+            match regex.inner {
+                RegexImpl::Fancy { prog, .. } => prog.unanchored_first.is_some(),
+                _ => panic!("expected a fancy regex"),
+            }
+        };
+        assert!(has_check(true));
+        assert!(!has_check(false));
     }
 }

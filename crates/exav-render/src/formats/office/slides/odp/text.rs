@@ -4,7 +4,11 @@
 
 use super::styles::{ListDef, ListLevel, Props, PropsExt, Styles, len, percent};
 use crate::formats::office::common::xml::{Child, Node};
+use crate::formats::office::slides::cost::{paragraph_bytes, run_bytes};
+use crate::formats::office::slides::error::Error;
+use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// What a shape's text is resolved against.
@@ -25,6 +29,22 @@ pub struct TextCtx<'a> {
     /// The pictures of the image bullets the paragraphs use, in the order
     /// their `Bullet::Picture` indexes name; the caller reads them.
     pub pictures: Vec<String>,
+    /// The place in `pictures` of a list level's.
+    pub level_pictures: HashMap<*const ListLevel, usize>,
+    pub budget: &'a mut Budget,
+    /// Why the budget refused the text: what follows is left out, and the
+    /// caller fails.
+    pub refused: Option<Error>,
+}
+
+impl TextCtx<'_> {
+    /// Whether the budget lets a paragraph or run hold `bytes` more.
+    fn holds(&mut self, bytes: u64) -> bool {
+        if self.refused.is_none() {
+            self.refused = self.budget.alloc(bytes).err();
+        }
+        self.refused.is_none()
+    }
 }
 
 fn font_size(p: &Props, inherited: f64) -> f64 {
@@ -329,17 +349,29 @@ impl Inline<'_, '_> {
             && !fresh
             && p == props
         {
-            t.push_str(&s);
+            if self.ctx.holds(s.len() as u64) {
+                t.push_str(&s);
+            }
             return;
         }
-        self.runs.push(Run {
-            kind: RunKind::Text(s),
-            props: props.clone(),
-        });
+        self.run(RunKind::Text(s), props);
+    }
+
+    fn run(&mut self, kind: RunKind, props: &RunProps) {
+        if self.ctx.holds(run_bytes(&kind, props)) {
+            self.runs.push(Run {
+                kind,
+                props: props.clone(),
+            });
+        }
     }
 
     fn walk(&mut self, n: &Node, props: &Props, size: f64, depth: u32) {
+        if self.ctx.refused.is_some() {
+            return;
+        }
         if depth > 32 {
+            self.ctx.budget.cut_deep("text spans", 32);
             return;
         }
         let rp = run_props(props, size, self.ctx.styles, self.ctx.auto_color);
@@ -359,17 +391,14 @@ impl Inline<'_, '_> {
                         self.text(" ".repeat(n), &rp);
                         self.at_start = false;
                     }
+                    // Neither is character data: white space collapses
+                    // across them ([ODF 1.2] part 1, 6.1.2).
                     "text:tab" => {
+                        let space = self.at_start;
                         self.text("\t".into(), &rp);
-                        self.at_start = false;
+                        self.at_start = space;
                     }
-                    "text:line-break" => {
-                        self.runs.push(Run {
-                            kind: RunKind::Break,
-                            props: rp.clone(),
-                        });
-                        self.at_start = true;
-                    }
+                    "text:line-break" => self.run(RunKind::Break, &rp),
                     "text:span" => {
                         let mut p = props.clone();
                         let sp = self.ctx.styles.chain("text", k.attr("text:style-name"));
@@ -382,17 +411,21 @@ impl Inline<'_, '_> {
                         self.fresh = true;
                         self.walk(k, props, size, depth + 1);
                         if let Some(link) = k.attr("xlink:href").and_then(Link::url) {
-                            for r in &mut self.runs[start..] {
-                                r.props.link = Some(link.clone());
+                            let len = match &link {
+                                Link::Url(u) => u.len() as u64,
+                                _ => 0,
+                            };
+                            let runs = &mut self.runs[start..];
+                            if self.ctx.holds(len.saturating_mul(runs.len() as u64)) {
+                                for r in runs {
+                                    r.props.link = Some(link.clone());
+                                }
                             }
                         }
                     }
                     "text:page-number" => {
                         let n = self.ctx.slide_number.to_string();
-                        self.runs.push(Run {
-                            kind: RunKind::Field("slidenum", n),
-                            props: rp.clone(),
-                        });
+                        self.run(RunKind::Field("slidenum", n), &rp);
                         self.at_start = false;
                     }
                     "text:date" | "text:time" | "presentation:date-time" => {
@@ -448,11 +481,20 @@ fn collect_one(
     out: &mut Vec<Paragraph>,
     depth: u32,
 ) {
-    if depth > 32 || out.len() > 1 << 16 {
+    if ctx.refused.is_some() || !ctx.budget.item(out.len(), "paragraphs of a text") {
+        return;
+    }
+    if depth > 32 {
+        ctx.budget.cut_deep("lists", 32);
         return;
     }
     match c.name.as_str() {
-        "text:p" | "text:h" => out.push(paragraph(c, ctx, level, list)),
+        "text:p" | "text:h" => {
+            let p = paragraph(c, ctx, level, list);
+            if ctx.holds(paragraph_bytes(&p.end)) {
+                out.push(p);
+            }
+        }
         "text:list" => {
             let own_list = c
                 .attr("text:style-name")
@@ -513,22 +555,21 @@ fn paragraph(p: &Node, ctx: &mut TextCtx, list_level: usize, list: Option<&ListD
         match level {
             Some((_, lvl)) => {
                 let (mut b, margin, indent) = bullet(lvl, ctx.styles);
-                // The picture of an image bullet: its package path, or
-                // "data:" and its base64 text.
-                let image = lvl
-                    .attr("xlink:href")
-                    .map(str::to_string)
-                    .or_else(|| lvl.data.as_ref().map(|d| format!("data:{d}")));
-                if let (Some(img), "image") = (&image, lvl.kind) {
+                if lvl.kind == "image" && (lvl.attr("xlink:href").is_some() || lvl.data.is_some()) {
                     let size = match &b {
                         Some(Bullet::Char { size, .. }) => *size,
                         _ => None,
                     };
-                    ctx.pictures.push(img.clone());
-                    b = Some(Bullet::Picture {
-                        media: ctx.pictures.len() - 1,
-                        size,
-                    });
+                    let next = ctx.pictures.len();
+                    let media = *ctx.level_pictures.entry(lvl).or_insert(next);
+                    if media == next {
+                        // Its package path, or "data:" and its base64 text.
+                        ctx.pictures.push(match lvl.attr("xlink:href") {
+                            Some(path) => path.to_string(),
+                            None => format!("data:{}", lvl.data.as_deref().unwrap_or("")),
+                        });
+                    }
+                    b = Some(Bullet::Picture { media, size });
                 }
                 pp.bullet = b;
                 let base_margin = pp.margin.unwrap_or(0);

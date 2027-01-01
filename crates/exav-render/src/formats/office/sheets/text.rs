@@ -15,9 +15,8 @@ use std::collections::HashSet;
 /// the longest of them.
 const NOTE_CHARS: usize = 255;
 
-/// The text of `wb`, cut at `cap` bytes, with at most `max_links` links kept.
-pub(super) fn of(wb: &Workbook, cap: usize, max_links: u64) -> Text {
-    let mut out = Out::new(cap).with_max_links(max_links);
+/// The text of `wb`, written to `out`.
+pub(super) fn of(wb: &Workbook, mut out: Out) -> Text {
     for sh in &wb.sheets {
         if out.full() {
             break;
@@ -222,7 +221,7 @@ mod tests {
 
     /// [`super::of`] with the default bound on links.
     fn of(wb: &Workbook, cap: usize) -> Text {
-        super::of(wb, cap, exav_unpack::DEFAULT_MAX_PAGE_LINKS)
+        super::of(wb, Out::new(cap))
     }
 
     fn book(sheets: Vec<Sheet>) -> Workbook {

@@ -1,4 +1,5 @@
 /** Which converter takes a file: kept apart from the converters, so that the plugins' definitions load none of them. */
+import type { BuiltinFormat } from "../core/types.js";
 import type { ConversionOptions, ConvertedFormat } from "./index.js";
 
 /** The package's own converter each kind goes to first, where it does. */
@@ -41,6 +42,27 @@ export function nativeFirst(kind: ConvertedFormat, options: ConversionOptions): 
   if (!native || choice === "external") return null;
   if (native === "docs") return choice === "exav" || options.externalConverter === undefined ? "docs" : null;
   return native;
+}
+
+/** What a file of `kind` goes to first of what there is: a converter of the package, the external one, or nothing. */
+export function firstConverter(kind: ConvertedFormat, options: ConversionOptions): Native | "external" | null {
+  return nativeFirst(kind, options) ?? (options.externalConverter === undefined ? nativeOf(kind) : "external");
+}
+
+/** What a file of `kind` converted by the first converter is shown as; an external one says it for each file. */
+export function shownAs(kind: ConvertedFormat, options: ConversionOptions): readonly BuiltinFormat[] {
+  switch (firstConverter(kind, options)) {
+    case "sheets":
+      return ["xlsx"];
+    case "slides":
+      return ["pptx"];
+    case "docs":
+      return ["docx"];
+    case "external":
+      return nativeOf(kind) === "sheets" ? ["xlsx", "pdf"] : ["pdf"];
+    case null:
+      return [];
+  }
 }
 
 /** Whether a file of `kind` goes to exav-render's `slides` first. */

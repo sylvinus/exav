@@ -16,6 +16,11 @@ export function shownName(s: string): string {
   return s.replace(HIDDEN, "\u{fffd}");
 }
 
+/** `shownName` for a text of several lines, which stay, as its tabs do. */
+export function shownPassage(s: string): string {
+  return s.replace(HIDDEN, (c) => (c === "\n" || c === "\t" ? c : "\u{fffd}"));
+}
+
 /** Longest string taken from a document or the frame where it is drawn or sent: a layer name, an outline title, a property value. */
 export const MAX_TEXT = 1024;
 

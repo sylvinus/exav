@@ -13,7 +13,7 @@
 //! the member's method.
 
 use crate::hmac::{Hmac, ct_eq, pbkdf2};
-use crate::zip_keys::{ZipCryptoKeys, crc32};
+use crate::zip_keys::ZipCryptoKeys;
 use sha1::Sha1;
 
 /// WinZip AES strength byte → (key bytes, salt bytes, mac-key bytes).
@@ -156,18 +156,6 @@ pub(crate) fn decrypt_zipcrypto(
         out.push(c);
     }
     Some(out)
-}
-
-/// Standard ZIP CRC-32 (IEEE 802.3, reflected poly 0xEDB88320) over a whole
-/// buffer, with the usual `0xFFFFFFFF` pre/post conditioning. Used to validate
-/// a ZipCrypto decryption (whose 1-byte verifier has a 1/256 false-accept rate)
-/// against the central-directory CRC.
-pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = crc32(c, b);
-    }
-    c ^ 0xFFFF_FFFF
 }
 
 #[cfg(test)]

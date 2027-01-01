@@ -671,3 +671,149 @@ fn a_dump_still_packed_is_unpacked_again() {
         "the program's own image is not run again"
     );
 }
+
+/// A stub that stops before it starts the program, for no limit, leaves a
+/// member that says so, after what was recovered.
+#[cfg(feature = "pe-emu")]
+#[test]
+fn a_stub_that_stops_short_is_reported_with_its_reason() {
+    // The jump to the program replaced: by `ud2`, then by `ret`.
+    for (last, why) in [
+        (&[0x0f, 0x0b][..], "instruction the emulator does not run"),
+        (&[0xc3][..], "exited before it started the program"),
+    ] {
+        let mut stub = paging_stub(1, false);
+        stub.truncate(stub.len() - 5);
+        stub.extend_from_slice(last);
+        let file = packed_pe(&stub, &[0; 0x8000]);
+        let entries = unpack(&file);
+        assert_eq!(entries.len(), 2, "{why}");
+        assert_eq!(entries[0].name, "runtime-emulated-partial");
+        assert_eq!(entries[1].name, "runtime-packed program");
+        let reason = entries[1].unsupported.expect("unsupported");
+        assert!(reason.contains(why), "{reason}");
+
+        // A named packer with nothing recovered gives the same cause.
+        let mut file = packed_pe(last, &[0; 0x8000]);
+        file[0x80 + 24 + 0xe0..][..8].copy_from_slice(b".nsp0\0\0\0");
+        let entries = unpack(&file);
+        assert_eq!(entries.len(), 1, "{why}");
+        assert_eq!(entries[0].name, "NsPack-packed image");
+        let reason = entries[0].unsupported.expect("unsupported");
+        assert!(reason.contains(why), "{reason}");
+    }
+}
+
+/// A stub that places `count` programs of 4 KiB in memory it allocates, all
+/// the same unless `distinct`, then ends with `last`.
+#[cfg(feature = "pe-emu")]
+fn placing_stub(count: u32, distinct: bool, last: &[u8]) -> Vec<u8> {
+    const DATA_RVA: u32 = STUB_RVA + PAYLOAD_OFF as u32;
+    let data_va = IMAGE_BASE + DATA_RVA;
+    let template = data_va + 0x200;
+    let mut stub = vec![0xbb]; // mov ebx, count
+    stub.extend_from_slice(&count.to_le_bytes());
+    let top = stub.len();
+    // VirtualAlloc(0, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    stub.extend_from_slice(&[0x6a, 0x04, 0x68, 0x00, 0x30, 0x00, 0x00]);
+    stub.extend_from_slice(&[0x68, 0x00, 0x10, 0x00, 0x00, 0x6a, 0x00]);
+    stub.extend_from_slice(&[0xff, 0x15]); // call [VirtualAlloc]
+    stub.extend_from_slice(&(data_va + 0x40).to_le_bytes());
+    stub.extend_from_slice(&[0x89, 0xc7, 0xbe]); // mov edi, eax ; mov esi,
+    stub.extend_from_slice(&template.to_le_bytes());
+    stub.extend_from_slice(&[0xb9, 0x00, 0x04, 0x00, 0x00, 0xf3, 0xa4]); // rep movsb
+    if distinct {
+        stub.extend_from_slice(&[0x89, 0x98, 0x00, 0x03, 0x00, 0x00]); // mov [eax+0x300], ebx
+    }
+    stub.push(0x4b); // dec ebx
+    let back = top as i32 - (stub.len() as i32 + 2);
+    stub.extend_from_slice(&[0x75, back as u8]); // jnz
+    stub.extend_from_slice(last);
+    stub
+}
+
+/// The file of [`placing_stub`]: the import of `VirtualAlloc` and the headers
+/// of the program it places.
+#[cfg(feature = "pe-emu")]
+fn placing_pe(stub: &[u8]) -> Vec<u8> {
+    const DATA_RVA: u32 = STUB_RVA + PAYLOAD_OFF as u32;
+    let mut data = vec![0u8; 0x600];
+    let mut put = |at: usize, b: &[u8]| data[at..at + b.len()].copy_from_slice(b);
+    put(0x0c, &(DATA_RVA + 0x60).to_le_bytes()); // library name
+    put(0x10, &(DATA_RVA + 0x40).to_le_bytes()); // address table
+    put(0x40, &(DATA_RVA + 0x80).to_le_bytes());
+    put(0x60, b"kernel32.dll\0");
+    put(0x82, b"VirtualAlloc\0");
+    put(0x200, &packed_pe(&[0xc3], &[])[..0x400]);
+    let mut file = packed_pe(stub, &data);
+    let opt = 0x80 + 24;
+    file[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+    file[opt + 104..opt + 108].copy_from_slice(&DATA_RVA.to_le_bytes());
+    file[opt + 108..opt + 112].copy_from_slice(&40u32.to_le_bytes());
+    file
+}
+
+/// A loader that places the program in memory it allocated and enters it
+/// there has finished, whatever the program does next.
+#[cfg(feature = "pe-emu")]
+#[test]
+fn entering_a_program_placed_in_memory_finishes_the_unpacking() {
+    // Put `ud2` at the placed program's entry point, 0x800, and jump there.
+    let enter = [
+        0x66, 0xc7, 0x80, 0x00, 0x08, 0x00, 0x00, 0x0f, 0x0b, // mov word [eax+0x800]
+        0x05, 0x00, 0x08, 0x00, 0x00, // add eax, 0x800
+        0xff, 0xe0, // jmp eax
+    ];
+    let mut file = placing_pe(&placing_stub(1, false, &enter));
+    // The template the stub copies is at 0x200 of its data.
+    let entry = 0x400 + PAYLOAD_OFF + 0x200 + 0x80 + 24 + 16;
+    file[entry..entry + 4].copy_from_slice(&0x800u32.to_le_bytes());
+
+    let entries = unpack(&file);
+    let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["runtime-emulated-allocation-0"]);
+}
+
+/// Every program a stub places in memory is a member, each once, and a general
+/// limit that stops them is reported as for any member.
+#[cfg(feature = "pe-emu")]
+#[test]
+fn every_program_placed_in_memory_is_a_member_within_the_limits() {
+    let ret = &[0xc3][..];
+    let (names, end) = walked(&placing_pe(&placing_stub(20, true, ret)), Limits::default());
+    assert!(end.expect("no limit").is_none());
+    assert_eq!(names.len(), 20, "{names:?}");
+    assert!(names.iter().all(|n| n.contains("-emulated-allocation-")));
+
+    let (names, end) = walked(
+        &placing_pe(&placing_stub(20, false, ret)),
+        Limits::default(),
+    );
+    assert!(end.expect("no limit").is_none());
+    assert_eq!(names.len(), 1, "identical programs: {names:?}");
+
+    // Thousands of them cost what the limits allow.
+    let many = placing_pe(&placing_stub(3000, true, ret));
+    let mut limits = Limits::default();
+    limits.max_members = 100;
+    let (names, end) = walked(&many, limits);
+    assert!(names.len() < 100, "{}", names.len());
+    let hit = end.expect_err("the member limit");
+    assert!(hit.reason.contains("file count"), "{}", hit.reason);
+
+    let mut limits = Limits::default();
+    limits.max_extracted_bytes = 1 << 20;
+    let (names, end) = walked(&many, limits);
+    assert!(names.len() <= 256, "{}", names.len());
+    let hit = end.expect_err("the extraction total");
+    assert!(
+        hit.reason.contains("--max-extracted-bytes"),
+        "{}",
+        hit.reason
+    );
+
+    // A stub that then stops short says so after its programs.
+    let entries = unpack(&placing_pe(&placing_stub(2, true, &[0x0f, 0x0b])));
+    assert_eq!(entries.len(), 3);
+    assert!(entries[2].unsupported.is_some());
+}

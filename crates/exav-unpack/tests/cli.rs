@@ -377,7 +377,7 @@ fn a_reason_quotes_a_hostile_name_as_shown_and_fails_the_test() {
     let err = stderr(&o);
     assert!(err.contains("is larger than --max-object-bytes"), "{err}");
     assert!(!err.contains(['\u{1b}', '\u{202e}']), "{err:?}");
-    let shown = format!("'e_[31m_{}'", "n".repeat(193));
+    let shown = format!("'e\\x1b[31m\\u{{202e}}{}'", "n".repeat(193));
     assert!(err.contains(&shown), "{err}");
     let out = stdout(&o);
     assert!(out.contains("At least one error was detected"), "{out}");
@@ -1544,7 +1544,7 @@ fn recursive_keeps_the_names_of_nested_members_under_the_extraction_directory() 
     let f = sc.write("outer2.zip", &zip_indexed(&[("in\u{202e}.zip", &inner)]));
     let o = run(&["-Z1", "-r", s(&f)]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert_eq!(stdout(&o), "in_.zip!x_fake: OK\n");
+    assert_eq!(stdout(&o), "in\\u{202e}.zip!x\\nfake: OK\n");
 }
 
 #[test]
@@ -2031,7 +2031,7 @@ fn recursive_writes_a_member_over_the_limit_as_it_is_decoded() {
 }
 
 /// What a name could do to a terminal is not printed: the characters that end
-/// a line, move the cursor or reorder text are shown as `_`, and the patterns
+/// a line, move the cursor or reorder text are shown as codes, and the patterns
 /// still match the name as written.
 #[test]
 fn a_member_name_cannot_add_a_line_or_an_escape_to_the_output() {
@@ -2058,11 +2058,11 @@ fn a_member_name_cannot_add_a_line_or_an_escape_to_the_output() {
             out.lines().all(|l| !l.starts_with("fake: OK")),
             "{args:?}: {out:?}"
         );
-        assert!(out.contains("a_fake: OK.txt"), "{args:?}: {out:?}");
+        assert!(out.contains(r"a\nfake: OK.txt"), "{args:?}: {out:?}");
     }
     // The pattern is matched against the name as written.
     let o = run(&["-Z1", s(&f), "a?fake*"]);
-    assert_eq!(stdout(&o), "a_fake: OK.txt\n");
+    assert_eq!(stdout(&o), "a\\nfake: OK.txt\n");
     // On disk it is a plain name.
     let out_dir = sc.subdir("out");
     let o = run(&[s(&f), "-d", s(&out_dir)]);

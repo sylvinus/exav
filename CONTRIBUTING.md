@@ -29,6 +29,15 @@ This applies to AI-assisted contributions exactly as it does to hand-written
 code, and the human author remains responsible for the correctness, security, and
 provenance of every line they submit.
 
+## The Office engine is a copy
+
+`crates/exav-render-{docx,xlsx,pptx,ooxml}` hold a copy of BetterOffice, written
+by `scripts/office-import.py`. Keep upstream's files as they are: put a change
+in a stand-in module (`crates/exav-render-ooxml/src/shim/`) or at the doors
+(`draw.rs`), and list any edit of a copied file in
+`crates/exav-render-ooxml/UPSTREAM.md` with its reason, so that the next
+upstream release can be merged.
+
 ## Writing an extractor: classify every way you decline to scan
 
 A scanner's worst outcome is not a crash, it is reporting a file clean that it
@@ -64,6 +73,16 @@ returns `Err`, so a test using it cannot see members reported before a mid-way
 failure, and will report a working fix as broken. Use `walk`, which is what the
 scanner uses.
 
+## Adding a format to the viewer
+
+Every format of `crates/exav-viewer` opens offline after `viewer.prefetch`. Its
+plugin is a `BuiltinPlugin`, which does not compile without `prefetch`: list
+there the workers, chunks and files that opening a file loads after `load`, with
+`fetchNeeds` (`ts/core/prefetch.ts`), or answer an empty list when there is
+nothing. A format converted into another names it in `shownAs`. Then give it a
+file in `e2e/offline.spec.ts`, which opens one of each format with the server
+gone and fails on anything that was not listed.
+
 ## Where documentation goes
 
 There are two trees, and they are not interchangeable.
@@ -90,7 +109,7 @@ asserts it.
 ## Before submitting
 
 ```sh
-make test     # everything CI runs, bar diff-testing and fuzzing
+make test     # the test suites CI runs, bar diff-testing and fuzzing
 make lint     # the clippy passes and cargo fmt --check CI runs, and a check of every fuzz target
 ```
 
@@ -98,11 +117,23 @@ make lint     # the clippy passes and cargo fmt --check CI runs, and a check of 
 
 | target | what it covers | needs |
 | --- | --- | --- |
-| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `unstable-internals`, `testing-faults` | nothing extra |
+| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `_unstable-internals`, `_testing-faults` | [cargo-nextest](https://nexte.st), at least the version in `scripts/nextest.toml` |
 | `make test-wasm` | the extractor + core unit tests on 32-bit `wasm32-wasip1` | `wasmtime` |
 | `make test-js` | the WASM bindings' vitest units and playwright browser e2e | node, wasm-pack, python3 |
+| `make test-viewer` | `@exav/viewer`: unit tests, the built package and the demo in headless browsers | node, `wasm-bindgen-cli`, browsers |
 | `make test-www` | `astro check`, a full docs build, and a check that every internal link and anchor resolves | node |
-| `make compiled-once` | the readers and the rest of exav's code are compiled once in each release binary and in the wasm, not once per type they are used with (`scripts/compiled-once.py`) | `nm`, `c++filt` |
+
+`make test-native` runs the tests with cargo-nextest, each test in its own
+process and the test binaries side by side, and the documentation examples with
+`cargo test --doc`. A test that holds a piece of work to a time under 10
+seconds, or starts a child for each core, is listed in `scripts/nextest.toml`
+and runs with nothing beside it. Each test binds port 0 and names its temporary
+files after its process.
+
+`make compiled-once` is not part of `make test`, and CI runs it: the readers and
+the rest of exav's code are compiled once in each release binary and in the
+wasm, not once per type they are used with (`scripts/compiled-once.py`, which
+needs `nm` and `c++filt`).
 
 The two **differential** harnesses are not in `make test`: they measure exav
 against another engine, so they can go red because the *other* engine changed.
@@ -119,8 +150,9 @@ one: a test file that opens `#![cfg(feature = "x")]` compiles to **zero tests**
 without `x`, and the run reports green having checked nothing. Run `make test`
 before you push.
 
-CI additionally runs `cargo audit`, `cargo deny check`, the MSRV build, the WASM
-builds, and a `cargo-fuzz` smoke pass over every fuzz target.
+CI additionally runs the lints, the MSRV build, the WASM builds, the stack-frame
+check, `cargo audit`, `cargo deny check`, and a `cargo-fuzz` smoke pass of
+every fuzz target.
 
 **Run the wasm32 tests if you touch a decoder or byte-parsing path.** `usize` is
 32-bit on the `wasm32` build exav ships, so integer- and capacity-overflow bugs on

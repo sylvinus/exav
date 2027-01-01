@@ -11,7 +11,9 @@ yara-x, BSD-3-Clause (source derivative)
 ----------------------------------------
 
 Parts of the YARA engine are derived from yara-x's source:
-src/yara/base64.rs, src/yara/matcher.rs (base64 verification) and
+src/yara/base64.rs, src/yara/matcher.rs (base64 verification),
+src/yara/parser/ (yara-x-parser 1.25.0, vendored: its README.md says what
+differs),
 src/yara/modules/ (mod, pe, elf, dotnet, math, hash, string, time) and
 src/pe/ordinals.rs (the ordinal tables). The tests
 tests/yara_conformance.rs, tests/yara_difftest.rs and
@@ -48,11 +50,22 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
+TLSH, BSD-3-Clause (source derivative)
+--------------------------------------
+
+The algorithm, the Pearson table and the table of lengths of src/tlsh.rs are
+TLSH's (also offered under the Apache License 2.0). The terms are those of
+yara-x above; the name in the third condition is that of the copyright holder.
+
+Upstream: https://github.com/trendmicro/tlsh
+Copyright (c) 2013, Trend Micro Incorporated. All rights reserved.
+
+
 fancy-regex, MIT (source derivative)
 ------------------------------------
 
-src/fancy_regex/ is vendored from fancy-regex 0.19.2 with two fixes merged
-upstream after it, and built as a module of exav-core
+src/fancy_regex/ is vendored from fancy-regex 0.22.0, with three fixes and the
+work accounting of exav's own, and built as a module of exav-core
 (src/fancy_regex/README.md). The license is in src/fancy_regex/LICENSE.
 
 Upstream: https://github.com/fancy-regex/fancy-regex

@@ -98,9 +98,21 @@ pub fn parse(g: &[u8]) -> Vec<Prl<'_>> {
     out
 }
 
+/// The size of the modifiers of a grpprl, without the byte that pads it to an
+/// even size: other modifiers can follow there.
+pub fn size(g: &[u8]) -> usize {
+    parse(g).iter().map(|p| 2 + p.val.len()).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_padding_is_not_part_of_the_modifiers() {
+        assert_eq!(size(&[0x35, 0x08, 1, 0]), 3);
+        assert_eq!(size(&[0x35, 0x08, 1, 0x43, 0x4A, 24, 0]), 7);
+    }
 
     #[test]
     fn operand_sizes_follow_the_opcode() {

@@ -482,11 +482,12 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
         .find(|r| r.id == 0x002F)
         .map(|r| (r.pos, r.data.into_owned()));
     if let Some((pos, body)) = filepass {
-        let dec =
-            Decryptor::from_filepass(&body, ver >= 8, DEFAULT_PASSWORDS).map_err(|e| match e {
-                Refused::Password => Error::Encrypted,
-                Refused::Method => Error::Unsupported("encryption method".into()),
-            })?;
+        let mut passwords: Vec<&str> = budget.passwords.iter().map(String::as_str).collect();
+        passwords.extend(DEFAULT_PASSWORDS);
+        let dec = Decryptor::from_filepass(&body, ver >= 8, &passwords).map_err(|e| match e {
+            Refused::Password => Error::Encrypted,
+            Refused::Method => Error::Unsupported("encryption method".into()),
+        })?;
         dec.decrypt_stream(&mut data, pos);
     }
     let recs = stream::records(&data);
@@ -497,7 +498,7 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
         // A worksheet file: globals and cells in one substream.
         let mut g = Globals::new(ver, budget.limits.max_part);
         for r in &recs {
-            globals_record(&mut g, r);
+            globals_record(&mut g, r, budget)?;
         }
         finish_globals(&mut g, &mut wb);
         g.book.sheet_names = vec!["Sheet1".into()];
@@ -538,7 +539,7 @@ fn read_biff4w(recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) -> Result<(
             let mut g = Globals::new(4, budget.limits.max_part);
             g.book.codepage = g0.book.codepage;
             for r in &recs[start..end] {
-                globals_record(&mut g, r);
+                globals_record(&mut g, r, budget)?;
             }
             if wb.sheets.is_empty() {
                 finish_globals(&mut g, wb);
@@ -554,7 +555,7 @@ fn read_biff4w(recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) -> Result<(
             i = end;
             continue;
         } else {
-            globals_record(&mut g0, r);
+            globals_record(&mut g0, r, budget)?;
         }
         i += 1;
     }
@@ -581,7 +582,7 @@ fn read_workbook(ver: u8, recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) 
     let mut g = Globals::new(ver, budget.limits.max_part);
     let mut i = 1;
     while i < recs.len() && recs[i].id != 0x000A {
-        globals_record(&mut g, &recs[i]);
+        globals_record(&mut g, &recs[i], budget)?;
         i += 1;
     }
     finish_globals(&mut g, wb);
@@ -634,7 +635,7 @@ fn read_workbook(ver: u8, recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) 
         let kind = g.book.sheets[k].kind;
         if kind == 2 || stream::bof_type(&recs[start]) == 0x20 {
             sheet.chart_sheet = true;
-            if let Some(ch) = chart::read_chart(&g, &recs[start..end], None, wb) {
+            if let Some(ch) = chart::read_chart(&g, &recs[start..end], None, budget)? {
                 sheet.charts.push(ch);
             }
         } else if kind != 6 {
@@ -728,6 +729,12 @@ fn parse_area(s: &str) -> Option<Range> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// CONTINUE boundaries looked at by [`SplitReader`].
+    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads an XLUnicodeRichExtendedString across CONTINUE boundaries, where
 /// the character width flag is repeated.
 pub(crate) struct SplitReader<'a> {
@@ -738,11 +745,12 @@ pub(crate) struct SplitReader<'a> {
 
 impl SplitReader<'_> {
     fn next_break(&self) -> usize {
-        self.breaks
-            .iter()
-            .copied()
-            .find(|&b| b > self.p)
-            .unwrap_or(self.d.len())
+        let i = self.breaks.partition_point(|&b| {
+            #[cfg(test)]
+            PROBES.with(|n| n.set(n.get() + 1));
+            b <= self.p
+        });
+        self.breaks.get(i).copied().unwrap_or(self.d.len())
     }
 
     pub fn u8(&mut self) -> u8 {
@@ -763,7 +771,7 @@ impl SplitReader<'_> {
         let mut units: Vec<u16> = Vec::with_capacity(n.min(self.d.len()));
         // The header of the string ended with its record: the CONTINUE that
         // holds the characters starts with the width flag.
-        if n > 0 && self.breaks.contains(&self.p) && self.p < self.d.len() {
+        if n > 0 && self.breaks.binary_search(&self.p).is_ok() && self.p < self.d.len() {
             wide = self.u8() & 1 != 0;
         }
         while n > 0 && self.p < self.d.len() {
@@ -841,9 +849,9 @@ pub(crate) fn rich_value(g: &Globals, s: String, runs: &[(u16, u16)]) -> Value {
     }
 }
 
-fn globals_record(g: &mut Globals, r: &Rec) {
+fn globals_record(g: &mut Globals, r: &Rec, budget: &mut Budget) -> Result<()> {
     if g.book.record(r) {
-        return;
+        return Ok(());
     }
     let ver = g.book.ver;
     let mut c = Cur::new(&r.data);
@@ -1048,12 +1056,17 @@ fn globals_record(g: &mut Globals, r: &Rec) {
                 let v = if runs.is_empty() {
                     Value::text(s)
                 } else {
+                    // Each run has a font of its own, name included.
+                    budget.alloc((runs.len() * (size_of::<Run>() + 32)) as u64)?;
                     rich_value(g, s, &runs)
                 };
                 g.sst.push(v);
             }
         }
-        0x00EB => g.blips.extend(escher::blips(&r.data, g.max_metafile)),
+        0x00EB => {
+            let b = escher::blips(&r.data, g.max_metafile, budget)?;
+            g.blips.extend(b);
+        }
         // WINDOW1: the active tab (BIFF5 on).
         0x003D if ver >= 5 => {
             g.active = u16_at(&r.data, 10) as usize;
@@ -1061,6 +1074,7 @@ fn globals_record(g: &mut Globals, r: &Rec) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// BIFF4 and BIFF5 text orientation to an XLSX rotation.

@@ -12,13 +12,18 @@
 //! Seed: a container of `fuzz/db/` (`scripts/fuzz-seeds.sh`).
 use exav_core::cvd::{self, CvdLimits};
 use exav_core::loader;
+use exav_fuzz_support::alloc::bounded;
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| {
+/// The unpacked archive (16 MiB), the signatures compiled from it, and room.
+const HELD: usize = 192 << 20;
+
+fuzz_target!(|data: &[u8]| bounded(HELD, || run(data)));
+
+fn run(data: &[u8]) {
     let limits = CvdLimits {
         max_tar_bytes: 16 << 20,
         max_total_bytes: 16 << 20,
-        max_files: 1_000,
     };
     let Ok((_header, files)) = cvd::read_with_limits(data, &limits) else {
         return;
@@ -28,4 +33,4 @@ fuzz_target!(|data: &[u8]| {
         b.add_named_bytes(&f.name, &f.data, true);
     }
     let _ = b.build();
-});
+}

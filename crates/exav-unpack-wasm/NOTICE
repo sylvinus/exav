@@ -90,6 +90,23 @@ Upstream: https://crates.io/crates/dmg-core
 Copyright (c) Albert Hui / SecurityRonin.
 
 
+hayro-syntax, Apache-2.0 OR MIT (source copy)
+---------------------------------------------
+
+exav-unpack's PDF parser, filters and decryption are a copy of hayro-syntax
+0.10.0, edited as exav's own code. Used under the MIT License (text below).
+
+Upstream: https://github.com/LaurenzV/hayro
+Copyright (c) The Hayro Authors
+
+It also carries code that hayro took from other projects:
+
+- pdf.js (https://github.com/mozilla/pdf.js), Apache-2.0 (text below),
+  Copyright Mozilla Foundation: the ciphers and digests.
+- The png crate (https://github.com/image-rs/image-png), used under the MIT
+  License, Copyright (c) 2015 nwin: the PNG predictor filters.
+
+
 MIT-licensed sources
 --------------------
 
@@ -99,11 +116,18 @@ Each under the MIT License (MIT OR Apache-2.0 ones used under MIT):
   <mdsteele@alum.mit.edu>. https://github.com/mdsteele/rust-cab
 - unarc-rs (ARJ and ZOO readers, vendored): Copyright (c) Mike Krüger.
   https://github.com/mkrueger/unarc-rs
+- delharc (LHA headers and decoders, after its layouts and tables):
+  Copyright 2023 Rafal Michalski. https://github.com/royaltm/rust-delharc
 - bzip2-rs (bzip2 decoder, vendored): Copyright (c) 2021 Paolo Barbolini.
   https://github.com/paolobarbolini/bzip2-rs
 - unshield and explode (InstallShield .z reader and PKWARE DCL decoder,
   ported): Copyright (c) 2020 Aaron Griffith. https://github.com/agrif/unshield,
   https://github.com/agrif/explode
+- unshield, the C library (InstallShield InstallScript cabinets, ported):
+  Copyright (c) 2003 David Eriksson <twogood@users.sourceforge.net>.
+  https://github.com/twogood/unshield
+- ISx (InstallShield setup executables, after its reader): Copyright (c) 2017
+  lifenjoiner. https://github.com/lifenjoiner/ISx
 - cmpfs (decoder of the files macOS compresses, after its layouts): Copyright
   (c) 2026 Dil4rd. https://github.com/Dil4rd/dpp
 - EggDotNet (AZO decoder, ported): Copyright (c) Andrew Kolman.
@@ -112,8 +136,15 @@ Each under the MIT License (MIT OR Apache-2.0 ones used under MIT):
   and contributors. https://github.com/nazywam/AutoIt-Ripper
 
 
-NSIS format headers and blast.c, zlib
--------------------------------------
+innoextract, NSIS format headers and blast.c, zlib
+--------------------------------------------------
+
+exav-unpack's Inno Setup reader reads installers as innoextract does, altered:
+written in Rust, the setup header read only up to its compression method,
+members streamed.
+
+Upstream: https://github.com/dscharrer/innoextract
+Copyright (C) 2011-2020 Daniel Scharrer <daniel@constexpr.org>
 
 exav-unpack's NSIS reader implements the installer layout from NSIS's format
 header Source/exehead/fileform.h.
@@ -196,7 +227,8 @@ Apache-2.0 references
 Public-domain sources, recorded for completeness
 ------------------------------------------------
 
-- ppmd-rust 1.4.0 (PPMd7 model, vendored), CC0-1.0 OR MIT-0.
+- ppmd-rust 1.4.0 (PPMd7 model, vendored) and 1.5.0 (PPMd8, ported), CC0-1.0
+  OR MIT-0.
 - Didier Stevens' decode-vbe.py (Microsoft Script Encoder tables), public
   domain.
 
@@ -204,9 +236,10 @@ Public-domain sources, recorded for completeness
 Part 2: crates linked into the module
 =====================================
 
-Build-time crates (proc-macro2, quote, syn, unicode-ident, thiserror-impl,
-wasm-bindgen-macro, wasm-bindgen-macro-support) generate code but do not
-reach the module and are not listed.
+Build-time crates (hashify, multiversion_no_op, proc-macro2,
+quote, syn, unicode-ident, thiserror-impl, wasm-bindgen-macro,
+wasm-bindgen-macro-support) generate code but do not reach the module and are
+not listed.
 
 Under the MIT License, each offering it (alone, or among MIT OR Apache-2.0,
 Unlicense OR MIT, 0BSD OR MIT OR Apache-2.0, Zlib OR Apache-2.0 OR MIT), with
@@ -215,40 +248,36 @@ the copyright its license file states, or its authors where it states none:
   adler2                 Jonas Schievink
   aes                    2018 Artyom Pavlov; 2018-2024 The RustCrypto Project Developers
   base64                 2015 Alice Maz
-  bitflags               2014 The Rust Project Developers
   bitstream-io           2017 Brian Langenberger
   block-buffer           2018-2025 The RustCrypto Project Developers
   block-padding          2018-2025 The RustCrypto Project Developers
+  brotli-decompressor    2016 Dropbox, Inc.; The Brotli Authors
   bumpalo                2019 Nick Fitzgerald
-  byteorder              2015 Andrew Gallant
   cbc                    2018 Artyom Pavlov; 2018-2022 RustCrypto Developers
-  cfb                    2017 Matthew D. Steele
   cfg-if                 2014 Alex Crichton
-  chrono                 2014 Kang Seonghoon
   cipher                 2016-2025 RustCrypto Developers
   const-oid              2020-2026 The RustCrypto Project Developers
   cpubits                2023-2026 The RustCrypto Project Developers
   crc32fast              2018 Sam Rijs, Alex Crichton and contributors
   crypto-common          2021-2026 RustCrypto Developers
   deflate64              .NET Foundation and Contributors; 2023 anatawa12
-  delharc                2023 Rafal Michalski
   des                    2017 Gulshan Singh, Antoni Boucher, Artyom Pavlov;
                          2017-2024 The RustCrypto Project Developers
   digest                 2017 Artyom Pavlov; 2017-2025 RustCrypto Developers
+  elf                    2016 Christopher Cole
+  encoding_rs            Mozilla Foundation (and the WHATWG data, below)
   equivalent             2016-2023 the equivalent authors
-  filetime               2014 Alex Crichton
   flate2                 2014-2026 Alex Crichton
-  fnv                    2017 Contributors
-  futures-core           2016 Alex Crichton; 2017 The Tokio Authors
+  futures-core          2016 Alex Crichton; 2017 The Tokio Authors
   futures-task           2016 Alex Crichton; 2017 The Tokio Authors
   futures-util           2016 Alex Crichton; 2017 The Tokio Authors
   hashbrown              2016 Amanieu d'Antras
   hybrid-array           2022-2026 The RustCrypto Project Developers
   indexmap               2016-2017 the indexmap authors
   inout                  2022 Artyom Pavlov; 2022-2025 The RustCrypto Project Developers
+  itoa                   David Tolnay
   js-sys                 2014 Alex Crichton
-  log                    2014 The Rust Project Developers
-  lznt1                  Cody Wyatt Neiman
+  lznt1                 Cody Wyatt Neiman
   lzxd                   2020 Lonami
   mail-parser            Stalwart Labs
   md-5                   2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
@@ -258,39 +287,135 @@ the copyright its license file states, or its authors where it states none:
                          and Tenacious Software LLC; 2013-2014 RAD Game Tools and
                          Valve Software
   no_std_io2             2020-2021 Brendan Molloy
-  num-traits             2014 The Rust Project Developers
-  once_cell              Aleksey Kladov
   pin-project-lite       the pin-project-lite authors
   quick-xml              2016 Johann Tuffe
+  rustc-hash             The Rust Project Developers
   ruzstd                 2019 Moritz Borcherding
-  salzweg                Redwarp
-  sha1                   2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
+  scopeguard             2016-2019 Ulrik Sverdrup and scopeguard developers
+  serde_core, serde_json
+                         Erick Tryzelaar; David Tolnay
+  sha1                 2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
                          2016 Artyom Pavlov; 2016-2026 The RustCrypto Project Developers
   sha2                   2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
                          2016 Artyom Pavlov; 2016-2026 The RustCrypto Project Developers
   simd-adler32           2021 Marvin Countryman
   slab                   2019 Carl Lerche
   stringprep             2017 The rust-stringprep Developers
-  tar                    The tar-rs Project Contributors
-  thiserror              David Tolnay
+  thiserror             David Tolnay
   tinyvec                2019 Daniel "Lokathor" Gee
   typenum               2014 Paho Lurie-Gregg
   unicode-bidi           2015 The Rust Project Developers
   unicode-normalization  2015 The Rust Project Developers
   unicode-properties     2015 The Rust Project Developers
-  uuid                   2014 The Rust Project Developers; 2018 Ashley Mannix,
-                         Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
   wasm-bindgen           2014 Alex Crichton
   wasm-bindgen-shared    2014 Alex Crichton
   web-sys                2014 Alex Crichton
-  web-time               2023 dAxpeDDa
-  xz4rust                2025 Alexander Schütz; 2018 Sam Rijs, Alex Crichton and
+  xz4rust               2025 Alexander Schütz; 2018 Sam Rijs, Alex Crichton and
                          contributors
+  zmij                   David Tolnay
+
+Under the BSD 3-Clause License, whose conditions and disclaimer are those given
+for Apple lzfse in Part 1:
+
+  alloc-no-stdlib, alloc-stdlib
+                         Copyright (c) 2016 Dropbox, Inc. All rights reserved.
 
 Under the Apache License, Version 2.0 (text below), its only license; it ships
 no NOTICE file:
 
   lzma-rust2             the lzma-rust2 authors
+
+
+encoding_rs: WHATWG index data, BSD-3-Clause
+--------------------------------------------
+
+encoding_rs includes data derived from the data files of the WHATWG Encoding
+Standard, under these terms:
+
+Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+unicode-normalization and unicode-properties: Unicode data tables
+----------------------------------------------------------------
+
+Copyright © 1991-2023 Unicode, Inc. (unicode-normalization)
+Copyright © 1991-2026 Unicode, Inc. (unicode-properties)
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+
+exav-pe-emu: yara-x, BSD-3-Clause (source derivative)
+-----------------------------------------------------
+
+The crate exav-pe-emu, linked for its PE reading, ports one rule of yara-x's
+`pe/rva2off.rs` (mapping an address in memory to a file offset) in src/pe/map.rs.
+
+Upstream: https://github.com/VirusTotal/yara-x
+Copyright (c) 2024. The YARA-X Authors. All Rights Reserved.
+
+The three conditions and the disclaimer are those of the BSD-3-Clause text
+above, with this copyright notice.
 
 
 MIT License

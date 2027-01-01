@@ -415,6 +415,76 @@ fn keynote_1_documents() {
     assert!(m.contains(r#"<a:srgbClr val="808080"/>"#), "{m}");
 }
 
+/// Each title placeholder shows all the titles of the slide's bullets.
+#[test]
+fn a_slide_of_keynote_1_has_one_title() {
+    let doc = keynote1().replacen("<title/>", &"<title/>".repeat(50), 1);
+    let c = convert(doc.as_bytes(), Format::Keynote, &Limits::default()).unwrap();
+    assert_eq!(slide(&c.pptx, 1).matches("Title one").count(), 1);
+}
+
+/// A line of a text is a paragraph: many times what it takes in the file.
+#[test]
+fn the_lines_of_keynote_1_count_in_the_memory_limit() {
+    let limits = Limits::default().with_max_memory(4 << 20);
+    let doc = |lines: usize| keynote1().replacen("Free ", &"a\n".repeat(lines), 1);
+    assert!(convert(doc(10).as_bytes(), Format::Keynote, &limits).is_ok());
+    assert_eq!(
+        convert(doc(100_000).as_bytes(), Format::Keynote, &limits).err(),
+        Some(Error::TooLarge("memory"))
+    );
+}
+
+/// The document of `document`, whose first slide shows `drawables` only.
+fn drawing(drawables: &str) -> String {
+    let doc = document();
+    let slides = doc.find("<key:slide-list>").unwrap();
+    let open = "<sf:drawables>";
+    let from = slides + doc[slides..].find(open).unwrap() + open.len();
+    let to = from + doc[from..].find("</sf:drawables>").unwrap();
+    format!("{}{drawables}{}", &doc[..from], &doc[to..])
+}
+
+/// Six groups, each holding the next ten times by reference: a million visits
+/// that find nothing to draw.
+#[test]
+fn groups_shown_by_reference_count_each_time() {
+    let geom = geometry(0.0, 0.0, 10.0, 10.0);
+    let groups: String = (0..6)
+        .map(|i| {
+            let next = format!(r#"<sf:group-ref sfa:IDREF="g{}"/>"#, i + 1).repeat(10);
+            format!(
+                r#"<sf:group sfa:ID="g{i}">{geom}<sf:drawables>{next}</sf:drawables></sf:group>"#
+            )
+        })
+        .collect();
+    let limits = Limits::default().with_max_shapes(10_000);
+    assert_eq!(
+        convert(drawing(&groups).as_bytes(), Format::Keynote, &limits).err(),
+        Some(Error::TooLarge("shapes"))
+    );
+}
+
+/// The paragraphs of a style share the name of its font in the file, and each
+/// has its own in the presentation.
+#[test]
+fn the_paragraphs_of_a_frame_count_with_their_font_in_the_memory_limit() {
+    let limits = Limits::default().with_max_memory(16 << 20);
+    let doc = |paras: usize| {
+        let text = frame(&vec![("child", "x"); paras]);
+        let geom = geometry(0.0, 0.0, 10.0, 10.0);
+        drawing(&format!(
+            r#"<sf:shape sfa:ID="many">{geom}<sf:style><sf:shape-style-ref sfa:IDREF="sh1"/></sf:style><sf:text>{text}</sf:text></sf:shape>"#
+        ))
+        .replace("Helvetica-Bold", &"F".repeat(10_000))
+    };
+    assert!(convert(doc(10).as_bytes(), Format::Keynote, &limits).is_ok());
+    assert_eq!(
+        convert(doc(2_000).as_bytes(), Format::Keynote, &limits).err(),
+        Some(Error::TooLarge("memory"))
+    );
+}
+
 #[test]
 fn xml_that_is_not_a_keynote_document_is_refused() {
     for xml in [

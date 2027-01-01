@@ -7,6 +7,8 @@
 //! #@~^<6-char length>==<encoded body><6-char checksum>==^#~@
 //! ```
 //!
+//! A blob without its terminator is read to the length in its header.
+//!
 //! Malware ships this form as `.vbe` / `.jse`, or embedded inside `.hta` / HTML
 //! `<script language="VBScript.Encode">` blocks; the real payload
 //! (`CreateObject("WScript.Shell")`, downloaded URLs, `eval`, …) only appears
@@ -266,9 +268,27 @@ fn blob_starts(at: &[u8]) -> bool {
         && at[MARKER.len() + 6..BLOB_HEAD] == *b"=="
 }
 
+/// The length of the body that the header of a blob gives: four bytes, little
+/// endian, in base64. `head` starts as [`blob_starts`] checks it.
+fn body_length(head: &[u8]) -> usize {
+    let mut bits = 0u64;
+    for &b in &head[MARKER.len()..MARKER.len() + 6] {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        bits = bits << 6 | u64::from(value);
+    }
+    ((bits >> 4) as u32).swap_bytes() as usize
+}
+
 /// The blobs of a text, found as it goes by in windows, whatever the text is
-/// and wherever they lie. Each is checked as [`blob_starts`] checks it, and
-/// has to end with its terminator.
+/// and wherever they lie. Each is checked as [`blob_starts`] checks it. One
+/// ends with its terminator, or, when none comes before the next blob or the
+/// end of the text, at the length its header gives, as clamscan reads it.
 pub(crate) struct BlobScan {
     state: Blob,
     /// The most a blob may decode to, and so the most it may be long.
@@ -282,12 +302,61 @@ enum Blob {
     Seek { matched: usize },
     /// The marker and the bytes after it, up to the end of the header.
     Head(Vec<u8>),
-    /// The blob so far, or `None` once it is longer than `cap` allows (its end
-    /// is still looked for), and `matched` bytes of the terminator seen.
+    /// Past the header, `matched` bytes of the terminator seen.
     Body {
-        blob: Option<Vec<u8>>,
+        blob: Body,
         matched: usize,
+        /// The bytes gone by, the newest lowest.
+        tail: u128,
     },
+}
+
+/// The blob being read.
+struct Body {
+    /// From the marker on. Once it is longer than the cap allows, what the
+    /// length of its header covers, if that is within the cap.
+    kept: Vec<u8>,
+    /// The length its header gives.
+    said: usize,
+    /// It is longer than the cap allows. Its end is still looked for.
+    over: bool,
+}
+
+impl Body {
+    fn new(head: Vec<u8>) -> Self {
+        Body {
+            said: body_length(&head),
+            kept: head,
+            over: false,
+        }
+    }
+
+    /// The next byte, when the blob may have `room` of them.
+    fn push(&mut self, b: u8, room: usize) {
+        if self.over {
+            return;
+        }
+        self.kept.push(b);
+        if self.kept.len() > room {
+            self.over = true;
+            let said = self.said.saturating_add(BLOB_HEAD);
+            self.kept.truncate(if said <= room { said } else { 0 });
+        }
+    }
+
+    /// The plaintext of a blob without its terminator, `next` bytes of what
+    /// was read belonging to the blob after it. `None` when it is longer than
+    /// the cap allows.
+    fn unterminated(&self, next: usize) -> Option<Vec<u8>> {
+        if self.over && self.kept.is_empty() {
+            return None;
+        }
+        let read = self.kept.len() - if self.over { 0 } else { next };
+        let end = read.min(self.said.saturating_add(BLOB_HEAD));
+        Some(decode_body(
+            self.kept.get(BLOB_HEAD..end).unwrap_or_default(),
+        ))
+    }
 }
 
 impl BlobScan {
@@ -344,47 +413,68 @@ impl BlobScan {
                     }
                     head.push(b);
                     i += 1;
-                    if head.len() == MARKER.len() + HEADER_EXTRA {
+                    if head.len() == BLOB_HEAD {
                         self.state = Blob::Body {
-                            blob: Some(std::mem::take(head)),
+                            blob: Body::new(std::mem::take(head)),
                             matched: 0,
+                            tail: 0,
                         };
                     }
                 }
-                Blob::Body { blob, matched } => {
+                Blob::Body {
+                    blob,
+                    matched,
+                    tail,
+                } => {
                     let b = w[i];
                     i += 1;
-                    if let Some(kept) = blob.as_mut() {
-                        kept.push(b);
-                        // A byte of the plaintext takes one byte of the blob, or
-                        // two when it is an escape.
-                        let room = self.cap.saturating_mul(2).saturating_add(BLOB_FRAME as u64);
-                        if kept.len() as u64 > room {
-                            *blob = None;
-                        }
-                    }
+                    // A byte of the plaintext takes one byte of the blob, or
+                    // two when it is an escape.
+                    let room = self.cap.saturating_mul(2).saturating_add(BLOB_FRAME as u64);
+                    blob.push(b, usize::try_from(room).unwrap_or(usize::MAX));
+                    *tail = *tail << 8 | u128::from(b);
                     *matched = match b {
                         _ if b == TERMINATOR[*matched] => *matched + 1,
                         _ if b == TERMINATOR[0] => 1,
                         _ => 0,
                     };
-                    if *matched == TERMINATOR.len() {
-                        let done = blob.take();
+                    let script = if *matched == TERMINATOR.len() {
+                        let script = (!blob.over).then(|| decode_blob(&blob.kept));
                         self.state = Blob::Seek { matched: 0 };
-                        let script = match done {
-                            Some(b) => decode_blob(&b),
-                            None => {
-                                self.skipped = true;
-                                Vec::new()
-                            }
-                        };
-                        if script.len() as u64 > self.cap {
-                            self.skipped = true;
-                        } else if !script.is_empty() && !found(script) {
-                            return;
-                        }
+                        script
+                    } else if b == b'=' && blob_starts(&tail.to_be_bytes()[16 - BLOB_HEAD..]) {
+                        let head = tail.to_be_bytes()[16 - BLOB_HEAD..].to_vec();
+                        let script = blob.unterminated(BLOB_HEAD);
+                        (*blob, *matched, *tail) = (Body::new(head), 0, 0);
+                        script
+                    } else {
+                        continue;
+                    };
+                    if !self.give(script, found) {
+                        return;
                     }
                 }
+            }
+        }
+    }
+
+    /// The text has ended: a blob still open is read as far as it goes.
+    pub(crate) fn finish(&mut self, found: &mut dyn FnMut(Vec<u8>) -> bool) {
+        if let Blob::Body { blob, .. } = &self.state {
+            let script = blob.unterminated(0);
+            self.state = Blob::Seek { matched: 0 };
+            self.give(script, found);
+        }
+    }
+
+    /// Hand over the plaintext of a blob, `None` for one past the cap. False
+    /// when the search is to stop.
+    fn give(&mut self, script: Option<Vec<u8>>, found: &mut dyn FnMut(Vec<u8>) -> bool) -> bool {
+        match script {
+            Some(s) if s.len() as u64 <= self.cap => s.is_empty() || found(s),
+            _ => {
+                self.skipped = true;
+                true
             }
         }
     }
@@ -405,29 +495,46 @@ fn decode_blob(blob: &[u8]) -> Vec<u8> {
 }
 
 /// Find every `#@~^ … ^#~@` blob, decode each, and emit the recovered plaintext
-/// as a `screnc-decoded` member. Emits nothing if no blob decodes.
+/// as a `screnc-decoded` member. Emits nothing if no blob decodes. A blob ends
+/// as it does for [`BlobScan`].
 pub(crate) fn extract_screnc(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    let find =
+        |what: &[u8], from: usize| memchr::memmem::find(&data[from..], what).map(|p| from + p);
+    let next_blob = |from: usize| {
+        memchr::memmem::find_iter(&data[from..], MARKER)
+            .map(|p| from + p)
+            .find(|&p| blob_starts(&data[p..]))
+    };
     let mut search_from = 0usize;
-    while let Some(rel) = memchr::memmem::find(&data[search_from..], MARKER) {
-        let marker_pos = search_from + rel;
+    // The next terminator and the next blob, looked for again only once they
+    // are behind, so that all the markers together search the file once.
+    let (mut terminator, mut next) = (Some(0), Some(0));
+    while let Some(marker_pos) = find(MARKER, search_from) {
         // Default: resume just past this marker so a malformed blob can't loop.
         search_from = marker_pos + MARKER.len();
 
-        let body_start = marker_pos + MARKER.len() + HEADER_EXTRA;
+        let body_start = marker_pos + BLOB_HEAD;
         if body_start >= data.len() {
-            continue;
+            break;
         }
-        // Locate the terminator; without one the blob is truncated, so skip it.
-        let term_rel = match memchr::memmem::find(&data[body_start..], TERMINATOR) {
-            Some(t) => t,
+        if terminator.is_some_and(|t| t < body_start) {
+            terminator = find(TERMINATOR, body_start);
+        }
+        if next.is_some_and(|n| n < search_from) {
+            next = next_blob(search_from);
+        }
+        let limit = next.unwrap_or(data.len());
+        let (body_end, blob_end) = match terminator.filter(|&t| t < limit) {
+            // The 8 bytes before the terminator are the checksum footer.
+            Some(t) => (t.saturating_sub(FOOTER_LEN), t + TERMINATOR.len()),
+            None if blob_starts(&data[marker_pos..]) => {
+                let said = body_length(&data[marker_pos..]);
+                let end = limit.min(body_start.saturating_add(said));
+                (end, end)
+            }
             None => continue,
         };
-        let term_pos = body_start + term_rel;
-        // The 8 bytes before the terminator are the checksum footer.
-        if term_pos < body_start + FOOTER_LEN {
-            continue;
-        }
-        let body = &data[body_start..term_pos - FOOTER_LEN];
+        let body = data.get(body_start..body_end).unwrap_or_default();
         if body.is_empty() {
             continue;
         }
@@ -450,7 +557,7 @@ pub(crate) fn extract_screnc(data: &[u8], budget: &mut Budget, visit: Sink) -> c
         }
 
         // Continue past this blob to pick up any further concatenated blobs.
-        search_from = term_pos + TERMINATOR.len();
+        search_from = blob_end;
     }
     Ok(None)
 }
@@ -551,6 +658,62 @@ mod tests {
         let mut budget = Budget::new(Limits::default());
         let entries = extract(Format::Screnc, blob, &mut budget).unwrap();
         assert!(entries.is_empty());
+    }
+
+    /// A blob whose terminator is not there ends at the length in its header,
+    /// at the next blob or at the end of the file, for both readers.
+    #[test]
+    fn a_blob_without_its_terminator_is_read_to_its_length() {
+        let body = &REAL_VECTOR[BLOB_HEAD..REAL_VECTOR.len() - FOOTER_LEN - TERMINATOR.len()];
+        assert_eq!(body_length(b"#@~^TAAAAA=="), body.len());
+        assert_eq!(body_length(b"#@~^TAABAA=="), body.len() + 65536);
+        let blob = |length: &[u8], body: &[u8]| [MARKER, length, b"==", body].concat();
+        let whole = blob(b"TAAAAA", body);
+        let cases = [
+            ([&whole[..], b"BBBBBB==^#~x more"].concat(), 1),
+            // The length is more than there is.
+            (blob(b"TAABAA", body), 1),
+            // The terminator after the first is the second's.
+            ([&whole[..], REAL_VECTOR].concat(), 2),
+            ([&whole[..], b"\n", &whole].concat(), 2),
+            // A length of nothing.
+            (blob(b"AAAAAA", body), 0),
+        ];
+        for (file, count) in cases {
+            let mut budget = Budget::new(Limits::default());
+            let entries = extract(Format::Screnc, &file, &mut budget).unwrap();
+            let read: Vec<_> = entries.into_iter().map(|e| e.data).collect();
+            assert_eq!(read, vec![EXPECTED_PLAINTEXT; count], "{count}");
+            // The last cap is that of the plaintext: the text after the blob
+            // is more than it leaves room for.
+            let file = [&file[..], &b" ".repeat(count.min(1) * 400)].concat();
+            for (cap, size) in [(1 << 20, 5), (1 << 20, 4096), (body.len() as u64, 7)] {
+                let mut scan = crate::payload_scan::ScriptScan::new(cap, 10);
+                for w in <[u8]>::chunks(&file, size) {
+                    scan.feed(w);
+                }
+                let (got, capped) = scan.finish();
+                if file.starts_with(b"#@~^TAABAA==") {
+                    // What its length covers is more than the text has or the
+                    // cap allows.
+                    assert_eq!(capped, cap < 1 << 20);
+                } else {
+                    assert_eq!(got, vec![EXPECTED_PLAINTEXT; count], "{count} {size}");
+                    assert!(!capped);
+                }
+            }
+        }
+    }
+
+    /// The time follows the size of the file, not its markers times its size.
+    #[test]
+    fn many_blobs_without_a_terminator_are_read_once() {
+        let blob = b"#@~^AAAAAA==".repeat(500_000);
+        let mut budget = Budget::new(Limits::default());
+        let started = std::time::Instant::now();
+        let entries = extract(Format::Screnc, &blob, &mut budget).unwrap();
+        assert!(entries.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

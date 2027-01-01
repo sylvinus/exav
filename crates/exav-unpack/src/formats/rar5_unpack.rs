@@ -1128,14 +1128,19 @@ impl Unpacker50 {
     fn reset_for(&mut self, cap: u64, solid: bool) {
         if !solid {
             // A fresh stream: forget the previous member's window position, its
-            // repeat-distance history and any half-run filters.
+            // repeat-distance history and any half-run filters. The window is
+            // cleared as far as it was written: its size is a header's to
+            // choose, for a member of a few bytes too.
+            let window = &mut self.u.window_buf;
+            let written = usize::try_from(self.u.write_ptr).unwrap_or(usize::MAX);
+            let written = written.min(window.len());
+            window[..written].fill(0);
             self.u.write_ptr = 0;
             self.u.last_write_ptr = 0;
             self.u.last_len = 0;
             self.u.dist_cache = [0; 4];
             self.u.last_block_start = 0;
             self.u.last_block_length = 0;
-            self.u.window_buf.fill(0);
         }
         self.u.file_start = self.u.last_write_ptr;
         self.u.filters.clear();
@@ -1411,6 +1416,20 @@ mod tests {
         u.copy_string(8, 5).unwrap();
         u.copy_string(9, 15).unwrap();
         assert_eq!(&u.window_buf[..22], b"mjof mjof mjo\0\0\0\0\0\0\0\0\0");
+    }
+
+    /// A member starts on a window cleared as far as the one before wrote it,
+    /// and the rest, which can be most of a large one, is not touched.
+    #[test]
+    fn a_member_clears_only_what_was_written_of_the_window() {
+        let mut d = Unpacker50::new(1 << 17).unwrap();
+        d.u.window_buf[..10].fill(b'x');
+        d.u.write_ptr = 5;
+        d.start_member(0, false);
+        assert_eq!(&d.u.window_buf[..10], b"\0\0\0\0\0xxxxx");
+        d.u.write_ptr = 1 << 18;
+        d.start_member(0, false);
+        assert!(d.u.window_buf.iter().all(|b| *b == 0));
     }
 
     /// A block the archive ends inside has every bit of its last byte; a whole

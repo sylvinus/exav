@@ -14,7 +14,7 @@ import { MAX_HIGHLIGHT_RECTS, MAX_HIGHLIGHT_TEXT, MAX_HIGHLIGHTS } from "../core
 import { shownName } from "../core/names.js";
 import { MAX_PICTURE_EDGE, MAX_PICTURE_PIXELS, RASTER_ERROR_CODES } from "../core/pictures.js";
 import type { ByteRanges, Session } from "../core/types.js";
-import { ARCHIVE_REFUSALS, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "../core/vocab.js";
+import { ARCHIVE_REFUSALS, ATTACHMENT_FAILURES, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "../core/vocab.js";
 import { createSandboxedViewer, HANDLER_FAILED } from "./index.js";
 import {
   checkBytes,
@@ -221,6 +221,32 @@ const snapshots: { [K in (typeof CONTROLLER_KEYS)[number]]: fc.Arbitrary<unknown
     ),
   ),
   info: fc.dictionary(fc.stringMatching(/^[a-zA-Z]{1,12}$/).filter((k) => !(k in Object.prototype)), real(-1e9, 1e9), { maxKeys: 6 }),
+  comments: fc.oneof(
+    fc.constant(null),
+    fc.record({
+      items: fc.array(
+        fc.record(
+          {
+            id: text(),
+            page: int(1),
+            type: fc.constantFrom("Text", "Highlight"),
+            author: text(),
+            date: text(),
+            // As the frame says a comment's text: with no space at its ends.
+            text: text().map((s) => s.trim()),
+            file: text(),
+            area: fc.constant(null),
+            replies: fc.array(fc.record({ author: text(), date: text(), text: text().map((s) => s.trim()) }), { maxLength: 3 }),
+          },
+          { requiredKeys: ["id", "page", "type", "author", "date", "text", "area", "replies"] },
+        ),
+        { maxLength: 6 },
+      ),
+      open: fc.oneof(fc.constant(null), text()),
+      reading: fc.boolean(),
+      capped: fc.boolean(),
+    }),
+  ),
   find: int(0, 100).chain((count) => fc.record({ query: text(), count: fc.constant(count), current: int(-1, count - 1), capped: fc.boolean() })),
   warnings: fc.array(fc.record({ key: word, count: int(), names: names.map((n) => n.map((s) => s.slice(0, WARNINGS.maxName))) }, { requiredKeys: ["key", "count"] }), { maxLength: 6 }),
   archive: fc.record({
@@ -250,7 +276,20 @@ const snapshots: { [K in (typeof CONTROLLER_KEYS)[number]]: fc.Arbitrary<unknown
     waiting: fc.boolean(),
     blocked: fc.boolean(),
   }),
-  sheets: fc.record({ items: fc.array(fc.record({ index: int(), name: text() }), { maxLength: 6 }), current: int() }),
+  attachments: fc.record({
+    items: fc.array(fc.record({ id: int(), name: text(), size: real(0, 1e12) }, { requiredKeys: ["id", "name"] }), { maxLength: 4 }),
+    capped: fc.boolean(),
+    opening: fc.oneof(fc.constant(null), int()),
+    failed: fc.oneof(fc.constant(null), fc.record({ id: int(), key: fc.constantFrom(...ATTACHMENT_FAILURES) })),
+  }),
+  sheets: fc.record(
+    {
+      items: fc.array(fc.record({ index: int(), name: text() }), { maxLength: 6 }),
+      current: int(),
+      selected: fc.record({ range: fc.constantFrom("A1", "B:D", "2:9"), text: text(), formula: text(), copies: fc.boolean() }, { requiredKeys: ["range", "text", "copies"] }),
+    },
+    { requiredKeys: ["items", "current"] },
+  ),
   pictures: fc.record({ count: int(0, MAX_ITEMS), space: fc.constantFrom(...REGION_SPACES) }),
   viewport: fc.oneof(
     fc.constant(null),
@@ -265,7 +304,7 @@ const snapshots: { [K in (typeof CONTROLLER_KEYS)[number]]: fc.Arbitrary<unknown
 
 const snapshot = fc.constantFrom(...CONTROLLER_KEYS).chain((key) => snapshots[key].map((value) => ({ key, value })));
 const controllerValues = fc.record(Object.fromEntries(CONTROLLER_KEYS.map((k) => [k, snapshots[k]])), { requiredKeys: [] });
-const statics = fc.record({ pages: fc.record({ goTo: fc.boolean(), step: fc.boolean() }), ground: fc.record({ light: color, dark: color }) }, { requiredKeys: [] });
+const statics = fc.record({ pages: fc.record({ goTo: fc.boolean(), label: fc.boolean(), step: fc.boolean() }), ground: fc.record({ light: color, dark: color }), comments: fc.record({ known: fc.boolean() }) }, { requiredKeys: [] });
 const policyList = fc.array(fc.constantFrom("'self'", "https://a.test", "blob:", "data:"), { maxLength: 4 });
 const formats = fc.subarray([...BUILTIN_ORDER]);
 
@@ -297,10 +336,12 @@ const VALID: Valid = {
       fc.record({ phase: fc.constant("error"), code: fc.constantFrom(...ERROR_CODES) }),
     ),
   }),
+  findkey: fc.record({ type: fc.constant("findkey") }),
   controllers: fc.record({ type: fc.constant("controllers"), session: sessionNumber, values: controllerValues, statics }),
   state: snapshot.chain(({ key, value }) => fc.record({ type: fc.constant("state"), session: sessionNumber, key: fc.constant(key), value: fc.constant(value) })),
   done: fc.record({ type: fc.constant("done"), call: int(), ok: fc.boolean() }),
   link: fc.record({ type: fc.constant("link"), url: fc.webUrl() }),
+  save: fc.record({ type: fc.constant("save"), name: fc.string(), data: fc.uint8Array({ maxLength: 8 }).map((b) => b.slice().buffer) }),
   read: fc.record({ type: fc.constant("read"), id: int(), generation: int(0, 5), offset: int(), length: int() }),
   fetch: fc.record({ type: fc.constant("fetch"), id: int(), path: text() }),
   cancel: fc.record({ type: fc.constant("cancel"), id: int() }),
@@ -309,9 +350,10 @@ const VALID: Valid = {
     fc.record({ type: fc.constant("rastered"), id: int(), result: rasterOk }),
     fc.record({ type: fc.constant("rastered"), id: int(), result: fc.record({ ok: fc.constant(false), code: fc.constantFrom(...RASTER_ERROR_CODES) }) }),
   ),
-  replaced: fc.record({ type: fc.constant("replaced"), call: int(), ok: fc.boolean() }),
+  replaced: fc.record({ type: fc.constant("replaced"), call: int(), ok: fc.boolean(), kept: fc.constant(true) }, { requiredKeys: ["type", "call", "ok"] }),
   sniffed: fc.record({ type: fc.constant("sniffed"), call: int(), format: fc.oneof(fc.constant(null), fc.constantFrom(...BUILTIN_ORDER)) }),
   pong: fc.record({ type: fc.constant("pong") }),
+  prefetched: fc.record({ type: fc.constant("prefetched"), ok: fc.boolean() }),
 };
 const TYPES = Object.keys(VALID) as FrameMessage["type"][];
 const valid = fc.oneof(...TYPES.map((t) => VALID[t]));
@@ -491,6 +533,8 @@ function assertSane(out: unknown, input?: unknown, key = "", path = "$", depth =
     if (out.closed || !(out.width >= 1 && out.height >= 1 && out.width <= MAX_PICTURE_EDGE && out.height <= MAX_PICTURE_EDGE && out.width * out.height <= MAX_PICTURE_PIXELS)) fail("a bitmap past the limits");
     return;
   }
+  // The bytes of a `save` are handed on as they came, like a picture.
+  if (key === "data" && Object.prototype.toString.call(out) === "[object ArrayBuffer]") return;
   if (!ENDS.includes(Object.getPrototypeOf(out))) fail("an object that is not plain");
   if (given.has(out)) fail("the very object that was sent");
   if (Array.isArray(out)) {

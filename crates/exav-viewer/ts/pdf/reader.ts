@@ -14,13 +14,18 @@
  * what is on screen is redrawn sharp on a canvas laid over it.
  *
  * Over each page near the viewport lie its text, transparent, to select and
- * copy (pdf.js's text layer), and its links. A link to another place in the
- * document scrolls there; one to an address calls `window.open`, which the
- * sandboxed frame turns into the host's question.
+ * copy (the engine's text layer), its links and, where the engine reports them,
+ * its comments. A link to another place in the document scrolls there; one to an
+ * address calls `window.open`, which the sandboxed frame turns into the host's
+ * question.
  */
+import { builtinTranslate, type Translate } from "../core/messages.js";
 import { onDemand, writable } from "../core/store.js";
-import type { DragController, OutlineEntry, PagesController, PlacedHighlight, RasterRect, Viewport, ViewportController, ZoomController, OutlineController } from "../core/types.js";
-import { renderDpr, type LoadedPdf, type PageRegion, type PdfLink } from "./engine.js";
+import { createCommentLayer } from "../comments/comment-box.js";
+import type { DocumentComment, DragController,OutlineEntry, PagesController, PlacedHighlight, RasterRect, Viewport, ViewportController, ZoomController, OutlineController } from "../core/types.js";
+import type { FindMark, FindMatches } from "./find.js";
+import { createTextEnds } from "./text-end.js";
+import { renderDpr, type LoadedPdf, type PageRegion, type PdfLink, type PdfPriority } from "./engine.js";
 
 export interface ReaderOptions {
   minZoom: number;
@@ -32,6 +37,10 @@ export interface ReaderOptions {
   detailMaxPixels: number;
   detailMargin: number;
   detailDelayMs: number;
+  /** Comments are shown, where the engine reports them; told what the box is open on. `hidden`: once revealed. */
+  comments?: { opened(id: string | null): void; max: number; hidden?: boolean };
+  /** The file's name, which names the scrolled area for a screen reader. */
+  name?: string;
 }
 
 export const READER_DEFAULTS: ReaderOptions = {
@@ -85,11 +94,27 @@ export interface Reader {
    * Shows another document in place of this one, at the same zoom and scroll
    * position. The old `doc` is the caller's to destroy afterwards.
    */
-  replace(doc: LoadedPdf, sizes: { width: number; height: number }[]): void;
+  replace(doc: LoadedPdf, sizes: { width: number; height: number }[], name?: string): void;
+  /**
+   * Shows `doc`, which has the pages shown and more after them. Pages of
+   * unchanged size keep their place and picture until drawn again, and the one
+   * holding a selection keeps its text. The old `doc` is the caller's to destroy.
+   */
+  grow(doc: LoadedPdf, sizes: { width: number; height: number }[]): void;
+  /** Draws the pages again, with their text and links: the document shows something else (its layers). */
+  redraw(): void;
   /** Draws `items` over their pages in place of those drawn; `current` is outlined. */
   highlight(items: readonly PlacedHighlight[], current: string | null): void;
   /** Brings `area` of `page` (fractions of it) to the middle of the view, or the page's top without one. */
   reveal(page: number, area: RasterRect | null, smooth: boolean): void;
+  /** The find's matches, marked on the pages near the view; `current` is outlined. */
+  mark(matches: FindMatches, current: FindMark | null): void;
+  /** Goes to `comment` and opens its box; null closes the box. */
+  showComment(comment: DocumentComment | null): void;
+  /** Of `hidden` comments: whether the pages show where they are. */
+  revealComments(on: boolean): void;
+  /** The language of the links' and comments' labels, and of the comments' box. */
+  localize(t: Translate, locale?: string): void;
   resize(): void;
   destroy(): void;
 }
@@ -98,6 +123,8 @@ export interface Reader {
 const ZOOMED = 1.001;
 /** A drag that moved less is a click. */
 const DRAG_SLOP = 4;
+/** A font that comes sooner than this brings its text with no sign of the wait. */
+const FONT_SIGN_AFTER_MS = 500;
 
 /** `sizes`: each page's, in PDF points (`LoadedPdf.pageSize`). */
 export function createReader(
@@ -116,6 +143,15 @@ export function createReader(
   root.style.touchAction = "pan-x pan-y";
   const scroller = document.createElement("div");
   scroller.className = "exav-viewer-pdf-scroller";
+  // A press on the pages gives the viewer the keyboard (Ctrl+F is the viewer's only then).
+  scroller.tabIndex = 0;
+  // Without a role, a screen reader ignores the label of a div.
+  const nameArea = (name: string | undefined) => {
+    if (!name) return;
+    scroller.setAttribute("role", "region");
+    scroller.setAttribute("aria-label", name);
+  };
+  nameArea(options.name);
   const content = document.createElement("div");
   content.className = "exav-viewer-pdf-content";
   scroller.append(content);
@@ -128,6 +164,7 @@ export function createReader(
   /** One box per page of the current document, empty until drawn. */
   const build = () => {
     aspects.forEach((_, page) => {
+      if (boxes[page]) return;
       const box = document.createElement("div");
       box.className = "exav-viewer-pdf-page";
       box.dataset.page = String(page);
@@ -159,11 +196,19 @@ export function createReader(
   const near = new Set<number>([0]);
   const drawnAt = new Map<number, number>();
 
-  const pages = writable<{ unit: "page" | "slide"; current: number; total: number } | null>({
+  const pages = writable<{ unit: "page" | "slide"; current: number; total: number; label?: string; more?: true } | null>({
     unit: "page",
     current: 1,
     total: aspects.length,
+    ...(initial.more && { more: true as const }),
   });
+  /** The file's own page numbers, where they differ from the places. */
+  let labels: string[] | null = null;
+  const sayPage = () => {
+    const current = currentPage();
+    const label = labels?.[current - 1];
+    pages.set({ unit: "page", current, total: aspects.length, ...(label !== undefined && { label }), ...(doc.more && { more: true as const }) });
+  };
   const zoomState = writable({ scale: 1, min: options.minZoom, max: options.maxZoom });
   const outline = writable<readonly OutlineEntry[]>([]);
   const viewport = writable<Viewport | null>(null);
@@ -194,15 +239,39 @@ export function createReader(
       // What the text layer is sized by.
       box.style.setProperty("--scale-factor", String(w / (sizes[i]?.width || 1)));
     });
+    commentLayer?.place();
     updateViewport();
   };
 
-  // ── text and links ──
+  const commentLayer = options.comments
+    ? createCommentLayer({
+        content,
+        root,
+        scroller,
+        page: (page) => boxes[page - 1],
+        comments: (page) => doc.comments?.(page) ?? Promise.resolve([]),
+        opened: options.comments.opened,
+        max: options.comments.max,
+        hidden: options.comments.hidden,
+      })
+    : null;
+
+  // ── text, links and comments ──
   const overlays = new Map<number, () => void>();
+  /** Reads the links of a page with overlays again. */
+  const linkReaders = new Map<number, () => void>();
+
+  /** The page a named action leads to from page `at`. */
+  const actionPage = (action: Extract<PdfLink, { action: unknown }>["action"], at: number) =>
+    Math.min(aspects.length, Math.max(1, { next: at + 1, prev: at - 1, first: 1, last: aspects.length }[action]));
 
   const follow = (link: PdfLink) => {
     if ("url" in link) {
       window.open(link.url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if ("action" in link) {
+      goTo(actionPage(link.action, currentPage()), null, true);
       return;
     }
     void doc.destination(link.dest).then((d) => {
@@ -210,7 +279,43 @@ export function createReader(
     });
   };
 
-  const linkElement = (link: PdfLink, area: PageRegion) => {
+  let words: Translate = builtinTranslate();
+
+  // ── pages whose text is waiting for a font ──
+  const fontSigns = new Map<number, { sign: HTMLDivElement; timer: ReturnType<typeof setTimeout> }>();
+  const showFontWaits = (waiting: ReadonlySet<number>) => {
+    for (const [page, { sign, timer }] of fontSigns) {
+      if (waiting.has(page + 1)) continue;
+      clearTimeout(timer);
+      sign.remove();
+      fontSigns.delete(page);
+    }
+    for (const number of waiting) {
+      const page = number - 1;
+      const box = boxes[page];
+      if (!box || fontSigns.has(page)) continue;
+      // There, empty, before it says anything: a screen reader reads what
+      // changes in a status, not one that comes with its words.
+      const sign = document.createElement("div");
+      sign.className = "exav-viewer-pdf-font-wait";
+      sign.setAttribute("role", "status");
+      box.append(sign);
+      fontSigns.set(page, { sign, timer: setTimeout(() => (sign.textContent = words("pdf_font_loading")), FONT_SIGN_AFTER_MS) });
+    }
+  };
+  let unfollowFonts = () => {};
+  const followFonts = () => {
+    unfollowFonts();
+    showFontWaits(new Set());
+    const waits = doc.fontWaits;
+    unfollowFonts = waits?.subscribe(() => showFontWaits(waits.get())) ?? (() => {});
+    if (waits) showFontWaits(waits.get());
+  };
+  /** A link to a page is named by it, once known. */
+  const nameLink = (a: HTMLElement) => a.setAttribute("aria-label", words("link_page", { page: Number(a.dataset.page) }));
+
+  /** `from`: the number of the page the link is on. */
+  const linkElement = (link: PdfLink, area: PageRegion, from: number) => {
     const a = document.createElement("a");
     a.className = "exav-viewer-pdf-link";
     a.style.left = `${area.x * 100}%`;
@@ -219,7 +324,25 @@ export function createReader(
     a.style.height = `${area.height * 100}%`;
     // An address shows where it goes; a destination has none to show.
     a.href = "url" in link ? link.url : "#";
-    if ("url" in link) a.rel = "noopener noreferrer";
+    if ("url" in link) {
+      a.rel = "noopener noreferrer";
+      // The box is empty: its text is the page's, under it.
+      a.setAttribute("aria-label", link.url);
+    } else {
+      const to =
+        "action" in link
+          ? Promise.resolve(actionPage(link.action, from))
+          : doc.destination(link.dest).then((d) => d?.pageNumber);
+      void to.then(
+        (page) => {
+          if (!page) return;
+          a.dataset.page = String(page);
+          nameLink(a);
+        },
+        // A destination that cannot be read leaves the link unnamed.
+        () => {},
+      );
+    }
     a.addEventListener("click", (e) => {
       e.preventDefault();
       follow(link);
@@ -239,23 +362,28 @@ export function createReader(
     const task = doc.textLayer(page + 1, text);
     task.done.then(
       () => {
-        // What a selection dragged past the text lands on (see the stylesheet).
-        const end = document.createElement("div");
-        end.className = "exav-viewer-pdf-text-end";
-        if (live) text.append(end);
+        if (live) textEnds.add(text);
       },
       // Without its text, the page is still shown.
       () => {},
     );
-    void doc.links(page + 1).then((list) => {
-      if (!live) return;
-      for (const link of list) for (const area of link.areas) links.append(linkElement(link, area));
-    });
+    const readLinks = () => {
+      const from = doc;
+      void from.links(page + 1).then((list) => {
+        if (!live || from !== doc) return;
+        links.replaceChildren(...list.flatMap((link) => link.areas.map((area) => linkElement(link, area, page + 1))));
+      });
+    };
+    readLinks();
+    const removeComments = commentLayer?.addPage(page + 1, box);
+    linkReaders.set(page, readLinks);
     overlays.set(page, () => {
       live = false;
       task.cancel();
       text.remove();
       links.remove();
+      removeComments?.();
+      linkReaders.delete(page);
     });
   };
 
@@ -268,27 +396,33 @@ export function createReader(
     }
   };
 
-  // While a selection is being dragged, the end of each text layer covers it
-  // whole, so that the pointer off the text leaves the selection where it
-  // was: Firefox and WebKit otherwise move its start to the page's top (how
-  // pdf.js's viewer does it).
-  const onSelectStart = (e: MouseEvent) => {
-    (e.target as Element | null)?.closest?.(".exav-viewer-pdf-text")?.classList.add("exav-viewer-pdf-selecting");
-  };
-  const onSelectEnd = () => {
-    for (const layer of content.querySelectorAll(".exav-viewer-pdf-selecting")) layer.classList.remove("exav-viewer-pdf-selecting");
+  const textEnds = createTextEnds(content);
+
+  /** Whether any of the page is in the view, and not only close to it. */
+  const inView = (page: number) => {
+    const view = scroller.getBoundingClientRect();
+    const box = boxes[page]?.getBoundingClientRect();
+    return !!box && box.bottom > view.top && box.top < view.bottom;
   };
 
-  const draw = (page: number) => {
+  const draw = (page: number, priority: PdfPriority) => {
     const canvas = canvases[page];
     if (!canvas || pageWidth() === 0) return;
     const width = bitmapWidth(page);
     if (drawnAt.get(page) === width) return;
     drawnAt.set(page, width);
-    doc.renderPageTo(canvas, page + 1, width).catch((error) => {
+    doc.renderPageTo(canvas, page + 1, width, undefined, priority).catch((error) => {
       drawnAt.delete(page);
       if (!destroyed) onError(error);
     });
+  };
+
+  /** A page asked for near the view may be in it by now, and the reverse. */
+  const prioritise = (shown = new Set([...near].filter(inView))) => {
+    for (const page of near) {
+      const canvas = canvases[page];
+      if (canvas) doc.setPriority(canvas, shown.has(page) ? "screen" : "near");
+    }
   };
 
   const release = (canvas: HTMLCanvasElement) => {
@@ -297,19 +431,63 @@ export function createReader(
     canvas.height = 0;
   };
 
+  /** The details asked for and not given back, drawn or not yet. */
+  const wanted = new WeakSet<HTMLCanvasElement>();
   const releaseDetail = (detail: HTMLCanvasElement) => {
+    if (!wanted.delete(detail)) return;
     release(detail);
     detail.style.display = "";
   };
 
+  /** A box laid over a page, in fractions of it. */
+  const area = (className: string, r: RasterRect) => {
+    const box = document.createElement("div");
+    box.className = className;
+    box.style.left = `${r.x * 100}%`;
+    box.style.top = `${r.y * 100}%`;
+    box.style.width = `${r.width * 100}%`;
+    box.style.height = `${r.height * 100}%`;
+    return box;
+  };
+
+  // ── the find's matches: only on the pages near the view, of which there may be thousands ──
+  let marks: { matches: FindMatches; current: FindMark | null } | null = null;
+  const markLayers: HTMLDivElement[] = [];
+  const drawMarks = () => {
+    for (const layer of markLayers.splice(0)) layer.remove();
+    if (!marks) return;
+    for (const page of near) {
+      const found = marks.matches.get(page + 1);
+      const box = boxes[page];
+      if (!found || !box) continue;
+      const layer = document.createElement("div");
+      layer.className = "exav-viewer-highlights exav-viewer-find-layer";
+      layer.setAttribute("aria-hidden", "true");
+      found.forEach((rects, index) => {
+        const group = document.createElement("div");
+        const current = marks!.current?.page === page + 1 && marks!.current.index === index;
+        group.className = `exav-viewer-find-match${current ? " exav-viewer-find-current" : ""}`;
+        for (const r of rects) group.append(area("exav-viewer-find-box", r));
+        layer.append(group);
+      });
+      box.querySelector(".exav-viewer-pdf-detail")!.after(layer);
+      markLayers.push(layer);
+    }
+  };
+
   const refresh = () => {
-    for (const page of near) draw(page);
+    // What is in view is asked for first.
+    const shown = new Set([...near].filter(inView));
+    for (const page of shown) draw(page, "screen");
+    for (const page of near) if (!shown.has(page)) draw(page, "near");
+    prioritise(shown);
     canvases.forEach((canvas, page) => {
       if (near.has(page) || !drawnAt.has(page)) return;
       release(canvas);
       drawnAt.delete(page);
     });
     refreshOverlays();
+    drawMarks();
   };
 
   const drawDetail = () => {
@@ -318,10 +496,7 @@ export function createReader(
     const dpr = renderDpr();
     details.forEach((detail, page) => {
       const box = boxes[page]!;
-      if (!near.has(page) || bitmapWidth(page) >= pageWidth()) {
-        if (detail.width > 0) releaseDetail(detail);
-        return;
-      }
+      if (!near.has(page) || bitmapWidth(page) >= pageWidth()) return releaseDetail(detail);
       const rect = box.getBoundingClientRect();
       const visible = (margin: number): PageRegion => {
         const x = Math.max(0, view.left - rect.left - margin);
@@ -336,12 +511,10 @@ export function createReader(
       const fits = (r: PageRegion) => r.width * r.height * dpr * dpr <= options.detailMaxPixels;
       let region = visible(options.detailMargin);
       if (!fits(region)) region = visible(0);
-      if (region.width <= 0 || region.height <= 0 || !fits(region)) {
-        if (detail.width > 0) releaseDetail(detail);
-        return;
-      }
+      if (region.width <= 0 || region.height <= 0 || !fits(region)) return releaseDetail(detail);
+      wanted.add(detail);
       doc
-        .renderPageTo(detail, page + 1, pageWidth(), region)
+        .renderPageTo(detail, page + 1, pageWidth(), region, "screen")
         .then((drew) => {
           if (!drew) return;
           // In fractions of the page, so it stays in place after the next zoom
@@ -405,8 +578,9 @@ export function createReader(
   };
 
   const onScroll = () => {
-    pages.set({ unit: "page", current: currentPage(), total: aspects.length });
+    sayPage();
     updateViewport();
+    prioritise();
     scheduleDetail();
   };
 
@@ -570,6 +744,8 @@ export function createReader(
     // Before the text layer's own handler, and no selection starts.
     e.preventDefault();
     e.stopPropagation();
+    // Which the press would have given, had it not been cancelled.
+    scroller.focus({ preventScroll: true });
     panning = { x: e.clientX, y: e.clientY, left: scroller.scrollLeft, top: scroller.scrollTop, moved: false };
     root.classList.add("exav-viewer-pdf-panning");
     document.addEventListener("mousemove", onPanMove);
@@ -586,9 +762,6 @@ export function createReader(
   scroller.addEventListener("gesturechange", onGestureChange);
   scroller.addEventListener("gestureend", onGestureEnd);
   scroller.addEventListener("wheel", onWheel, { passive: false });
-  content.addEventListener("mousedown", onSelectStart);
-  document.addEventListener("pointerup", onSelectEnd);
-  window.addEventListener("blur", onSelectEnd);
 
   const io = new IntersectionObserver(
     (entries) => {
@@ -606,6 +779,7 @@ export function createReader(
   const ro = new ResizeObserver(measure);
   ro.observe(scroller);
   measure();
+  followFonts();
 
   // The outline after the pages, never in their way. The old one stays until the new one is read.
   const loadOutline = () => {
@@ -618,7 +792,27 @@ export function createReader(
       .catch(() => {});
   };
   loadOutline();
+  const loadLabels = () => {
+    const of = doc;
+    void of.labels().then((list) => {
+      if (destroyed || of !== doc || !list?.some((label, i) => label !== String(i + 1))) return;
+      labels = list;
+      sayPage();
+    });
+  };
+  loadLabels();
   updateDrag();
+
+  /** The place labelled `text`, else the one numbered it. */
+  const placeOf = (text: string): number | null => {
+    const wanted = text.trim();
+    if (!wanted) return null;
+    let at = labels?.indexOf(wanted) ?? -1;
+    if (at < 0) at = labels?.findIndex((label) => label.toLowerCase() === wanted.toLowerCase()) ?? -1;
+    if (at >= 0 && at < aspects.length) return at + 1;
+    const n = /^\d+$/.test(wanted) ? Number(wanted) : 0;
+    return n >= 1 && n <= aspects.length ? n : null;
+  };
 
   /** A page, a link's or a heading's place: the view no longer holds a highlight. */
   const goTo = (page: number, offset: number | null, smooth: boolean) => {
@@ -670,15 +864,7 @@ export function createReader(
         } else group.setAttribute("aria-hidden", "true");
         // A custom property takes any value; the box's background takes only a colour from it.
         if (item.color) group.style.setProperty("--exav-viewer-highlight", item.color);
-        for (const r of item.rects) {
-          const mark = document.createElement("div");
-          mark.className = "exav-viewer-highlight-box";
-          mark.style.left = `${r.x * 100}%`;
-          mark.style.top = `${r.y * 100}%`;
-          mark.style.width = `${r.width * 100}%`;
-          mark.style.height = `${r.height * 100}%`;
-          group.append(mark);
-        }
+        for (const r of item.rects) group.append(area("exav-viewer-highlight-box", r));
         layer.append(group);
       }
       // Above the drawing, below the text layer and the links, which are added after.
@@ -709,10 +895,12 @@ export function createReader(
     });
   };
 
-  const replace = (next: LoadedPdf, nextSizes: { width: number; height: number }[]) => {
+  const replace = (next: LoadedPdf, nextSizes: { width: number; height: number }[], name?: string) => {
     if (destroyed) return;
+    nameArea(name);
     // A pinch in flight ends where it is: its transform is on the old pages.
     if (pinch) end();
+    commentLayer?.show(null);
     const left = scroller.scrollLeft;
     const top = scroller.scrollTop;
     io.disconnect();
@@ -729,13 +917,66 @@ export function createReader(
     sizes = nextSizes;
     aspects = sizes.map((s) => s.width / s.height);
     build();
+    followFonts();
     layout();
     drawHighlights();
+    // Gone with the boxes: the find marks its matches in the new document.
+    markLayers.length = 0;
+    marks = null;
+    labels = null;
     for (const box of boxes) io.observe(box);
     // The same zoom, at the same place: what the reader was checking stays under the eye.
     scroller.scrollLeft = left;
     scroller.scrollTop = top;
-    pages.set({ unit: "page", current: currentPage(), total: aspects.length });
+    sayPage();
+    updateViewport();
+    refresh();
+    scheduleDetail();
+    loadOutline();
+    loadLabels();
+  };
+
+  const grow = (next: LoadedPdf, nextSizes: { width: number; height: number }[]) => {
+    if (destroyed) return;
+    // The page at the top of the view and how far down it, for sizes that change.
+    const top = scroller.getBoundingClientRect().top;
+    const at = boxes.findIndex((box) => box.getBoundingClientRect().bottom > top);
+    const before = at < 0 ? null : boxes[at]!.getBoundingClientRect();
+    const into = before && before.height ? (top - before.top) / before.height : 0;
+    const moved = at >= 0 && sizes.slice(0, at + 1).some((s, i) => s.width !== nextSizes[i]?.width || s.height !== nextSizes[i]?.height);
+    for (const c of [...canvases, ...details]) doc.cancelRender(c);
+    doc = next;
+    sizes = nextSizes;
+    aspects = sizes.map((s) => s.width / s.height);
+    // Fewer pages only when the first ones were not final.
+    for (const box of boxes.splice(aspects.length)) {
+      io.unobserve(box);
+      box.remove();
+    }
+    canvases.length = details.length = boxes.length;
+    const shown = boxes.length;
+    const selected = window.getSelection();
+    for (const [page, remove] of overlays) {
+      const box = boxes[page];
+      if (box && selected && !selected.isCollapsed && selected.containsNode(box, true)) {
+        // The text selected stays; a destination is the new document's to know.
+        linkReaders.get(page)?.();
+        continue;
+      }
+      remove();
+      overlays.delete(page);
+    }
+    build();
+    layout();
+    for (const box of boxes.slice(shown)) io.observe(box);
+    followFonts();
+    drawHighlights();
+    if (moved) {
+      const now = boxes[at]?.getBoundingClientRect();
+      if (now) scroller.scrollTop += now.top - top + into * now.height;
+    }
+    drawnAt.clear();
+    sayPage();
     updateViewport();
     refresh();
     scheduleDetail();
@@ -743,7 +984,17 @@ export function createReader(
   };
 
   return {
-    pages: { ...pages, goTo: (page) => goTo(page, null, true) },
+    grow,
+    pages: {
+      ...pages,
+      goTo: (page) => goTo(page, null, true),
+      goToLabel(text) {
+        const page = placeOf(text);
+        if (page === null) return false;
+        goTo(page, null, true);
+        return true;
+      },
+    },
     zoom: { ...zoomState, setScale, fit: () => setScale(1) },
     drag: {
       ...dragState,
@@ -762,21 +1013,50 @@ export function createReader(
       once: measureViewport,
     }),
     replace,
+    redraw() {
+      if (destroyed) return;
+      commentLayer?.show(null);
+      for (const remove of overlays.values()) remove();
+      overlays.clear();
+      // The picture on screen stays until the new one is drawn.
+      drawnAt.clear();
+      refresh();
+      scheduleDetail();
+    },
     highlight(items, current) {
       if (destroyed) return;
       highlights = { items, current };
       drawHighlights();
     },
     reveal,
+    revealComments: (on) => commentLayer?.reveal(on),
+    showComment(comment) {
+      if (destroyed) return;
+      if (comment) reveal(comment.page, comment.area, true);
+      commentLayer?.show(comment);
+    },
+    localize(t, locale) {
+      words = t;
+      for (const { sign } of fontSigns.values()) if (sign.textContent) sign.textContent = t("pdf_font_loading");
+      for (const a of content.querySelectorAll<HTMLElement>(".exav-viewer-pdf-link[data-page]")) nameLink(a);
+      commentLayer?.localize(t, locale);
+    },
+    mark(matches, current) {
+      if (destroyed) return;
+      marks = { matches, current };
+      drawMarks();
+    },
     resize: measure,
     destroy() {
       destroyed = true;
+      commentLayer?.destroy();
       clearTimeout(detailTimer);
       clearTimeout(wheelTimer);
+      unfollowFonts();
+      showFontWaits(new Set());
       io.disconnect();
       ro.disconnect();
-      document.removeEventListener("pointerup", onSelectEnd);
-      window.removeEventListener("blur", onSelectEnd);
+      textEnds.destroy();
       document.removeEventListener("mousemove", onPanMove);
       document.removeEventListener("mouseup", onPanEnd);
       for (const c of [...canvases, ...details]) release(c);

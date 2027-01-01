@@ -5,12 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # The test matrix links hundreds of programs: with full debug info they
+      # fill the disk, and the linker dies of a bus error. Backtraces keep
+      # their files and lines.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -21,49 +29,25 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --features exav-core/http -- -D warnings
-      # The `unstable-internals` surface (engine/bytecode tooling, plus the gated
-      # examples and the `bytecode_gating` integration test) is excluded from the
-      # default build, so lint it in a dedicated pass.
-      - run: cargo clippy -p exav-core --all-targets --features unstable-internals -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --features dwg -- -D warnings
-      - run: cargo clippy -p exav --all-targets --no-default-features --features yara,zip -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features ifc,stl,obj,ply,gltf -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features markdown -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-view -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-pdf -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-csv -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-sheets -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-slides -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-docs -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office,office-test-util -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-office,office-test-util -- -D warnings
-      - run: cargo clippy -p exav-core --all-targets --features visible-text-office -- -D warnings
-      - run: cargo clippy -p exav-grep --all-targets --features text-office -- -D warnings
-      - run: cargo clippy -p exav-unpack --all-targets --features text-pdf -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --features qr -- -D warnings
-      - run: cargo clippy -p exav-core --all-targets --features qr -- -D warnings
-      # `qr` is a default of exav and exav-grep: the first two are the shipped
-      # builds, the no-default ones the builds without it.
-      - run: cargo clippy -p exav-grep --all-targets -- -D warnings
-      - run: cargo clippy -p exav --all-targets -- -D warnings
-      - run: cargo clippy -p exav-grep --all-targets --no-default-features -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --features qr,text-pdf -- -D warnings
-      - run: cargo clippy -p exav-core --all-targets --features qr,visible-text-pdf -- -D warnings
-      - run: cargo clippy -p exav-grep --all-targets --features text-pdf -- -D warnings
-      - run: cargo clippy -p exav --all-targets --features visible-text-pdf -- -D warnings
-      # Every fuzz target compiles (the fuzz-smoke job builds only those it runs).
-      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
+      # rustfmt, the layer check, every clippy pass and the fuzz targets. The
+      # passes are listed in the Makefile only.
+      - run: make lint
       # The full native test matrix, every feature pass. Defined once in the
       # Makefile so this and a local `make test` can't drift.
-      - run: make test-native
+      # The version is the `nextest-version` of scripts/nextest.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # Every failure of a pass is told, not the first alone.
+      - run: make test-native NEXTEST_ARGS=--no-fail-fast
+      - name: disk left
+        if: always()
+        run: df -h . && du -sh target
 
-  # The promised floor is `rust-version` in Cargo.toml (1.95, imposed by the
-  # delharc LHA reader). `make msrv` reads it there and installs that toolchain on
-  # demand, so a bump flows through with no edit here, and a contributor on
-  # stable can't land a newer feature without this going red.
+  # The promised floor is `rust-version` in Cargo.toml (1.95, imposed by
+  # delharc, the LHA oracle of the tests). `make msrv` reads it there and
+  # installs that toolchain on demand, so a bump flows through with no edit here,
+  # and a contributor on stable can't land a newer feature without this going red.
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -75,7 +59,9 @@ jobs:
   # The code of exav's crates is compiled once in a binary, not once per type a
   # generic reader is used with (see scripts/compiled-once.py). It reads the
   # release binaries, each built alone as the release workflow builds them, and
-  # the wasm, so it costs four release builds and a wasm one.
+  # the wasm, so it costs five release builds and a wasm one. `exec-check`
+  # reads the same binaries, and two small ones more, for a call that starts a
+  # program (scripts/exec-check.py).
   compiled-once:
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +71,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: make compiled-once
+      - run: make exec-check
 
   # The stack frames of the functions that recurse into nested input, read from
   # release builds (scripts/stack-frames.py): a frame over 16 KiB is held once
@@ -268,36 +255,22 @@ jobs:
       # where the last one stopped. A new key each run, the newest restored.
       - uses: actions/cache@v4
         with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-          restore-keys: fuzz-corpus-
+          path: tmp/data/fuzzwork_*
+          key: fuzz-smoke-${{ github.run_id }}
+          restore-keys: fuzz-smoke-
       - name: The fuzz crate's own tests (the mutator and the input framing)
         run: cargo test --manifest-path fuzz/Cargo.toml -p exav-fuzz-support
+      # Every target of fuzz/Cargo.toml. Fails unless each one was fuzzed whole.
       - name: cargo-fuzz smoke run
         run: |
           cargo install cargo-fuzz --locked
-          # Seeded from the test fixtures where they match a target's input:
-          # random bytes rarely get past a header. Outside the checkout, as
-          # the masked fixtures are unmasked.
-          seeds="$RUNNER_TEMP/fuzz-seeds"
-          scripts/fuzz-seeds.sh "$seeds"
-          for t in filetype sigs cvd pe unpack analyze bytecode full_pipeline seekable yara pcre clamd icap volumes authenticode database ndb_compile rar3_ppmd pe_emulator x86_decode parser_recursion imagehash drawing cad_dxf cad_dwg ifc mesh qr_drawn; do
-            mkdir -p "fuzz/corpus/$t"
-            extra=""
-            [ -d "$seeds/$t" ] && extra="$seeds/$t"
-            # Strings for the targets whose input is text or a protocol.
-            dict=""
-            case "$t" in
-              yara|pcre|icap|clamd) dict="-dict=fuzz/dicts/$t.dict" ;;
-              full_pipeline|ndb_compile|sigs|cvd) dict="-dict=fuzz/dicts/signatures.dict" ;;
-            esac
-            # iced-x86, the oracle x86_decode compares against, builds its
-            # decoder tables in a `lazy_static` it never frees: the newest
-            # nightly's LeakSanitizer reports them at exit (552 bytes, whatever
-            # the input), which is not a leak of exav's. The other targets keep
-            # the check.
-            asan=""
-            [ "$t" = x86_decode ] && asan="detect_leaks=0"
-            ASAN_OPTIONS="$asan" cargo +nightly fuzz run "$t" "fuzz/corpus/$t" $extra \
-              -- $dict -max_total_time=60 -rss_limit_mb=2048 -timeout=10
-          done
+          SMOKE=1 WORKERS=2 REPLAYS=3 scripts/fuzz-campaign.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-smoke
+          path: |
+            fuzz/artifacts
+            tmp/data/findings.tsv
+            tmp/data/fuzzlogs/*.log
+          if-no-files-found: ignore

@@ -326,7 +326,7 @@ signatures apparently firing on RTF files. They were not: the signature's bytes
 do not occur anywhere in the raw RTF, only inside a hex-encoded embedded PE. The
 detections were right and the *reporting* was wrong; 13 of the 17 sites that
 return a detection were not recording the match location, so nested hits looked
-like container-level ones. Fixed, with `exav-core/tests/match_location.rs`
+like container-level ones. Fixed, with `exav-core/tests/suites/match_location.rs`
 guarding it. Without match locations this triage is guesswork, which is why that
 bug is worth more than its cosmetic appearance suggests.
 

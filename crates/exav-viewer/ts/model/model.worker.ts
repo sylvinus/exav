@@ -1,12 +1,10 @@
 // Model reading runs here, so the page never sees the file's entities: only
 // finished buffers come back, transferred. A 3MF is read by `threemf.worker.ts`.
-import init, { gltfFiles, mtlFiles, objFiles, openIfc, parseGltf, parseGltfWith, parseIfc, parseObj, parsePly, parseStl } from "../../wasm/exav_viewer_model.js";
+import init, { gltfFiles, mtlFiles, objFiles, openIfc, parseGltf, parseGltfWith, parseIfc, parseObj, parsePly, parseStep, parseStl } from "../../wasm/exav_viewer_model.js";
 
 import { serve } from "../core/worker-host.js";
 import type { ElementProperties, ModelAnswer, ModelCall, ModelRequest, ModelStats } from "./engine.js";
 import { takeModel } from "./pack.js";
-
-let ready: Promise<unknown> | null = null;
 
 /** The model a reader made, which keeps what the figures need. */
 type Made = ReturnType<typeof parseIfc>;
@@ -28,6 +26,9 @@ function read(r: ModelRequest, bytes: Uint8Array): Made {
   switch (r.kind) {
     case "ifc":
       return parseIfc(bytes, r.maxTriangles);
+    case "step":
+      if (r.maxParts === undefined) throw new Error("a STEP read needs maxParts");
+      return parseStep(bytes, r.maxTriangles, r.maxParts);
     case "stl":
       return parseStl(bytes, r.maxTriangles);
     case "obj": {
@@ -71,10 +72,8 @@ function listed(r: ModelRequest, bytes: Uint8Array): string[] {
 // page stops when the model is closed.
 let kept: Made | null = null;
 
-serve<ModelCall, ModelAnswer>(async (r) => {
+serve<ModelCall, ModelAnswer>(init, async (r) => {
   const started = performance.now();
-  ready ??= init();
-  await ready;
   if ("properties" in r) {
     // A worker that was replaced after a trap has no file: nothing to say.
     return { value: { properties: kept ? (JSON.parse(kept.propertiesJson(r.properties, r.maxBytes)) as ElementProperties | null) : null } };
@@ -114,6 +113,9 @@ serve<ModelCall, ModelAnswer>(async (r) => {
     model.free();
     out.file = r.bytes;
     transfer.push(r.bytes);
+  } else if (r.kind === "step") {
+    // Nothing is asked of a STEP later.
+    model.free();
   } else {
     // What the figures need stays.
     kept = model;

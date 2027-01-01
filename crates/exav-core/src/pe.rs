@@ -6,7 +6,9 @@
 use std::borrow::Cow;
 
 use exav_pe_emu::pe::imports::{Function, Imports, Library};
-use exav_pe_emu::pe::{self as reader, DataDirectory, Pe, Reading, RvaMap, data_size, data_start, field};
+use exav_pe_emu::pe::{
+    self as reader, DataDirectory, Pe, Reading, RvaMap, data_size, data_start, field,
+};
 use md5::{Digest, Md5};
 
 use crate::byte_source::ByteSource;
@@ -190,8 +192,14 @@ fn tables_of(pe: Pe, data: &[u8], room: usize) -> Option<Tables<'_>> {
     let is_64 = tables.is_64;
     // The import table as the loader counts it, which clamscan reads, and as
     // libyara and yara-x take it, which only has an entry inside the header.
-    let counted = tables.pe.directory(field::DIRECTORY_IMPORT).filter(|dir| !dir.is_empty());
-    let listed = tables.pe.directory_in_header(field::DIRECTORY_IMPORT).filter(|dir| !dir.is_empty());
+    let counted = tables
+        .pe
+        .directory(field::DIRECTORY_IMPORT)
+        .filter(|dir| !dir.is_empty());
+    let listed = tables
+        .pe
+        .directory_in_header(field::DIRECTORY_IMPORT)
+        .filter(|dir| !dir.is_empty());
     if let Some(dir) = counted {
         let clamscan = RvaMap::new(&tables.pe, Reading::Clamscan);
         // Both mappings answer each lookup of the first reading, and say if
@@ -211,12 +219,17 @@ fn tables_of(pe: Pe, data: &[u8], room: usize) -> Option<Tables<'_>> {
                 Err(_) => room,
             };
             tables.listed_apart = Some(match listed {
-                Some(dir) if dir.address != 0 => reader::imports::read(data, dir, &by_yarax, is_64, room),
+                Some(dir) if dir.address != 0 => {
+                    reader::imports::read(data, dir, &by_yarax, is_64, room)
+                }
                 _ => Ok(Imports::default()),
             });
         }
     }
-    tables.export_dir = tables.pe.directory_in_header(field::DIRECTORY_EXPORT).filter(|dir| !dir.is_empty());
+    tables.export_dir = tables
+        .pe
+        .directory_in_header(field::DIRECTORY_EXPORT)
+        .filter(|dir| !dir.is_empty());
     Some(tables)
 }
 
@@ -242,14 +255,19 @@ fn library_listed_name<'a>(library: &Library<'a>) -> Option<&'a str> {
 fn function_listed_name<'a>(function: &Function<'a>, library: &str) -> Option<Cow<'a, str>> {
     match *function {
         // yara-x skips a thunk with other bits set below the flag.
-        Function::Ordinal { high_bits: true, .. } => None,
+        Function::Ordinal {
+            high_bits: true, ..
+        } => None,
         Function::Ordinal { number, .. } => Some(match ordinals::name_exact(library, number) {
             Some(name) => Cow::Borrowed(name),
             None => Cow::Owned(format!("ord{number}")),
         }),
         Function::Named { name, .. } => {
             let valid = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
-            valid.then(|| std::str::from_utf8(name).ok()).flatten().map(Cow::Borrowed)
+            valid
+                .then(|| std::str::from_utf8(name).ok())
+                .flatten()
+                .map(Cow::Borrowed)
         }
         Function::Unread => None,
     }
@@ -277,7 +295,11 @@ pub(crate) struct Listed<'s, 'a> {
 pub(crate) struct Listing<'s, 'a> {
     libraries: std::slice::Iter<'s, Library<'a>>,
     /// The library being read: its listed name, and the thunks left in it.
-    current: Option<(&'s Library<'a>, &'a str, std::iter::Take<std::slice::Iter<'s, Function<'a>>>)>,
+    current: Option<(
+        &'s Library<'a>,
+        &'a str,
+        std::iter::Take<std::slice::Iter<'s, Function<'a>>>,
+    )>,
     /// How many it has listed.
     total: usize,
     /// Whether it ends at a descriptor with no table, as yara-x does.
@@ -300,7 +322,12 @@ impl<'s, 'a> Iterator for Listing<'s, 'a> {
                             Function::Ordinal { number, .. } => Some(number),
                             _ => None,
                         };
-                        return Some(Listed { library, library_name, name, ordinal });
+                        return Some(Listed {
+                            library,
+                            library_name,
+                            name,
+                            ordinal,
+                        });
                     }
                 }
                 self.current = None;
@@ -320,7 +347,11 @@ impl<'s, 'a> Iterator for Listing<'s, 'a> {
             let Some(name) = library_listed_name(library) else {
                 continue;
             };
-            let thunks = if self.bounded { YARAX_MAX_IMPORTS } else { usize::MAX };
+            let thunks = if self.bounded {
+                YARAX_MAX_IMPORTS
+            } else {
+                usize::MAX
+            };
             self.current = Some((library, name, library.functions.iter().take(thunks)));
         }
     }
@@ -402,7 +433,10 @@ fn clamscan_stem(library: &[u8]) -> &[u8] {
         return library;
     };
     let ext = &library[dot + 1..];
-    if [b"dll", b"sys", b"ocx"].iter().any(|known| ext.len() >= 3 && ext[..3].eq_ignore_ascii_case(*known)) {
+    if [b"dll", b"sys", b"ocx"]
+        .iter()
+        .any(|known| ext.len() >= 3 && ext[..3].eq_ignore_ascii_case(*known))
+    {
         &library[..dot]
     } else {
         library
@@ -412,7 +446,11 @@ fn clamscan_stem(library: &[u8]) -> &[u8] {
 /// The import hash clamscan makes of a table.
 pub(crate) trait ClamscanHash {
     /// The import hash and the length of the string hashed; see the impl.
-    fn clamscan_hash(&self, object_len: usize, room: &mut usize) -> Result<Option<(String, usize)>, Cut>;
+    fn clamscan_hash(
+        &self,
+        object_len: usize,
+        room: &mut usize,
+    ) -> Result<Option<(String, usize)>, Cut>;
 }
 
 impl ClamscanHash for Imports<'_> {
@@ -441,7 +479,11 @@ impl ClamscanHash for Imports<'_> {
     ///
     /// `room` is the memory the string may take: the bytes added are taken from
     /// it, and `Cut::Names` is the answer when it runs out.
-    fn clamscan_hash(&self, object_len: usize, room: &mut usize) -> Result<Option<(String, usize)>, Cut> {
+    fn clamscan_hash(
+        &self,
+        object_len: usize,
+        room: &mut usize,
+    ) -> Result<Option<(String, usize)>, Cut> {
         if self.dir_size == 0 || self.dir_end > object_len as u64 || self.fault {
             return Ok(None);
         }
@@ -452,16 +494,21 @@ impl ClamscanHash for Imports<'_> {
             let stem = clamscan_stem(library_name);
             for function in &library.functions {
                 let name: Cow<[u8]> = match *function {
-                    Function::Ordinal { number, .. } => match ordinals::name_by_prefix(library_name, number) {
-                        Some(name) => Cow::Borrowed(name.as_bytes()),
-                        None => Cow::Owned(format!("ord{number}").into_bytes()),
-                    },
+                    Function::Ordinal { number, .. } => {
+                        match ordinals::name_by_prefix(library_name, number) {
+                            Some(name) => Cow::Borrowed(name.as_bytes()),
+                            None => Cow::Owned(format!("ord{number}").into_bytes()),
+                        }
+                    }
                     Function::Named { name, at } => {
                         if object_len.saturating_sub(at) < CLAMSCAN_ENTRY_WINDOW {
                             continue;
                         }
                         let name = &name[..name.len().min(CLAMSCAN_NAME_MAX)];
-                        if !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        if !name
+                            .iter()
+                            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                        {
                             return Ok(None);
                         }
                         Cow::Borrowed(name)
@@ -595,7 +642,10 @@ pub(crate) struct Views {
 }
 
 impl Views {
-    pub(crate) const ALL: Views = Views { clamscan: true, listed: true };
+    pub(crate) const ALL: Views = Views {
+        clamscan: true,
+        listed: true,
+    };
 }
 
 /// The import hash `pe.imphash()` gives, built an import at a time: the MD5
@@ -610,7 +660,10 @@ pub(crate) struct ImpHash {
 
 impl ImpHash {
     pub(crate) fn new() -> Self {
-        ImpHash { md5: Md5::new(), first: true }
+        ImpHash {
+            md5: Md5::new(),
+            first: true,
+        }
     }
 
     pub(crate) fn add(&mut self, library: &str, function: &str) {
@@ -618,7 +671,10 @@ impl ImpHash {
             .iter()
             .find_map(|ext| {
                 let at = library.len().checked_sub(ext.len())?;
-                library.get(at..)?.eq_ignore_ascii_case(ext).then(|| &library[..at])
+                library
+                    .get(at..)?
+                    .eq_ignore_ascii_case(ext)
+                    .then(|| &library[..at])
             })
             .unwrap_or(library);
         if !self.first {
@@ -690,7 +746,8 @@ pub(crate) fn analyze_within(
     for s in &pe.pe.sections {
         // The name as the header has it, up to its first NUL: a long name
         // (`/` and a number) is not looked up in the string table.
-        let name = std::str::from_utf8(s.name_bytes()).map_or_else(|_| "<unnamed>".to_string(), str::to_string);
+        let name = std::str::from_utf8(s.name_bytes())
+            .map_or_else(|_| "<unnamed>".to_string(), str::to_string);
         let start = s.raw_pointer as usize;
         let len = s.raw_size as usize;
         let entropy = match data.get(start..start.saturating_add(len)) {
@@ -765,7 +822,10 @@ impl<'a> Tables<'a> {
                 Err(_) => Ok(None),
             }
         }
-        Ok((take(views.clamscan, &self.imports)?, take(views.listed, self.listed())?))
+        Ok((
+            take(views.clamscan, &self.imports)?,
+            take(views.listed, self.listed())?,
+        ))
     }
 }
 
@@ -792,8 +852,9 @@ fn imported_from(
         suspicious_imports: Vec::new(),
     };
     if let Some(imports) = imports {
-        (imported.imphash, imported.imphash_len) =
-            imports.clamscan_hash(object_len, &mut room)?.unwrap_or_default();
+        (imported.imphash, imported.imphash_len) = imports
+            .clamscan_hash(object_len, &mut room)?
+            .unwrap_or_default();
         imported.import_fault |= imports.fault;
         imported.import_absent &= imports.past_end || !imports.fault;
     }
@@ -809,7 +870,10 @@ fn imported_from(
         }
         for import in listed.listed_in_full() {
             imported.import_count += 1;
-            if SUSPICIOUS.iter().any(|known| import.name.eq_ignore_ascii_case(known)) {
+            if SUSPICIOUS
+                .iter()
+                .any(|known| import.name.eq_ignore_ascii_case(known))
+            {
                 room = room.checked_sub(import.name.len()).ok_or(Cut::Names)?;
                 imported.suspicious_imports.push(import.name.into_owned());
             }
@@ -946,7 +1010,8 @@ impl<'a> Fields<'a> {
     /// A 4- or 8-byte field, by the file's class.
     fn word(&mut self, off: u64, wide: bool) -> Option<u64> {
         let be = self.be;
-        self.get(off, if wide { 8 } else { 4 }).map(|b| read_uint(b, be))
+        self.get(off, if wide { 8 } else { 4 })
+            .map(|b| read_uint(b, be))
     }
 }
 
@@ -962,11 +1027,7 @@ fn read_uint(b: &[u8], be: bool) -> u64 {
 
 /// `x` rounded up to a multiple of `a`, or `x` itself when `a` is 0.
 fn round_up(x: u64, a: u64) -> u64 {
-    if a == 0 {
-        x
-    } else {
-        x.div_ceil(a) * a
-    }
+    if a == 0 { x } else { x.div_ceil(a) * a }
 }
 
 fn pe_broken(src: &dyn ByteSource) -> bool {
@@ -984,7 +1045,11 @@ fn pe_broken(src: &dyn ByteSource) -> bool {
     };
     let optsz = u64::from(coff.optional_size);
     // Any magic but PE32+ is read as PE32.
-    let fixed = if coff.magic == Some(reader::PE32_PLUS) { 112 } else { 96 };
+    let fixed = if coff.magic == Some(reader::PE32_PLUS) {
+        112
+    } else {
+        96
+    };
     if optsz < fixed {
         return true;
     }
@@ -1058,9 +1123,9 @@ fn pe_broken(src: &dyn ByteSource) -> bool {
     if entry < first {
         return entry >= n;
     }
-    let Some((_, va, _, raw_ptr)) = sections().find(|&(_, va, raw_size, _)| {
-        entry >= va && entry - va < round_up(raw_size, falign)
-    }) else {
+    let Some((_, va, _, raw_ptr)) = sections()
+        .find(|&(_, va, raw_size, _)| entry >= va && entry - va < round_up(raw_size, falign))
+    else {
         return true;
     };
     let raw_start = raw_ptr.checked_div(falign).map_or(raw_ptr, |q| q * falign);
@@ -1150,7 +1215,11 @@ pub fn layout(data: &[u8]) -> Option<PeLayout> {
         .iter()
         .map(|s| u64::from(data_start(s.raw_pointer, file_alignment)))
         .collect();
-    let section_rawsizes = pe.sections.iter().map(|s| data_size(s.raw_size, file_alignment)).collect();
+    let section_rawsizes = pe
+        .sections
+        .iter()
+        .map(|s| data_size(s.raw_size, file_alignment))
+        .collect();
     Some(PeLayout {
         entry,
         section_rawptrs,
@@ -1245,12 +1314,14 @@ pub fn macho_layout(src: &dyn ByteSource) -> Option<PeLayout> {
             };
             for i in 0..nsects {
                 let s = at + first_section + i * section_len;
-                if s + section_len > at + size || section_rawptrs.len() as u64 >= MAX_EXEC_SECTIONS {
+                if s + section_len > at + size || section_rawptrs.len() as u64 >= MAX_EXEC_SECTIONS
+                {
                     break 'commands;
                 }
-                let (Some(offset), Some(len)) =
-                    (f.u32(s + offset_at).map(u64::from), f.word(s + size_at, wide))
-                else {
+                let (Some(offset), Some(len)) = (
+                    f.u32(s + offset_at).map(u64::from),
+                    f.word(s + size_at, wide),
+                ) else {
                     break 'commands;
                 };
                 section_rawptrs.push(offset);
@@ -1397,8 +1468,8 @@ fn build_pedata(pe: &Pe, bc: &BcPe, file_size: usize) -> Vec<u8> {
     if let Some(o) = &pe.optional {
         let ep = o.entry_point;
         put32(&mut b, 4, bc.rawaddr(ep, file_size).unwrap_or(0)); // ep as file offset
-                                                                  // The compiler's struct inlines DataDirectory[16] into each opt header,
-                                                                  // so opt32 spans 36..260 and opt64 spans 264..504.
+        // The compiler's struct inlines DataDirectory[16] into each opt header,
+        // so opt32 spans 36..260 and opt64 spans 264..504.
         if o.magic == reader::PE32_PLUS {
             let base = 264;
             put16(&mut b, base, o.magic);
@@ -1471,13 +1542,16 @@ impl Default for CarveCaps {
 
 /// What carving finds embedded at a non-zero offset in an object: validated
 /// PE, ELF and Mach-O images, and archive candidates whose header checks out,
-/// each in ascending order and within its cap.
+/// each in ascending order and within its cap. A ZIP magic that holds nothing
+/// ([`crate::unpack::ArchiveLens::holds_nothing`]) is not a candidate.
 #[derive(Default)]
 pub(crate) struct Embedded {
     pub(crate) pe: Vec<usize>,
     pub(crate) elf: Vec<usize>,
     pub(crate) macho: Vec<usize>,
     pub(crate) archives: Vec<usize>,
+    /// Where the ZIPs among them end, from the same read.
+    pub(crate) lens: crate::unpack::ArchiveLens,
     /// A PE image that validated was left out at its cap, so the object is
     /// not fully scanned.
     pub(crate) pe_capped: bool,
@@ -1504,14 +1578,14 @@ const CARVE_MAGICS: [(&[u8], Magic); 15] = [
     (&[0xFE, 0xED, 0xFA, 0xCE], Magic::MachoThin(true)),  // MH_CIGAM    (32-bit), BE host
     (&[0xFE, 0xED, 0xFA, 0xCF], Magic::MachoThin(true)),  // MH_CIGAM_64 (64-bit), BE host
     (b"\xCA\xFE\xBA\xBE", Magic::MachoFat),
-    (b"PK\x03\x04", Magic::Archive),         // ZIP / OOXML / APK / JAR
-    (b"\x1f\x8b\x08", Magic::Archive),       // GZIP
-    (b"BZh", Magic::Archive),                // BZIP2
-    (b"\xfd7zXZ\x00", Magic::Archive),       // XZ
+    (b"PK\x03\x04", Magic::Archive),   // ZIP / OOXML / APK / JAR
+    (b"\x1f\x8b\x08", Magic::Archive), // GZIP
+    (b"BZh", Magic::Archive),          // BZIP2
+    (b"\xfd7zXZ\x00", Magic::Archive), // XZ
     (b"7z\xbc\xaf\x27\x1c", Magic::Archive), // 7-Zip
-    (b"Rar!\x1a\x07", Magic::Archive),       // RAR
-    (b"MSCF", Magic::Archive),               // CAB
-    (&[0x60, 0xEA], Magic::Archive),         // ARJ, if its main header's CRC-32 holds
+    (b"Rar!\x1a\x07", Magic::Archive), // RAR
+    (b"MSCF", Magic::Archive),         // CAB
+    (&[0x60, 0xEA], Magic::Archive),   // ARJ, if its main header's CRC-32 holds
 ];
 
 /// Everything carving looks for in `data`, found in one read of it, a window
@@ -1567,7 +1641,11 @@ fn search(data: &dyn ByteSource, mut carving: Carving) -> Embedded {
             break;
         }
         let last = at + w.len() >= len;
-        let owned = if last { w.len() } else { w.len().saturating_sub(Carving::OVERLAP).max(1) };
+        let owned = if last {
+            w.len()
+        } else {
+            w.len().saturating_sub(Carving::OVERLAP).max(1)
+        };
         carving.feed(data, at, &w, owned);
         if last {
             break;
@@ -1593,6 +1671,10 @@ pub(crate) struct Carving {
     far: Vec<(usize, usize)>,
     /// How many of those wait before they are settled.
     far_max: usize,
+    /// ZIP candidates that hold nothing unless an end record, a directory or a
+    /// local header further on says otherwise, ascending. One more than the
+    /// cap is kept: that many counted make the object capped.
+    pending: Vec<usize>,
     caps: CarveCaps,
     /// Ranges whose candidates are left out, from [`merged`].
     skip: Vec<(u64, u64)>,
@@ -1618,7 +1700,8 @@ fn zip_next_header(data: &dyn ByteSource, off: usize) -> Option<usize> {
     }
     let name = usize::from(u16::from_le_bytes([h[26], h[27]]));
     let extra = usize::from(u16::from_le_bytes([h[28], h[29]]));
-    off.checked_add(30 + name + extra)?.checked_add(csize as usize)
+    off.checked_add(30 + name + extra)?
+        .checked_add(csize as usize)
 }
 
 impl Carving {
@@ -1640,11 +1723,15 @@ impl Carving {
     /// no more of a kind than `caps` says.
     pub(crate) fn new(far_max: usize, caps: CarveCaps) -> Self {
         Carving {
-            finders: CARVE_MAGICS.iter().map(|(m, _)| memchr::memmem::Finder::new(m)).collect(),
+            finders: CARVE_MAGICS
+                .iter()
+                .map(|(m, _)| memchr::memmem::Finder::new(m))
+                .collect(),
             hits: Vec::new(),
             zip_next: None,
             far: Vec::new(),
             far_max: far_max.max(1),
+            pending: Vec::new(),
             caps,
             skip: Vec::new(),
             found: Embedded::default(),
@@ -1686,11 +1773,24 @@ impl Carving {
         let in_memory = data.as_slice().is_some();
         hits.clear();
         for (f, (_, kind)) in self.finders.iter().zip(CARVE_MAGICS) {
-            hits.extend(f.find_iter(w).take_while(|&p| p < owned).map(|p| (at + p, kind)));
+            hits.extend(
+                f.find_iter(w)
+                    .take_while(|&p| p < owned)
+                    .map(|p| (at + p, kind)),
+            );
         }
         hits.sort_unstable_by_key(|&(off, _)| off);
         for &(off, kind) in hits.iter() {
             let zip = matches!(kind, Magic::Archive) && data.window(off, 4)[..] == *b"PK\x03\x04";
+            // A header the salvage takes is read by the walk of every ZIP
+            // before it, so those hold something.
+            let holds = zip && found.lens.header(data, at, w, off - at);
+            if holds {
+                for start in self.pending.drain(..) {
+                    accept_archive(found, start, caps.archives);
+                }
+                found.lens.forget_dropped();
+            }
             if off == 0 {
                 // The object's own image or archive; a ZIP's later entries
                 // are its own, not archives stapled inside it.
@@ -1723,33 +1823,78 @@ impl Carving {
                     continue;
                 }
                 Magic::Elf => (&mut found.elf, caps.executables, elf_at(data, off)),
-                Magic::MachoThin(be) => (&mut found.macho, caps.executables, macho_thin_at(data, off, be)),
+                Magic::MachoThin(be) => (
+                    &mut found.macho,
+                    caps.executables,
+                    macho_thin_at(data, off, be),
+                ),
                 Magic::MachoFat => (&mut found.macho, caps.executables, macho_fat_at(data, off)),
-                Magic::Archive => (&mut found.archives, caps.archives, archive_at(data, off)),
+                Magic::Archive => {
+                    // The chain follows only a ZIP that will be scanned.
+                    if zip {
+                        *zip_next = None;
+                    }
+                    // Past a full list that is capped already, a candidate
+                    // changes nothing, and is not kept.
+                    if (found.others_capped && found.archives.len() >= caps.archives)
+                        || !archive_at(data, off)
+                    {
+                        continue;
+                    }
+                    // Whether it is listed, or waits to be, and whether it has
+                    // room in the list as it stands.
+                    let (kept, room) =
+                        if !zip || holds || found.lens.starts_member(data, off as u64) {
+                            let listed = accept_archive(found, off, caps.archives);
+                            (listed, listed)
+                        } else if self.pending.len() <= caps.archives {
+                            self.pending.push(off);
+                            (true, found.archives.len() < caps.archives)
+                        } else {
+                            found.lens.drop_start(off as u64);
+                            (false, false)
+                        };
+                    if zip && kept {
+                        // Where it ends is looked for.
+                        found.lens.add(off as u64);
+                    }
+                    if zip && room {
+                        *zip_next = zip_next_header(data, off);
+                    }
+                    continue;
+                }
             };
-            // The chain follows only a ZIP that will be scanned.
-            if zip {
-                *zip_next = None;
-            }
             if ok {
                 if list.len() < cap {
                     list.push(off);
-                    if zip {
-                        *zip_next = zip_next_header(data, off);
-                    }
                 } else {
                     found.others_capped = true;
                 }
             }
         }
+        found.lens.records(data, at, w, owned);
         if self.far.len() >= self.far_max {
-            self.settle(data);
+            self.settle_far(data);
+        }
+    }
+
+    /// Decide what waits for more of the object. Call it once the object is
+    /// fed.
+    pub(crate) fn settle(&mut self, data: &dyn ByteSource) {
+        self.settle_far(data);
+        for off in std::mem::take(&mut self.pending) {
+            if !self.found.lens.holds_nothing(data, off as u64) {
+                accept_archive(&mut self.found, off, self.caps.archives);
+            }
+        }
+        if self.found.lens.dropped_holds(data) {
+            self.found.others_capped = true;
         }
     }
 
     /// Check the far candidates waiting, in the order of the headers they
-    /// point at. Call it once the object is fed.
-    pub(crate) fn settle(&mut self, data: &dyn ByteSource) {
+    /// point at.
+    fn settle_far(&mut self, data: &dyn ByteSource) {
         self.far.sort_unstable();
         for (pe, off) in std::mem::take(&mut self.far) {
             if pe_header_at(data, pe) {
@@ -1768,6 +1913,18 @@ fn accept_pe(found: &mut Embedded, off: usize, cap: usize) {
         found.pe.pop();
         found.pe_capped = true;
     }
+}
+
+/// Take the archive at `off`, the lowest `cap` offsets listed as for
+/// [`accept_pe`], and say whether it is one of them.
+fn accept_archive(found: &mut Embedded, off: usize, cap: usize) -> bool {
+    let at = found.archives.partition_point(|&o| o < off);
+    found.archives.insert(at, off);
+    if found.archives.len() > cap {
+        found.archives.pop();
+        found.others_capped = true;
+    }
+    at < cap
 }
 
 /// An archive header at `off` that holds up, as [`crate::unpack::detect_archive_start`]
@@ -2009,7 +2166,8 @@ pub fn section_slices(data: &[u8]) -> Vec<(u64, &[u8])> {
         // overlay-trimmed / truncated PEs declare a raw size that overruns EOF,
         // and dropping them would lose section-hash detections. The size key is
         // the size the section has, the hash is over the available bytes.
-        let end = usize::try_from(len).map_or(data.len(), |len| start.saturating_add(len).min(data.len()));
+        let end = usize::try_from(len)
+            .map_or(data.len(), |len| start.saturating_add(len).min(data.len()));
         out.push((len, &data[start..end]));
     }
     out
@@ -2053,7 +2211,13 @@ mod tests {
     #[test]
     fn rawaddr_past_the_top_of_u32_is_absent_not_a_panic() {
         let pe = BcPe {
-            sections: vec![BcPeSection { rva: 0x1000, vsz: 0x1000, raw: 0xFFFF_FF00, rsz: 0x1000, chr: 0 }],
+            sections: vec![BcPeSection {
+                rva: 0x1000,
+                vsz: 0x1000,
+                raw: 0xFFFF_FF00,
+                rsz: 0x1000,
+                chr: 0,
+            }],
             hdr_size: 0x200,
             pedata: Vec::new(),
         };
@@ -2126,7 +2290,7 @@ mod tests {
             put(at + 900, b"\xfd7zXZ\x00");
         }
         for k in 0..40 {
-            put(100 + k * 90, b"PK\x03\x04");
+            put(100 + k * 90, &zip_entry("a", 0, 0, 0));
         }
         // Every candidate, one offset at a time, and the cap of its kind.
         let caps = CarveCaps::default();
@@ -2140,7 +2304,9 @@ mod tests {
                 let (list, cap, ok) = match kind {
                     Magic::Pe => (&mut want.pe, caps.executables, pe_at(d, off)),
                     Magic::Elf => (&mut want.elf, caps.executables, elf_at(d, off)),
-                    Magic::MachoThin(be) => (&mut want.macho, caps.executables, macho_thin_at(d, off, be)),
+                    Magic::MachoThin(be) => {
+                        (&mut want.macho, caps.executables, macho_thin_at(d, off, be))
+                    }
                     Magic::MachoFat => (&mut want.macho, caps.executables, macho_fat_at(d, off)),
                     Magic::Archive => (&mut want.archives, caps.archives, archive_at(d, off)),
                 };
@@ -2164,7 +2330,10 @@ mod tests {
             assert_eq!(got.elf, want.elf);
             assert_eq!(got.macho, want.macho);
             assert_eq!(got.archives, want.archives);
-            assert_eq!((got.pe_capped, got.others_capped), (want.pe_capped, want.others_capped));
+            assert_eq!(
+                (got.pe_capped, got.others_capped),
+                (want.pe_capped, want.others_capped)
+            );
         }
     }
 
@@ -2214,7 +2383,12 @@ mod tests {
         data[header..header + pe.len()].copy_from_slice(&pe);
 
         let reads = std::sync::Arc::new(AtomicU64::new(0));
-        let src = BlockCache::with_sizes(Tally(std::io::Cursor::new(data), reads.clone()), BLOCK, 8 * BLOCK).unwrap();
+        let src = BlockCache::with_sizes(
+            Tally(std::io::Cursor::new(data), reads.clone()),
+            BLOCK,
+            8 * BLOCK,
+        )
+        .unwrap();
         let found = embedded_in(&src, CarveCaps::default());
         assert_eq!(found.pe, [at]);
         assert!(!found.pe_capped);
@@ -2268,6 +2442,108 @@ mod tests {
         // As counted without the ranges: capped in what they hold.
         let all = embedded_in(&&data[..], caps);
         assert!(all.others_capped && all.archives.iter().all(|&o| o < 64 * 80));
+    }
+
+    /// ZIP magics that hold nothing are not candidates and fill no cap. Those
+    /// a reader could read something from are, whether that is a local header
+    /// further on or a directory, the magics past the ones kept included.
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn zip_magics_that_hold_nothing_do_not_fill_the_cap() {
+        use exav_unpack::zip_write::{FileOptions, ZipWriter};
+        use std::io::Write;
+        let caps = CarveCaps::default();
+        let mut noise = [0, 0xb7, 0, 0xf1].repeat(64 * (caps.archives + 8));
+        for k in 0..caps.archives + 8 {
+            noise[4 + k * 256..8 + k * 256].copy_from_slice(b"PK\x03\x04");
+        }
+        let found = embedded_in(&&noise[..], caps);
+        assert!(found.archives.is_empty() && !found.others_capped);
+
+        let zip = |zip64: bool, unreadable: bool| {
+            let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            if zip64 {
+                z = z.with_thresholds(1, u64::MAX);
+            }
+            z.start_file("a.txt", FileOptions::default()).unwrap();
+            z.write_all(b"member").unwrap();
+            let mut zip = z.finish().unwrap().into_inner();
+            if unreadable {
+                // No header the salvage takes, even at its place: an unknown
+                // version and method, and a control character for a name.
+                zip[4..6].copy_from_slice(&[0xff, 0xff]);
+                zip[8..10].copy_from_slice(&[0xff, 0xff]);
+                zip[30] = 1;
+            }
+            zip
+        };
+        // Every magic before a header the salvage takes counts.
+        let object = [&noise[..], &zip(false, false)].concat();
+        assert!(embedded_in(&&object[..], caps).others_capped);
+        // So does every magic before a directory: the one past those kept is
+        // told by the record that closes its ZIP, or by a directory that
+        // opens from the first of them.
+        let tail = [0, 0xb7, 0, 0xf1].repeat(32 << 10);
+        for (zip64, after) in [(false, &tail[..]), (true, &[])] {
+            let object = [&noise[..], &zip(zip64, true), after].concat();
+            let found = embedded_in(&&object[..], caps);
+            assert!(found.others_capped, "zip64 {zip64}");
+        }
+        // The salvage takes a header for its place, at the start of its archive
+        // or behind a data descriptor, so those count and are listed.
+        let mut odd = zip_entry("a", 0, 0, 0);
+        odd[4..6].copy_from_slice(&[0xff, 0xff]);
+        let lone = [&b"x"[..], &odd].concat();
+        assert_eq!(embedded_in(&&lone[..], caps).archives, [1]);
+        let magic = [&b"PK\x03\x04"[..], &[0xff; 26]].concat();
+        let described = [&b"x"[..], &magic, b"PK\x07\x08", &[0; 12], &odd].concat();
+        assert_eq!(
+            embedded_in(&&described[..], caps).archives.first(),
+            Some(&1)
+        );
+        // The signature in the code of a program that reads ZIPs is none: its
+        // place would make it a header, but no name follows.
+        let mut code = zip_entry("abcdef", 0, 0, 0);
+        code[4..8].copy_from_slice(&[0x74, 0x0a, 0xb8, 0x01]);
+        code[30..36].copy_from_slice(&[0x48, 0x8d, 0x4c, 0x01, 0xfc, 0x0f]);
+        let program = [&b"x"[..], &code, &[0x90; 64]].concat();
+        assert!(embedded_in(&&program[..], caps).archives.is_empty());
+        let described = [&b"x"[..], &magic, b"PK\x07\x08", &[0; 12], &code].concat();
+        assert!(embedded_in(&&described[..], caps).archives.is_empty());
+        // Magics after an archive hold nothing.
+        let object = [&b"x"[..], &zip(false, false), &noise].concat();
+        let found = embedded_in(&&object[..], caps);
+        assert_eq!((found.archives, found.others_capped), (vec![1], false));
+    }
+
+    /// Where the ZIPs end is found by the read carving makes: asking for it
+    /// reads next to nothing more.
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn zip_ends_are_found_by_the_read_carving_makes() {
+        struct Counting(Vec<u8>, std::cell::Cell<usize>);
+        impl ByteSource for Counting {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+                let off = off.min(self.0.len());
+                let w = &self.0[off..off.saturating_add(len).min(self.0.len())];
+                self.1.set(self.1.get() + w.len());
+                std::borrow::Cow::Borrowed(w)
+            }
+            fn identity(&self) -> (usize, usize) {
+                ByteSource::identity(&self.0)
+            }
+        }
+        let mut data = vec![b'x'; 1 << 20];
+        data[100..130].copy_from_slice(&zip_entry("a", 0, 0, 0)[..30]);
+        let object = Counting(data, std::cell::Cell::new(0));
+        let mut found = embedded_in(&object, CarveCaps::default());
+        assert_eq!(found.archives, [100]);
+        object.1.set(0);
+        assert_eq!(found.lens.len_of(&object, 100), None);
+        assert!(object.1.get() < 4096, "{} bytes read", object.1.get());
     }
 
     #[test]
@@ -2404,7 +2680,7 @@ mod tests {
     /// An ARJ is carved where the CRC-32 of its main header holds, wherever it
     /// sits against the windows the object is read in. A stray `60 EA`, even
     /// with a size that could be a header's, is not one.
-    #[cfg(feature = "arj")]
+    #[cfg(any(feature = "arj", feature = "all-formats"))]
     #[test]
     fn an_embedded_arj_is_carved_by_its_header_crc() {
         use crate::byte_source::{BlockCache, CHUNK};
@@ -2419,11 +2695,19 @@ mod tests {
             }
             data[at..at + arj.len()].copy_from_slice(arj);
             assert_eq!(embedded_archive_offsets(&data), [at], "at {at}");
-            let cache = BlockCache::with_sizes(std::io::Cursor::new(data.clone()), 512, 4096).unwrap();
-            assert_eq!(embedded_archive_offsets_in(&cache), [at], "at {at}, in a cache");
+            let cache =
+                BlockCache::with_sizes(std::io::Cursor::new(data.clone()), 512, 4096).unwrap();
+            assert_eq!(
+                embedded_archive_offsets_in(&cache),
+                [at],
+                "at {at}, in a cache"
+            );
             // The CRC changed: not an ARJ.
             data[at + 4 + size] ^= 1;
-            assert!(embedded_archive_offsets(&data).is_empty(), "at {at}, bad CRC");
+            assert!(
+                embedded_archive_offsets(&data).is_empty(),
+                "at {at}, bad CRC"
+            );
         }
     }
 
@@ -2544,7 +2828,11 @@ mod tests {
             set32(&mut pe, 0x148 + 20, pointer);
             let what = format!("alignment {alignment:#x}, pointer {pointer:#x}, size {raw:#x}");
             let l = layout(&pe).unwrap();
-            assert_eq!((l.section_rawptrs, l.section_rawsizes), (vec![start], vec![size]), "{what}");
+            assert_eq!(
+                (l.section_rawptrs, l.section_rawsizes),
+                (vec![start], vec![size]),
+                "{what}"
+            );
             let slices = section_slices(&pe);
             assert_eq!(slices.len(), 1, "{what}");
             assert_eq!(slices[0].0, size, "{what}");
@@ -2661,7 +2949,8 @@ mod tests {
                     img[0x58..0x5a].copy_from_slice(&0x10bu16.to_le_bytes());
                 }
                 1 => img[..18].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0"),
-                2 => img[..20].copy_from_slice(b"\xcf\xfa\xed\xfe\x07\0\0\x01\x03\0\0\0\x02\0\0\0\x05\0\0\0"),
+                2 => img[..20]
+                    .copy_from_slice(b"\xcf\xfa\xed\xfe\x07\0\0\x01\x03\0\0\0\x02\0\0\0\x05\0\0\0"),
                 3 => img[..12].copy_from_slice(b"\xca\xfe\xba\xbe\0\0\0\x02\0\0\0\x07"),
                 _ => img[..4].copy_from_slice(if k % 2 == 0 { b"PK\x03\x04" } else { b"MSCF" }),
             }
@@ -2683,7 +2972,10 @@ mod tests {
         let d = carrier(62 * CHUNK, &spots);
         let cache = BlockCache::with_sizes(std::io::Cursor::new(d.clone()), 509, 8 * 509).unwrap();
         for (name, f) in [
-            ("pe", embedded_pe_offsets_in as fn(&dyn ByteSource) -> Vec<usize>),
+            (
+                "pe",
+                embedded_pe_offsets_in as fn(&dyn ByteSource) -> Vec<usize>,
+            ),
             ("elf", embedded_elf_offsets_in),
             ("macho", embedded_macho_offsets_in),
             ("archive", embedded_archive_offsets_in),
@@ -2695,7 +2987,8 @@ mod tests {
         // The tail of the object cut through a header.
         for cut in [d.len() - 20, d.len() - 1] {
             let short = &d[..cut];
-            let cache = BlockCache::with_sizes(std::io::Cursor::new(short.to_vec()), 509, 8 * 509).unwrap();
+            let cache =
+                BlockCache::with_sizes(std::io::Cursor::new(short.to_vec()), 509, 8 * 509).unwrap();
             assert_eq!(embedded_pe_offsets_in(&cache), embedded_pe_offsets(short));
             assert_eq!(embedded_elf_offsets_in(&cache), embedded_elf_offsets(short));
         }
@@ -2703,7 +2996,12 @@ mod tests {
 
     /// A source of `data` read through a cache of small blocks.
     fn cached(data: &[u8]) -> crate::byte_source::BlockCache<std::io::Cursor<Vec<u8>>> {
-        crate::byte_source::BlockCache::with_sizes(std::io::Cursor::new(data.to_vec()), 509, 8 * 509).unwrap()
+        crate::byte_source::BlockCache::with_sizes(
+            std::io::Cursor::new(data.to_vec()),
+            509,
+            8 * 509,
+        )
+        .unwrap()
     }
 
     fn set32(f: &mut [u8], at: usize, v: u32) {
@@ -2725,12 +3023,21 @@ mod tests {
         for src in [&slice as &dyn ByteSource, &cache] {
             assert_eq!(
                 extent(src, 1 << 20),
-                Some(Extent { headers: 0x170, image: end })
+                Some(Extent {
+                    headers: 0x170,
+                    image: end
+                })
             );
             assert_eq!(image_in(src, 1 << 20).as_deref(), Some(&file[..end]));
             assert_eq!(image_in(src, end - 1), None);
             // Headers over the limit are not read, and the image is past it.
-            assert_eq!(extent(src, 0x100), Some(Extent { headers: 0x170, image: 0x170 }));
+            assert_eq!(
+                extent(src, 0x100),
+                Some(Extent {
+                    headers: 0x170,
+                    image: 0x170
+                })
+            );
             assert_eq!(image_in(src, 0x100), None);
         }
     }
@@ -2752,7 +3059,10 @@ mod tests {
         let image = extent(&&f[..], 1 << 20).unwrap().image;
         assert_eq!(image, 0x200 + 0x1000, "the section's data and a page");
         let (cut, whole) = (&f[..image], &f[..]);
-        let (cut, whole) = (tables(cut, usize::MAX).unwrap(), tables(whole, usize::MAX).unwrap());
+        let (cut, whole) = (
+            tables(cut, usize::MAX).unwrap(),
+            tables(whole, usize::MAX).unwrap(),
+        );
         assert_eq!(imports_of(&cut).len(), 6);
         assert_eq!(imports_of(&cut), imports_of(&whole));
     }
@@ -2792,7 +3102,10 @@ mod tests {
         // is not a PE's, and a header past the object.
         assert_eq!(image_of(&image[..0x16f]), None);
         assert_eq!(image_of(b"MZ"), None);
-        assert_eq!(image_of(b"not a pe at all, but long enough to hold a DOS header, which it lacks"), None);
+        assert_eq!(
+            image_of(b"not a pe at all, but long enough to hold a DOS header, which it lacks"),
+            None
+        );
         let mut f = image.clone();
         set32(&mut f, 0x3c, 0x10000);
         assert_eq!(image_of(&f), None);
@@ -2802,7 +3115,10 @@ mod tests {
         f.resize(0x10000, 0);
         f.extend_from_slice(&image[0x40..]);
         set32(&mut f, 0x3c, 0x10000);
-        let far = Extent { headers: 0x10000 + 0x130, image: 0x10000 + 0x130 };
+        let far = Extent {
+            headers: 0x10000 + 0x130,
+            image: 0x10000 + 0x130,
+        };
         assert_eq!(extent(&f, 1 << 20), Some(far));
         assert_eq!(extent(&f, 0x8000), Some(far));
         assert!(image_in(&f, 0x8000).is_none());
@@ -2820,15 +3136,23 @@ mod tests {
         let mut file = image.clone();
         file.extend(vec![b'q'; 50_000]);
         let want = bytecode_pe(&file).unwrap();
-        let rd32 = |pe: &BcPe, o: usize| u32::from_le_bytes(pe.pedata[o..o + 4].try_into().unwrap());
+        let rd32 =
+            |pe: &BcPe, o: usize| u32::from_le_bytes(pe.pedata[o..o + 4].try_into().unwrap());
         assert_eq!(rd32(&want, 4), 0x1f0, "the entry point's file offset");
         let got = bytecode_pe_in(&cached(&file), 4096).unwrap().unwrap();
         assert_eq!(got.pedata, want.pedata);
-        assert_eq!((got.hdr_size, got.sections.len()), (want.hdr_size, want.sections.len()));
+        assert_eq!(
+            (got.hdr_size, got.sections.len()),
+            (want.hdr_size, want.sections.len())
+        );
         // The headers, which are all it reads, are over the limit.
         assert_eq!(bytecode_pe_in(&cached(&file), 0x100).err(), Some(0x170));
         // And not a PE.
-        assert!(bytecode_pe_in(&cached(b"MZ not a pe"), 4096).unwrap().is_none());
+        assert!(
+            bytecode_pe_in(&cached(b"MZ not a pe"), 4096)
+                .unwrap()
+                .is_none()
+        );
         assert!(bytecode_pe_in(&&file[..], 0).unwrap().is_some());
     }
 
@@ -2901,18 +3225,37 @@ mod tests {
     #[test]
     fn the_tables_are_those_of_a_full_parse() {
         /// A file, its section count, its imports as (library, function).
-        type Row = (&'static [u8], usize, &'static [(&'static str, &'static str)]);
+        type Row = (
+            &'static [u8],
+            usize,
+            &'static [(&'static str, &'static str)],
+        );
         let files: [Row; 4] = [
-            (include_bytes!("../tests/testdata/tiny_pe32.exe"), 1, &[("kernel32.dll", "ExitProcess")]),
+            (
+                include_bytes!("../tests/testdata/tiny_pe32.exe"),
+                1,
+                &[("kernel32.dll", "ExitProcess")],
+            ),
             (include_bytes!("../tests/fixtures/pe/icon32.exe"), 2, &[]),
-            (include_bytes!("../tests/fixtures/dotnet/system_buffers.dll"), 3, &[("mscoree.dll", "_CorDllMain")]),
-            (include_bytes!("../tests/fixtures/authenticode/signed_mismatch.exe"), 1, &[]),
+            (
+                include_bytes!("../tests/fixtures/dotnet/system_buffers.dll"),
+                3,
+                &[("mscoree.dll", "_CorDllMain")],
+            ),
+            (
+                include_bytes!("../tests/fixtures/authenticode/signed_mismatch.exe"),
+                1,
+                &[],
+            ),
         ];
         for (n, (file, sections, imports)) in files.into_iter().enumerate() {
             let t = tables(file, usize::MAX).expect("headers parse");
             assert!(!t.is_64, "file {n}");
             assert_eq!(t.pe.sections.len(), sections, "file {n}");
-            let want: Vec<_> = imports.iter().map(|(dll, name)| (dll.to_string(), name.to_string())).collect();
+            let want: Vec<_> = imports
+                .iter()
+                .map(|(dll, name)| (dll.to_string(), name.to_string()))
+                .collect();
             assert_eq!(imports_of(&t), want, "file {n}");
             assert!(t.exports(file, usize::MAX).unwrap().is_empty(), "file {n}");
         }
@@ -2960,7 +3303,10 @@ mod tests {
         let t = tables(&bad, usize::MAX).unwrap();
         assert_eq!(t.exports(&bad, usize::MAX).err(), Some(Unread::Malformed));
         assert_eq!(imports_of(&t).len(), 2);
-        assert!(analyze(&bad).is_some(), "the exports are not read for the import hash");
+        assert!(
+            analyze(&bad).is_some(),
+            "the exports are not read for the import hash"
+        );
 
         // No table at all is not an unread table.
         let none = minimal_pe(b"abcdefgh");
@@ -2980,11 +3326,17 @@ mod tests {
         moved[0x0c..0x1cc].copy_from_slice(&pe[0x40..0x200]);
         moved[0x1cc..0x200].fill(0);
         set32(&mut moved, 0x3c, 0x0c);
-        let (want, got) = (tables(&pe, usize::MAX).unwrap(), tables(&moved, usize::MAX).unwrap());
+        let (want, got) = (
+            tables(&pe, usize::MAX).unwrap(),
+            tables(&moved, usize::MAX).unwrap(),
+        );
         assert_eq!(got.pe.sections.len(), 1);
         assert_eq!(got.pe.e_lfanew, 0x0c);
         assert_eq!(imports_of(&got), imports_of(&want));
-        assert_eq!(layout(&moved).map(|l| l.entry), layout(&pe).map(|l| l.entry));
+        assert_eq!(
+            layout(&moved).map(|l| l.entry),
+            layout(&pe).map(|l| l.entry)
+        );
         assert!(analyze(&moved).is_some());
         assert_eq!(headers_end(&&moved[..]), Some(0x0c + 24 + 0xf0 + 40));
         // Without a PE signature where `e_lfanew` points it is not one.
@@ -3003,7 +3355,10 @@ mod tests {
         assert_eq!(imports_of(&t).len(), 5000);
         let t = tables(&pe, cost - 1).unwrap();
         assert_eq!(t.imports.as_ref().err(), Some(&Unread::TooLarge));
-        assert!(t.exports(&pe, usize::MAX).is_ok(), "the other table does not share its fate");
+        assert!(
+            t.exports(&pe, usize::MAX).is_ok(),
+            "the other table does not share its fate"
+        );
         assert!(matches!(
             analyze_within(&pe, pe.len(), cost - 1, Views::ALL, &mut |_| Ok(())),
             Err(Cut::Imports(Unread::TooLarge))
@@ -3026,7 +3381,10 @@ mod tests {
         set_dir(&mut pe, 0, 0x1000, 40);
         let t = tables(&pe, usize::MAX).unwrap();
         assert!(t.exports(&pe, 10 * EXPORT_COST).is_ok());
-        assert_eq!(t.exports(&pe, 10 * EXPORT_COST - 1).err(), Some(Unread::TooLarge));
+        assert_eq!(
+            t.exports(&pe, 10 * EXPORT_COST - 1).err(),
+            Some(Unread::TooLarge)
+        );
         assert!(t.imports.is_ok());
     }
 
@@ -3100,7 +3458,11 @@ mod tests {
             let pe = pe_naming(name, entry);
             let t = tables(&pe, usize::MAX).unwrap();
             assert_eq!(names_of(&t), want, "{what}");
-            assert_eq!(analyze(&pe).map(|i| i.imphash).as_deref(), Some(KERNEL32_HASH), "{what}");
+            assert_eq!(
+                analyze(&pe).map(|i| i.imphash).as_deref(),
+                Some(KERNEL32_HASH),
+                "{what}"
+            );
         }
         // A section that starts a page after the headers: what is between
         // them is read up to the page, and not past it.
@@ -3227,7 +3589,12 @@ mod tests {
         set32(&mut pe, dir + 36, 0x1bc); // and their ordinals
         set32(&mut pe, 0x1bc, 1); // the name is that of the second function
         let t = tables(&pe, usize::MAX).unwrap();
-        let got: Vec<_> = t.exports(&pe, usize::MAX).unwrap().iter().map(|e| (e.ordinal, e.rva, e.name)).collect();
+        let got: Vec<_> = t
+            .exports(&pe, usize::MAX)
+            .unwrap()
+            .iter()
+            .map(|e| (e.ordinal, e.rva, e.name))
+            .collect();
         assert_eq!(got, [(5, 0x1000, None), (6, 0x1004, Some("Func"))]);
     }
 
@@ -3238,7 +3605,10 @@ mod tests {
         let reads = || EXPORT_READS.with(|reads| reads.get());
         let before = reads();
         assert!(analyze(&pe).is_some());
-        assert!(matches!(imports_within(&pe, pe.len(), usize::MAX, Views::ALL), Ok(Some(_))));
+        assert!(matches!(
+            imports_within(&pe, pe.len(), usize::MAX, Views::ALL),
+            Ok(Some(_))
+        ));
         let t = tables(&pe, usize::MAX).unwrap();
         assert_eq!(reads(), before);
         assert_eq!(t.exports(&pe, usize::MAX).unwrap().len(), 1);
@@ -3249,17 +3619,29 @@ mod tests {
     /// first section: its tables are those of the whole object.
     #[test]
     fn the_tables_of_the_image_include_the_names_in_its_headers() {
-        for (name, entry) in [(Some(2), Some(0x10)), (None, Some(0x180)), (None, Some(0x300))] {
+        for (name, entry) in [
+            (Some(2), Some(0x10)),
+            (None, Some(0x180)),
+            (None, Some(0x300)),
+        ] {
             let mut f = pe_naming(name, entry);
             f.extend(vec![b'z'; 100_000]);
             let image = extent(&&f[..], 1 << 20).unwrap().image;
             assert!(image < f.len());
             let whole = names_of(&tables(&f, usize::MAX).unwrap());
             assert_eq!(whole.len(), 2, "{name:?} {entry:?}");
-            assert_eq!(names_of(&tables(&f[..image], usize::MAX).unwrap()), whole, "{name:?} {entry:?}");
+            assert_eq!(
+                names_of(&tables(&f[..image], usize::MAX).unwrap()),
+                whole,
+                "{name:?} {entry:?}"
+            );
             let cache = cached(&f);
             let held = image_in(&cache, 1 << 20).expect("the image is held");
-            assert_eq!(names_of(&tables(&held, usize::MAX).unwrap()), whole, "{name:?} {entry:?}");
+            assert_eq!(
+                names_of(&tables(&held, usize::MAX).unwrap()),
+                whole,
+                "{name:?} {entry:?}"
+            );
         }
     }
 
@@ -3329,14 +3711,21 @@ mod tests {
     fn clamscan_hash_of(pe: &[u8]) -> Option<(String, usize)> {
         let t = tables(pe, usize::MAX).unwrap();
         let mut room = usize::MAX;
-        t.imports.unwrap().clamscan_hash(pe.len(), &mut room).ok().unwrap()
+        t.imports
+            .unwrap()
+            .clamscan_hash(pe.len(), &mut room)
+            .ok()
+            .unwrap()
     }
 
     /// The names yara-x lists, as `library.function`.
     fn listed_in(pe: &[u8]) -> Vec<String> {
         let t = tables(pe, usize::MAX).unwrap();
         let listed = t.listed().as_ref().unwrap();
-        listed.listed().map(|import| format!("{}.{}", import.library_name, import.name)).collect()
+        listed
+            .listed()
+            .map(|import| format!("{}.{}", import.library_name, import.name))
+            .collect()
     }
 
     /// Four functions of two libraries, one by ordinal: clamscan 1.4.3 prints
@@ -3346,16 +3735,26 @@ mod tests {
     #[test]
     fn the_size_of_an_import_hash_is_the_length_of_the_string_hashed() {
         let libs: [(&[u8], &[Thunk]); 2] = [
-            (b"KERNEL32.DLL", &[Name(b"LoadLibraryA"), Name(b"GetProcAddress")]),
+            (
+                b"KERNEL32.DLL",
+                &[Name(b"LoadLibraryA"), Name(b"GetProcAddress")],
+            ),
             (b"USER32.DLL", &[Name(b"MessageBoxA"), Ordinal(100)]),
         ];
         let pe = pe_importing(&libs, 300);
-        let hashed = "kernel32.loadlibrarya,kernel32.getprocaddress,user32.messageboxa,user32.ord100";
+        let hashed =
+            "kernel32.loadlibrarya,kernel32.getprocaddress,user32.messageboxa,user32.ord100";
         assert_eq!(hashed.len(), 78);
-        assert_eq!(clamscan_hash_of(&pe), Some(("74d5ac01e60a489ceee1bff98faf59c3".to_string(), 78)));
+        assert_eq!(
+            clamscan_hash_of(&pe),
+            Some(("74d5ac01e60a489ceee1bff98faf59c3".to_string(), 78))
+        );
         assert_eq!(md5_of(hashed), "74d5ac01e60a489ceee1bff98faf59c3");
         let info = analyze(&pe).unwrap();
-        assert_eq!((info.imphash.as_str(), info.imphash_len, info.import_count), ("74d5ac01e60a489ceee1bff98faf59c3", 78, 4));
+        assert_eq!(
+            (info.imphash.as_str(), info.imphash_len, info.import_count),
+            ("74d5ac01e60a489ceee1bff98faf59c3", 78, 4)
+        );
     }
 
     /// An import by ordinal from `ws2_32`, `wsock32` and `oleaut32` is hashed
@@ -3364,11 +3763,31 @@ mod tests {
     #[test]
     fn an_import_by_ordinal_is_hashed_by_name_in_the_libraries_both_references_resolve() {
         for (library, ordinal, hashed, hash) in [
-            (&b"WS2_32.dll"[..], 115, "ws2_32.wsastartup", "b37125ceef051f12e08e29efb577946e"),
-            (b"OLEAUT32.dll", 2, "oleaut32.sysallocstring", "3dc76082b322e4bf41120e4657c7f5c6"),
-            (b"wsock32.dll", 151, "wsock32.__wsafdisset", "7dbac81d5616ee0d85292420d1ae97ba"),
+            (
+                &b"WS2_32.dll"[..],
+                115,
+                "ws2_32.wsastartup",
+                "b37125ceef051f12e08e29efb577946e",
+            ),
+            (
+                b"OLEAUT32.dll",
+                2,
+                "oleaut32.sysallocstring",
+                "3dc76082b322e4bf41120e4657c7f5c6",
+            ),
+            (
+                b"wsock32.dll",
+                151,
+                "wsock32.__wsafdisset",
+                "7dbac81d5616ee0d85292420d1ae97ba",
+            ),
             (b"USER32.dll", 100, "user32.ord100", ""),
-            (b"ws2_32.dll", 600, "ws2_32.ord600", "9332f9fe89dee23adc49be53db9b7b8e"),
+            (
+                b"ws2_32.dll",
+                600,
+                "ws2_32.ord600",
+                "9332f9fe89dee23adc49be53db9b7b8e",
+            ),
         ] {
             let pe = pe_importing(&[(library, &[Ordinal(ordinal)])], 300);
             let (got, len) = clamscan_hash_of(&pe).unwrap();
@@ -3378,8 +3797,21 @@ mod tests {
             }
         }
         // The names libyara lists are the same.
-        let pe = pe_importing(&[(b"WS2_32.dll", &[Ordinal(115), Ordinal(100)]), (b"user32.dll", &[Ordinal(100)])], 300);
-        assert_eq!(listed_in(&pe), ["WS2_32.dll.WSAStartup", "WS2_32.dll.ord100", "user32.dll.ord100"]);
+        let pe = pe_importing(
+            &[
+                (b"WS2_32.dll", &[Ordinal(115), Ordinal(100)]),
+                (b"user32.dll", &[Ordinal(100)]),
+            ],
+            300,
+        );
+        assert_eq!(
+            listed_in(&pe),
+            [
+                "WS2_32.dll.WSAStartup",
+                "WS2_32.dll.ord100",
+                "user32.dll.ord100"
+            ]
+        );
     }
 
     /// The descriptors clamscan reads are those that leave more than 20 bytes
@@ -3392,7 +3824,11 @@ mod tests {
             (b"USER32.DLL", &[Name(b"MessageBoxA")]),
             (b"GDI32.DLL", &[Name(b"BitBlt")]),
         ];
-        let all = ["kernel32.loadlibrarya", "user32.messageboxa", "gdi32.bitblt"];
+        let all = [
+            "kernel32.loadlibrarya",
+            "user32.messageboxa",
+            "gdi32.bitblt",
+        ];
         let mut pe = pe_importing(&libs, 300);
         for (size, read) in [
             (0x14, 0),
@@ -3407,8 +3843,16 @@ mod tests {
         ] {
             set_dir(&mut pe, 1, 0x1000, size);
             let hashed = all[..read].join(",");
-            assert_eq!(clamscan_hash_of(&pe), Some((md5_of(&hashed), hashed.len())), "size {size:#x}");
-            assert_eq!(listed_in(&pe).len(), 3, "libyara reads them all at {size:#x}");
+            assert_eq!(
+                clamscan_hash_of(&pe),
+                Some((md5_of(&hashed), hashed.len())),
+                "size {size:#x}"
+            );
+            assert_eq!(
+                listed_in(&pe).len(),
+                3,
+                "libyara reads them all at {size:#x}"
+            );
         }
         // No hash for an empty directory, or one that ends past the object.
         for size in [0, 0x10000] {
@@ -3417,7 +3861,10 @@ mod tests {
         }
         // The empty list is the hash of the empty string.
         set_dir(&mut pe, 1, 0x1000, 0x14);
-        assert_eq!(clamscan_hash_of(&pe), Some(("d41d8cd98f00b204e9800998ecf8427e".to_string(), 0)));
+        assert_eq!(
+            clamscan_hash_of(&pe),
+            Some(("d41d8cd98f00b204e9800998ecf8427e".to_string(), 0))
+        );
     }
 
     /// clamscan hashes a name made of letters, digits, `_` and `.`, and makes
@@ -3460,7 +3907,11 @@ mod tests {
     fn a_thunk_that_names_nothing_is_hashed_as_an_empty_name_and_not_listed() {
         for value in [0x9000, 0x7fff_ffff, 0x3000_0000] {
             let pe = pe_importing(&[(b"K.DLL", &[Name(b"A"), Raw(value), Name(b"B")])], 300);
-            assert_eq!(clamscan_hash_of(&pe), Some((md5_of("k.a,k.,k.b"), 10)), "{value:#x}");
+            assert_eq!(
+                clamscan_hash_of(&pe),
+                Some((md5_of("k.a,k.,k.b"), 10)),
+                "{value:#x}"
+            );
             assert_eq!(listed_in(&pe), ["K.DLL.A", "K.DLL.B"], "{value:#x}");
         }
         // No lookup table and no address table: clamscan hashes the library as
@@ -3490,9 +3941,17 @@ mod tests {
         let bare = pe_importing(&libs, 0);
         // The last entry: a hint of 2 bytes, then its name.
         let to_end = bare.len() - (bare.windows(8).position(|w| w == last).unwrap() - 2);
-        for (distance, hashed) in [(257, "k.a"), (258, "k.a,k.cccccccc"), (1000, "k.a,k.cccccccc")] {
+        for (distance, hashed) in [
+            (257, "k.a"),
+            (258, "k.a,k.cccccccc"),
+            (1000, "k.a,k.cccccccc"),
+        ] {
             let pe = pe_importing(&libs, distance - to_end);
-            assert_eq!(clamscan_hash_of(&pe), Some((md5_of(hashed), hashed.len())), "{distance} bytes");
+            assert_eq!(
+                clamscan_hash_of(&pe),
+                Some((md5_of(hashed), hashed.len())),
+                "{distance} bytes"
+            );
             // libyara lists both.
             assert_eq!(listed_in(&pe).len(), 2, "{distance} bytes");
         }
@@ -3516,11 +3975,25 @@ mod tests {
             (b"x", b"x"),
             (b"", b""),
         ] {
-            assert_eq!(clamscan_stem(library), cut, "{:?}", String::from_utf8_lossy(library));
+            assert_eq!(
+                clamscan_stem(library),
+                cut,
+                "{:?}",
+                String::from_utf8_lossy(library)
+            );
         }
-        let pe = pe_importing(&[(b"lua5.1.dll", &[Name(b"A")]), (b"Odd Name\xe9.DLL", &[Name(b"B")])], 300);
+        let pe = pe_importing(
+            &[
+                (b"lua5.1.dll", &[Name(b"A")]),
+                (b"Odd Name\xe9.DLL", &[Name(b"B")]),
+            ],
+            300,
+        );
         let hashed = b"lua5.1.dll.a,odd name\xe9.b";
-        assert_eq!(clamscan_hash_of(&pe), Some((encode_hex(&Md5::digest(hashed)), hashed.len())));
+        assert_eq!(
+            clamscan_hash_of(&pe),
+            Some((encode_hex(&Md5::digest(hashed)), hashed.len()))
+        );
         // yara-x lists the first library, and not the second: its name has a
         // space and is not UTF-8.
         assert_eq!(listed_in(&pe), ["lua5.1.dll.A"]);
@@ -3535,14 +4008,22 @@ mod tests {
         let long = vec![b'a'; 1100];
         let pe = pe_importing(&[(b"K.DLL", &[Name(&long)])], 1200);
         let listed = listed_in(&pe);
-        assert_eq!(listed[0].len(), "K.DLL.".len() + 1024, "yara-x reads 1024 bytes of a name");
+        assert_eq!(
+            listed[0].len(),
+            "K.DLL.".len() + 1024,
+            "yara-x reads 1024 bytes of a name"
+        );
         let hashed = format!("k.{}", "a".repeat(256));
         assert_eq!(clamscan_hash_of(&pe), Some((md5_of(&hashed), hashed.len())));
 
         let long = [vec![b'd'; 600], b".dll".to_vec()].concat();
         let pe = pe_importing(&[(&long, &[Name(b"f")])], 700);
         let listed = listed_in(&pe);
-        assert_eq!(listed[0].len(), 512 + ".f".len(), "yara-x reads 512 bytes of a library's name");
+        assert_eq!(
+            listed[0].len(),
+            512 + ".f".len(),
+            "yara-x reads 512 bytes of a library's name"
+        );
         let hashed = format!("{}.f", "d".repeat(256));
         assert_eq!(clamscan_hash_of(&pe), Some((md5_of(&hashed), hashed.len())));
     }
@@ -3553,10 +4034,16 @@ mod tests {
     fn an_ordinal_thunk_with_high_bits_is_hashed_and_not_listed() {
         let flag = 1u64 << 63;
         let pe = pe_importing(
-            &[(b"K.DLL", &[Name(b"A"), Raw(flag | 0x1_0001), Raw(flag | 0xffff)])],
+            &[(
+                b"K.DLL",
+                &[Name(b"A"), Raw(flag | 0x1_0001), Raw(flag | 0xffff)],
+            )],
             300,
         );
-        assert_eq!(clamscan_hash_of(&pe), Some((md5_of("k.a,k.ord1,k.ord65535"), 21)));
+        assert_eq!(
+            clamscan_hash_of(&pe),
+            Some((md5_of("k.a,k.ord1,k.ord65535"), 21))
+        );
         assert_eq!(listed_in(&pe), ["K.DLL.A", "K.DLL.ord65535"]);
     }
 
@@ -3571,7 +4058,11 @@ mod tests {
         pe_importing(&libs, 300)
     }
 
-    const ALL_THREE: [&str; 3] = ["KERNEL32.DLL.LoadLibraryA", "USER32.DLL.MessageBoxA", "GDI32.DLL.BitBlt"];
+    const ALL_THREE: [&str; 3] = [
+        "KERNEL32.DLL.LoadLibraryA",
+        "USER32.DLL.MessageBoxA",
+        "GDI32.DLL.BitBlt",
+    ];
 
     /// The end of the table is a descriptor with no name. One with no address
     /// table, or no lookup table, or a lookup table that maps nowhere, or an
@@ -3618,14 +4109,37 @@ mod tests {
             for (field, value) in patches {
                 set32(&mut pe, second + field, value);
             }
-            for (size, covered) in [(0x14, false), (0x15, false), (0x28, false), (0x29, true), (0x3c, true), (0x50, true)] {
+            for (size, covered) in [
+                (0x14, false),
+                (0x15, false),
+                (0x28, false),
+                (0x29, true),
+                (0x3c, true),
+                (0x50, true),
+            ] {
                 set_dir(&mut pe, 1, 0x1000, size);
                 let t = tables(&pe, usize::MAX).unwrap();
-                assert_eq!(t.imports.as_ref().unwrap().fault, covered, "{what}, size {size:#x}");
-                assert_eq!(listed_in(&pe), [ALL_THREE[0], ALL_THREE[2]], "{what}, size {size:#x}");
+                assert_eq!(
+                    t.imports.as_ref().unwrap().fault,
+                    covered,
+                    "{what}, size {size:#x}"
+                );
+                assert_eq!(
+                    listed_in(&pe),
+                    [ALL_THREE[0], ALL_THREE[2]],
+                    "{what}, size {size:#x}"
+                );
                 // clamscan makes no hash when it reads the descriptor.
-                assert_eq!(clamscan_hash_of(&pe).is_none(), covered, "{what}, size {size:#x}");
-                assert_eq!(analyze(&pe).unwrap().import_fault, covered, "{what}, size {size:#x}");
+                assert_eq!(
+                    clamscan_hash_of(&pe).is_none(),
+                    covered,
+                    "{what}, size {size:#x}"
+                );
+                assert_eq!(
+                    analyze(&pe).unwrap().import_fault,
+                    covered,
+                    "{what}, size {size:#x}"
+                );
             }
         }
     }
@@ -3638,7 +4152,9 @@ mod tests {
         let t = tables(&pe, usize::MAX).unwrap();
         let imports = t.imports.unwrap();
         assert_eq!(imports.libraries[0].name, b"K\xe9.DLL");
-        assert!(matches!(imports.libraries[0].functions[0], Function::Named { name, .. } if name == b"a\xffb"));
+        assert!(
+            matches!(imports.libraries[0].functions[0], Function::Named { name, .. } if name == b"a\xffb")
+        );
     }
 
     /// A section's data is taken from its pointer rounded down to 0x200, as
@@ -3676,8 +4192,16 @@ mod tests {
         ] {
             set32(&mut pe, 0x58 + 36, alignment);
             let t = tables(&pe, usize::MAX).unwrap();
-            assert_eq!(t.imports.as_ref().unwrap().libraries.len() == 3, clamscan, "clamscan, alignment {alignment:#x}");
-            assert_eq!(t.listed().as_ref().unwrap().libraries.len() == 3, yarax, "yara-x, alignment {alignment:#x}");
+            assert_eq!(
+                t.imports.as_ref().unwrap().libraries.len() == 3,
+                clamscan,
+                "clamscan, alignment {alignment:#x}"
+            );
+            assert_eq!(
+                t.listed().as_ref().unwrap().libraries.len() == 3,
+                yarax,
+                "yara-x, alignment {alignment:#x}"
+            );
         }
     }
 
@@ -3714,9 +4238,15 @@ mod tests {
             (0x1000, 0x1000, 0xfff, 0xe00, 0xe00),
             (0x10000, 0x1000, 0xbff, 0xa00, 0xa00),
         ] {
-            let what = format!("file alignment {file:#x}, section alignment {sect:#x}, pointer {pointer:#x}");
+            let what = format!(
+                "file alignment {file:#x}, section alignment {sect:#x}, pointer {pointer:#x}"
+            );
             assert_eq!(data_start(pointer, file), clamscan, "clamscan: {what}");
-            assert_eq!(yarax_offset(pointer, file, sect), Some(yarax), "yara-x: {what}");
+            assert_eq!(
+                yarax_offset(pointer, file, sect),
+                Some(yarax),
+                "yara-x: {what}"
+            );
         }
         // A PE whose data is where clamscan puts it, and not where yara-x
         // does: each reads its own.
@@ -3729,8 +4259,16 @@ mod tests {
         for (sect, yarax) in [(0x200, 3), (0x1000, 0)] {
             set32(&mut moved, 0x58 + 32, sect);
             let t = tables(&moved, usize::MAX).unwrap();
-            assert_eq!(t.imports.as_ref().unwrap().libraries.len(), 3, "clamscan, section alignment {sect:#x}");
-            assert_eq!(t.listed().as_ref().unwrap().libraries.len(), yarax, "yara-x, section alignment {sect:#x}");
+            assert_eq!(
+                t.imports.as_ref().unwrap().libraries.len(),
+                3,
+                "clamscan, section alignment {sect:#x}"
+            );
+            assert_eq!(
+                t.listed().as_ref().unwrap().libraries.len(),
+                yarax,
+                "yara-x, section alignment {sect:#x}"
+            );
         }
     }
 
@@ -3741,12 +4279,18 @@ mod tests {
     fn an_entry_that_maps_to_the_end_of_the_object_names_nothing() {
         let len = pe_importing(&[(b"K.DLL", &[Name(b"A"), Raw(0)])], 0).len();
         // The first RVA past the section's data maps to the end of the file.
-        let pe = pe_importing(&[(b"K.DLL", &[Name(b"A"), Raw(0x1000 + (len - 0x200) as u64)])], 0);
+        let pe = pe_importing(
+            &[(b"K.DLL", &[Name(b"A"), Raw(0x1000 + (len - 0x200) as u64)])],
+            0,
+        );
         assert_eq!(pe.len(), len);
         let t = tables(&pe, usize::MAX).unwrap();
         for imports in [t.imports.as_ref().unwrap(), t.listed().as_ref().unwrap()] {
             assert!(!imports.fault);
-            assert!(matches!(imports.libraries[0].functions[1], Function::Unread));
+            assert!(matches!(
+                imports.libraries[0].functions[1],
+                Function::Unread
+            ));
         }
         // A is within 258 bytes of the end and left out of the clamscan hash.
         assert_eq!(clamscan_hash_of(&pe), Some((md5_of("k."), 2)));
@@ -3774,12 +4318,19 @@ mod tests {
         let mut pe = minimal_pe(&body);
         set_dir(&mut pe, 1, rva(0), 40);
         pe.truncate(0x200 + body.len());
-        for (cut, listed) in [(0, ["K.DLL.A", "K.DLL.B"].as_slice()), (4, ["K.DLL.A"].as_slice())] {
+        for (cut, listed) in [
+            (0, ["K.DLL.A", "K.DLL.B"].as_slice()),
+            (4, ["K.DLL.A"].as_slice()),
+        ] {
             let pe = &pe[..pe.len() - cut];
             let t = tables(pe, usize::MAX).unwrap();
             for imports in [t.imports.as_ref().unwrap(), t.listed().as_ref().unwrap()] {
                 assert!(!imports.fault, "cut by {cut}");
-                assert_eq!(imports.libraries[0].functions.len(), listed.len(), "cut by {cut}");
+                assert_eq!(
+                    imports.libraries[0].functions.len(),
+                    listed.len(),
+                    "cut by {cut}"
+                );
             }
             assert_eq!(listed_in(pe), listed, "cut by {cut}");
         }
@@ -3796,7 +4347,11 @@ mod tests {
         set32(&mut pe, 0x148 + 16, 0x1000);
         let t = tables(&pe, usize::MAX).unwrap();
         // Nothing is read: the data it points at is past the end of the file.
-        assert!(t.imports.as_ref().map_or(true, |imports| imports.libraries.is_empty()));
+        assert!(
+            t.imports
+                .as_ref()
+                .map_or(true, |imports| imports.libraries.is_empty())
+        );
     }
 
     /// A PE cut anywhere, or with any byte of its headers and tables set to
@@ -3833,10 +4388,16 @@ mod tests {
         assert_eq!(imports.libraries.len(), 5);
         assert_eq!(imports.libraries.capacity(), 5);
         for library in &imports.libraries {
-            assert_eq!((library.functions.len(), library.functions.capacity()), (7, 7));
+            assert_eq!(
+                (library.functions.len(), library.functions.capacity()),
+                (7, 7)
+            );
         }
         assert_eq!(imports.spent, 5 * (LIBRARY_COST + 7 * FUNCTION_COST));
-        assert!(t.listed_apart.is_none(), "the yara-x reading is the one made");
+        assert!(
+            t.listed_apart.is_none(),
+            "the yara-x reading is the one made"
+        );
         assert_eq!(t.held(), imports.spent);
     }
 
@@ -3856,13 +4417,23 @@ mod tests {
             }
             rva.checked_sub(0x1000).map(|at| at as usize + 0x200)
         };
-        let dir = DataDirectory { address: 0x1000, size: 20 * (libs as u32 + 1) };
+        let dir = DataDirectory {
+            address: 0x1000,
+            size: 20 * (libs as u32 + 1),
+        };
         let cost = libs * (LIBRARY_COST + thunks * FUNCTION_COST);
-        assert!(matches!(reader::imports::read(&pe, dir, &offset, true, cost - 1), Err(Unread::TooLarge)));
+        assert!(matches!(
+            reader::imports::read(&pe, dir, &offset, true, cost - 1),
+            Err(Unread::TooLarge)
+        ));
         assert_eq!(looked.get(), 0, "an entry was looked at");
         let read = reader::imports::read(&pe, dir, &offset, true, cost).unwrap();
         assert_eq!(read.libraries.len(), libs);
-        assert_eq!(looked.get(), libs * thunks, "each entry is looked at once, by the second pass");
+        assert_eq!(
+            looked.get(),
+            libs * thunks,
+            "each entry is looked at once, by the second pass"
+        );
     }
 
     /// Offsets near the top of `usize`, which a PE read on a 32-bit target can
@@ -3872,7 +4443,10 @@ mod tests {
         let (libs, thunks) = (2, 3);
         let pe = pe_with_imports(libs, thunks);
         let entry = (0x1000 + 20 * (libs + 1) + 8 * (thunks + 1)) as u32;
-        let dir = DataDirectory { address: 0x1000, size: 60 };
+        let dir = DataDirectory {
+            address: 0x1000,
+            size: 60,
+        };
         for top in [usize::MAX, usize::MAX - 1, usize::MAX - 2, usize::MAX - 19] {
             // The directory is there.
             let read = reader::imports::read(&pe, dir, &|_| Some(top), true, usize::MAX).unwrap();
@@ -3890,7 +4464,12 @@ mod tests {
             assert!(!read.fault);
             assert_eq!(read.libraries.len(), libs);
             for library in &read.libraries {
-                assert!(library.functions.iter().all(|f| matches!(f, Function::Unread)));
+                assert!(
+                    library
+                        .functions
+                        .iter()
+                        .all(|f| matches!(f, Function::Unread))
+                );
             }
         }
     }
@@ -3939,8 +4518,18 @@ mod tests {
             (b"a\x7fb", false),
             (b"k\xe9rnel.dll", false),
         ] {
-            let library = Library { index: 0, name, tableless: false, functions: Vec::new() };
-            assert_eq!(library_listed_name(&library).is_some(), listed, "{:?}", String::from_utf8_lossy(name));
+            let library = Library {
+                index: 0,
+                name,
+                tableless: false,
+                functions: Vec::new(),
+            };
+            assert_eq!(
+                library_listed_name(&library).is_some(),
+                listed,
+                "{:?}",
+                String::from_utf8_lossy(name)
+            );
         }
     }
 
@@ -3949,7 +4538,8 @@ mod tests {
     /// `oleaut32.dll`, as yara-x has it; clamscan and libyara take the start
     /// of the name, so `.imp` hashes the name of the function.
     #[test]
-    fn an_ordinal_is_named_for_the_whole_name_of_its_library_in_the_listing_and_its_start_in_the_hash() {
+    fn an_ordinal_is_named_for_the_whole_name_of_its_library_in_the_listing_and_its_start_in_the_hash()
+     {
         for (library, listed, hashed) in [
             (&b"ws2_32.dll"[..], "WSAStartup", "wsastartup"),
             (b"WS2_32.DLL", "WSAStartup", "wsastartup"),
@@ -3963,7 +4553,11 @@ mod tests {
             assert_eq!(listed_in(&pe), [format!("{name}.{listed}")], "{name}");
             let stem = String::from_utf8_lossy(clamscan_stem(library)).to_ascii_lowercase();
             let string = format!("{stem}.{hashed}");
-            assert_eq!(clamscan_hash_of(&pe), Some((md5_of(&string), string.len())), "{name}");
+            assert_eq!(
+                clamscan_hash_of(&pe),
+                Some((md5_of(&string), string.len())),
+                "{name}"
+            );
         }
     }
 
@@ -3983,12 +4577,19 @@ mod tests {
             (&[16384, 5], 16384),
         ] {
             let thunks: Vec<Vec<Thunk>> = counts.iter().map(|&n| many(n)).collect();
-            let libs: Vec<(&[u8], &[Thunk])> = thunks.iter().map(|t| (&b"K.DLL"[..], t.as_slice())).collect();
+            let libs: Vec<(&[u8], &[Thunk])> = thunks
+                .iter()
+                .map(|t| (&b"K.DLL"[..], t.as_slice()))
+                .collect();
             let pe = pe_importing(&libs, 300);
             assert_eq!(listed_in(&pe).len(), want, "{counts:?}");
             let all: usize = counts.iter().sum();
             let t = tables(&pe, usize::MAX).unwrap();
-            assert_eq!(t.listed().as_ref().unwrap().listed_in_full().count(), all, "{counts:?}");
+            assert_eq!(
+                t.listed().as_ref().unwrap().listed_in_full().count(),
+                all,
+                "{counts:?}"
+            );
             assert_eq!(analyze(&pe).unwrap().import_count, all, "{counts:?}");
         }
     }
@@ -4027,9 +4628,16 @@ mod tests {
             (&[8000, 8383, 1], false),
         ] {
             let thunks: Vec<Vec<Thunk>> = counts.iter().map(|&n| ordinals(n)).collect();
-            let libs: Vec<(&[u8], &[Thunk])> = thunks.iter().map(|t| (&b"K.DLL"[..], t.as_slice())).collect();
+            let libs: Vec<(&[u8], &[Thunk])> = thunks
+                .iter()
+                .map(|t| (&b"K.DLL"[..], t.as_slice()))
+                .collect();
             let pe = pe_importing(&libs, 300);
-            assert_eq!(marked(&pe), (marks.then(|| reason.clone()).flatten(), None), "{counts:?}");
+            assert_eq!(
+                marked(&pe),
+                (marks.then(|| reason.clone()).flatten(), None),
+                "{counts:?}"
+            );
         }
         // Descriptors: empty tables fill the first 16384, so the function of
         // the next one is at the limit, or past it.
@@ -4038,7 +4646,11 @@ mod tests {
             let mut libs: Vec<(&[u8], &[Thunk])> = vec![(&b"K"[..], empty.as_slice()); before];
             libs.push((&b"K"[..], one.as_slice()));
             let pe = pe_importing(&libs, 300);
-            assert_eq!(marked(&pe), (marks.then(|| reason.clone()).flatten(), None), "{before} descriptors before");
+            assert_eq!(
+                marked(&pe),
+                (marks.then(|| reason.clone()).flatten(), None),
+                "{before} descriptors before"
+            );
         }
         // A descriptor with no table ends the table, which yara-x does at any
         // size.
@@ -4064,7 +4676,13 @@ mod tests {
             }
             hash.finish()
         };
-        assert_eq!(hash(&[("KERNEL32.DLL", "LoadLibraryA"), ("kernel32.dll", "GetProcAddress")]), KERNEL32_HASH);
+        assert_eq!(
+            hash(&[
+                ("KERNEL32.DLL", "LoadLibraryA"),
+                ("kernel32.dll", "GetProcAddress")
+            ]),
+            KERNEL32_HASH
+        );
         assert_eq!(hash(&[]), md5_of(""));
         for (imports, string) in [
             (&[("lua5.1.dll", "f")][..], "lua5.1.f"),
@@ -4081,7 +4699,10 @@ mod tests {
         }
         // 300 characters, which are lowercased in pieces.
         let (library, function) = ("D".repeat(300), "F".repeat(300));
-        assert_eq!(hash(&[(&library, &function)]), md5_of(&format!("{}.{}", "d".repeat(300), "f".repeat(300))));
+        assert_eq!(
+            hash(&[(&library, &function)]),
+            md5_of(&format!("{}.{}", "d".repeat(300), "f".repeat(300)))
+        );
     }
 
     /// The image of an ELF file ends at the last of its header tables and the
@@ -4104,10 +4725,16 @@ mod tests {
         let text_size = 168 + 64 + 32;
         let mut big = file.clone();
         big[text_size..text_size + 8].copy_from_slice(&90_000u64.to_le_bytes());
-        assert_eq!(elf_image_in(&big, 1 << 20).map(|i| i.len()), Some(128 + 90_000));
+        assert_eq!(
+            elf_image_in(&big, 1 << 20).map(|i| i.len()),
+            Some(128 + 90_000)
+        );
         assert_eq!(elf_image_in(&big, 90_000), None);
         big[168 + 64 + 4..168 + 64 + 8].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(elf_image_in(&big, 1 << 20).map(|i| i.len()), Some(elf.len()));
+        assert_eq!(
+            elf_image_in(&big, 1 << 20).map(|i| i.len()),
+            Some(elf.len())
+        );
         // A segment's bytes in the file.
         let mut seg = file.clone();
         seg[64 + 32..64 + 40].copy_from_slice(&60_000u64.to_le_bytes());
@@ -4126,7 +4753,10 @@ mod tests {
         let mut counted = file.clone();
         counted[60..62].copy_from_slice(&0u16.to_le_bytes());
         counted[168 + 32..168 + 40].copy_from_slice(&3u64.to_le_bytes());
-        assert_eq!(elf_image_in(&counted, 1 << 20).map(|i| i.len()), Some(elf.len()));
+        assert_eq!(
+            elf_image_in(&counted, 1 << 20).map(|i| i.len()),
+            Some(elf.len())
+        );
         // No section table at all: what the segment holds is the image.
         let mut none = file.clone();
         none[40..48].copy_from_slice(&0u64.to_le_bytes());
@@ -4148,9 +4778,32 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let sizes = [0u32, 1, 2, 5, 8, 14, 36, 40, 1000, 256 << 20, (256 << 20) + 1, u32::MAX];
+        let sizes = [
+            0u32,
+            1,
+            2,
+            5,
+            8,
+            14,
+            36,
+            40,
+            1000,
+            256 << 20,
+            (256 << 20) + 1,
+            u32::MAX,
+        ];
         let seam = crate::byte_source::CHUNK;
-        let starts = [4, 5, 100, seam - 8, seam - 4, seam - 3, seam + 1, 2 * seam - 40, 2 * seam - 35];
+        let starts = [
+            4,
+            5,
+            100,
+            seam - 8,
+            seam - 4,
+            seam - 3,
+            seam + 1,
+            2 * seam - 40,
+            2 * seam - 35,
+        ];
         let (mut yes, mut no) = (0, 0);
         for k in 0..2000 {
             // `at` is the checksum before the magic: the header starts there.
@@ -4160,7 +4813,11 @@ mod tests {
             buf[at + 10] = [2u8, 5, 8, 14, 0][k % 5];
             for field in [16, 20, 24, 28] {
                 let v = sizes[(next() % sizes.len() as u64) as usize];
-                set32(&mut buf, at + field, if next() % 3 == 0 { v % 90 } else { v });
+                set32(
+                    &mut buf,
+                    at + field,
+                    if next() % 3 == 0 { v % 90 } else { v },
+                );
             }
             let want = crate::unpack::is_upx(&buf);
             assert_eq!(upx_header_in(&&buf[..]), want, "{k}");

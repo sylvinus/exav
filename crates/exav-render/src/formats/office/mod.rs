@@ -9,9 +9,11 @@
 #[cfg(feature = "_office")]
 pub(crate) mod common;
 #[cfg(feature = "_office")]
-pub(crate) mod detect;
+pub mod detect;
 #[cfg(feature = "office-docs")]
 pub mod docs;
+#[cfg(any(feature = "thumbnail", feature = "_office-draw"))]
+pub mod open;
 #[cfg(any(feature = "office-sheets", feature = "office-csv"))]
 pub mod sheets;
 // Presentations write their ODF charts with the spreadsheets' chart writer;
@@ -36,7 +38,7 @@ pub mod visible;
 /// What the tests of the converters need from `common`, which they cannot
 /// reach: writers of compound files, packages, protobuf messages and Snappy
 /// blocks.
-#[cfg(feature = "office-test-util")]
+#[cfg(feature = "_office-test-util")]
 #[doc(hidden)]
 pub mod test_util {
     pub use super::common::iwa::proto::write::W;

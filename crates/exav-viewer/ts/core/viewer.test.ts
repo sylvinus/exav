@@ -65,7 +65,29 @@ describe("a session", () => {
     expect(f.log).toEqual(["mount a", "destroy a"]);
   });
 
-  it("closing before the engine has mounted frees it as soon as it does, and logs nothing", async () => {
+  it("closing while the engine mounts frees it as soon as it has, and logs nothing", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const f = fakePlugin();
+    const slow: FormatPlugin = {
+      ...f.plugin,
+      load: async () => {
+        const { mount } = await f.plugin.load();
+        return { mount: async (host, c) => (await gate, mount(host, c)) };
+      },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const s = createViewer({ plugins: [slow] }).mount(document.createElement("div"), { id: "a", name: "a.fake", source: { bytes: new Uint8Array() } });
+    await tick();
+    s.destroy();
+    expect(f.log).toEqual([]);
+    release();
+    await tick();
+    expect(f.log).toEqual(["mount a", "destroy a"]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("closing before the engine has loaded mounts nothing, and logs nothing", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const f = fakePlugin();
@@ -236,6 +258,40 @@ describe("replacing a session's document", () => {
     bad = false;
     expect(await s.replace(file("three"))).toBe(true);
     expect(s.file.name).toBe("three.fake");
+    // The error was of a document no longer asked for.
+    expect(s.status.get().phase).toBe("ready");
+  });
+
+  it("drops the password asked for a replacement that a newer one supersedes", async () => {
+    const plugin: FormatPlugin = {
+      id: "fake",
+      match: { extensions: [".fake"] },
+      capabilities: [],
+      options: {},
+      load: async () => ({
+        mount(_h: HTMLElement, c: RenderContext): RendererHandle {
+          c.status({ phase: "ready" });
+          return {
+            controllers: {},
+            async replace(next) {
+              if (next.file.name !== "locked.fake") return;
+              c.status({ phase: "password", reply: () => {} });
+              await new Promise((_, reject) => next.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+            },
+            destroy() {},
+          };
+        },
+      }),
+    };
+    const s = createViewer({ plugins: [plugin] }).mount(document.createElement("div"), file("one"));
+    await tick();
+    const locked = s.replace(file("locked"));
+    await tick();
+    expect(s.status.get().phase).toBe("password");
+    const open = s.replace(file("open"));
+    expect(s.status.get().phase).toBe("ready");
+    expect(await Promise.all([locked, open])).toEqual([true, true]);
+    expect([s.status.get().phase, s.file.name]).toEqual(["ready", "open.fake"]);
   });
 
   it("lets a newer replacement supersede one still being shown", async () => {

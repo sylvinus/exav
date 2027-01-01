@@ -51,7 +51,7 @@ The crate also ships an `exav-pe-emu` command. It is in each
 `exav-pe-emu-<tag>-<target>`, or:
 
 ```bash
-cargo install exav-pe-emu
+cargo install exav-pe-emu --locked
 
 exav-pe-emu packed.exe                 # report, and write packed.exe.unpacked
 exav-pe-emu -o out.exe packed.exe      # choose the output path (one input only)
@@ -70,7 +70,7 @@ do, and `EXAV_MAX_PE_STUB_STEPS` and `EXAV_MAX_PE_IDLE_STEPS` set them as well;
 a flag wins over its variable. With both `off`, a stub that never ends is never
 stopped.
 
-`cargo install exav-pe-emu --profile fast-build` is a shorter build that needs
+`cargo install exav-pe-emu --profile fast-build --locked` is a shorter build that needs
 less memory, for a larger and slower binary (see
 [Installation](/scanner/getting-started/installation/#from-cratesio)).
 

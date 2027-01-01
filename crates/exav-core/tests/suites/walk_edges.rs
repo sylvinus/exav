@@ -78,10 +78,11 @@ fn all_matches(blob: &[u8], opts: &ScanOptions) -> Got {
     {
         return Got::Found;
     }
-    match outcome {
-        AllMatchOutcome::Complete => Got::Clean,
-        AllMatchOutcome::LimitsExceeded(r) => Got::Limits(r),
-        AllMatchOutcome::Unscannable(r) => Got::Unscannable(r),
+    // The category the outcome is reported under, as for a first match.
+    match outcome.report().verdict {
+        Verdict::Clean => Got::Clean,
+        Verdict::LimitsExceeded { reason } => Got::Limits(reason),
+        Verdict::Unscannable { reason } => Got::Unscannable(reason),
         other => Got::Other(format!("{other:?}")),
     }
 }
@@ -589,4 +590,168 @@ fn a_script_encoder_marker_by_chance_is_no_encoded_script() {
     both(&blob, &opts, "a blob's header", |g| {
         matches!(g, Got::Limits(_))
     });
+}
+
+/// A ZIP found in the middle of other data, whose directory holds, and whose
+/// member is in a method that is not read, is said. A ZIP magic by chance is
+/// not.
+#[test]
+fn a_carved_zip_of_a_method_not_read_is_said() {
+    // Deflated, so that the payload is in no byte of the file.
+    let mut zip = zip_of("a.bin", &payload(), true);
+    assert!(!has_eicar(&zip));
+    let at = |zip: &[u8], sig: &[u8]| zip.windows(4).position(|w| w == sig).unwrap();
+    let (local, central) = (at(&zip, b"PK\x03\x04"), at(&zip, b"PK\x01\x02"));
+    // Method 96, JPEG variant, which exav does not decode.
+    zip[local + 8] = 96;
+    zip[central + 10] = 96;
+    // Bytes on both sides, the end record out of the reach of a search from
+    // the end, so that it is found by carving only.
+    let carrier = [&[0x5Au8; 600][..], &zip, &vec![0xA5u8; 100_000]].concat();
+    both(
+        &carrier,
+        &ScanOptions::default(),
+        "carved",
+        |g| matches!(g, Got::Unscannable(r) if r.contains("compression method")),
+    );
+    let chance = [&[0x5Au8; 600][..], b"PK\x03\x04", &[0x60u8; 600]].concat();
+    both(&chance, &ScanOptions::default(), "by chance", |g| {
+        *g == Got::Clean
+    });
+}
+
+/// What a `data:` URI of a page carries is scanned whatever it is: an archive
+/// whose magic is not an image's, or a percent-encoded page of its own.
+#[test]
+fn what_a_data_uri_carries_is_scanned() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(gzip_of_payload());
+    let page = |uri: String| format!("<html><body><a href=\"{uri}\">x</a></body></html>\n");
+    let base64 = page(format!("data:application/x-unknown;base64,{b64}"));
+    // The gzip, percent-encoded byte by byte.
+    let escaped: String = gzip_of_payload()
+        .iter()
+        .map(|b| format!("%{b:02X}"))
+        .collect();
+    let percent = page(format!("data:application/gzip,{escaped}"));
+    for (label, file) in [("base64", base64), ("percent-encoded", percent)] {
+        assert!(!has_eicar(file.as_bytes()));
+        both(file.as_bytes(), &ScanOptions::default(), label, |g| {
+            *g == Got::Found
+        });
+    }
+}
+
+/// A few disk-image bytes in a text leave it a text: its `Target:7`
+/// signatures still find what they found, and the word `koly` near its end is
+/// no disk image.
+#[test]
+fn disk_image_bytes_in_a_text_take_nothing_from_it() {
+    let marker: String = b"deeptext".iter().map(|b| format!("{b:02x}")).collect();
+    let mut loader = exav_core::loader::Builder::new();
+    loader.add_named_bytes(
+        "t.ndb",
+        format!("Test.Text:7:*:{marker}\n").as_bytes(),
+        true,
+    );
+    let db = loader.build().unwrap();
+    let text = b"Some notes.\nDeepTEXT\nmore notes.\n".to_vec();
+    let verdict = |file: &[u8]| {
+        scan_seekable(
+            &db,
+            std::io::Cursor::new(file.to_vec()),
+            file.len() as u64,
+            &ScanOptions::default(),
+        )
+        .unwrap()
+        .verdict
+    };
+    // A UDF recognition sequence, and a partition table's signature.
+    let mut udf = text.clone();
+    udf.resize(32768, b'\n');
+    for id in [b"BEA01", b"NSR02", b"TEA01"] {
+        udf.push(0);
+        udf.extend_from_slice(id);
+        udf.push(1);
+        udf.resize(udf.len().next_multiple_of(2048), 0);
+    }
+    let mut gpt = text.clone();
+    gpt.resize(512, b'\n');
+    gpt.extend_from_slice(b"EFI PART");
+    gpt.resize(2048, b'\n');
+    for (label, file) in [("udf", udf), ("gpt", gpt)] {
+        assert!(
+            matches!(verdict(&file), Verdict::Infected { .. }),
+            "{label}: {:?}",
+            verdict(&file)
+        );
+    }
+    let mut word = b"koly je slovo.\n".repeat(20);
+    word.extend_from_slice(b"koly");
+    word.resize(word.len() + 508, b'\n');
+    assert_eq!(verdict(&word), Verdict::Clean);
+}
+
+/// The magic of an ISO 9660 descriptor far into a mail leaves it a mail: its
+/// attachments are decoded, and signatures for mail apply to it.
+#[test]
+fn a_mail_with_an_iso_magic_deep_in_it_is_read_as_a_mail() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(gzip_of_payload());
+    let mail = format!(
+        "From: a@b\r\nTo: c@d\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=BB\r\n\r\n\
+         --BB\r\nContent-Type: application/gzip\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--BB--\r\n"
+    );
+    let mbox = format!("From a@b Mon Jan  1 00:00:00 2024\r\n{mail}");
+    // The magic itself, at its place in the whole file, so that only the file
+    // typed as a mail has it there.
+    let mut loader = exav_core::loader::Builder::new();
+    loader.add_named_bytes("t.ndb", b"Test.Mail:4:32768:01434430303101\n", true);
+    let for_mail = loader.build().unwrap();
+    for (label, file) in [("eml", mail), ("mbox", mbox)] {
+        let mut file = file.into_bytes();
+        file.resize(32768, b'\n');
+        file.extend_from_slice(b"\x01CD001\x01");
+        file.resize(32768 + 2048, 0);
+        both(&file, &ScanOptions::default(), label, |g| *g == Got::Found);
+        let report = scan_seekable(
+            &for_mail,
+            std::io::Cursor::new(file.clone()),
+            file.len() as u64,
+            &ScanOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(report.verdict, Verdict::Infected { .. }),
+            "{label}: {:?}",
+            report.verdict
+        );
+    }
+    // A page keeps its type too: a signature for the page's normalised view,
+    // in small letters only there, applies.
+    let marker: String = b"deeptext".iter().map(|b| format!("{b:02x}")).collect();
+    let mut loader = exav_core::loader::Builder::new();
+    loader.add_named_bytes(
+        "t.ndb",
+        format!("Test.Page:3:*:{marker}\n").as_bytes(),
+        true,
+    );
+    let for_page = loader.build().unwrap();
+    let mut page = b"<html><body><p>DeepTEXT</p></body></html>\n".to_vec();
+    page.resize(32768, b'\n');
+    page.extend_from_slice(b"\x01CD001\x01");
+    page.resize(32768 + 2048, 0);
+    let report = scan_seekable(
+        &for_page,
+        std::io::Cursor::new(page.clone()),
+        page.len() as u64,
+        &ScanOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(report.verdict, Verdict::Infected { .. }),
+        "page: {:?}",
+        report.verdict
+    );
 }

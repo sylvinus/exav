@@ -8,8 +8,7 @@ use crate::formats::office::docs::error::Result;
 use crate::formats::office::docs::limits::Budget;
 use exav_unpack::html::decode as html_utf8;
 
-/// Parts read, and levels of multipart in multipart.
-const MAX_PARTS: usize = 4096;
+/// Levels of multipart in multipart that are read.
 const MAX_DEPTH: usize = 3;
 
 pub(super) struct Picture {
@@ -91,10 +90,14 @@ fn walk(
     out: &mut Mime,
     budget: &mut Budget,
 ) -> Result<bool> {
-    *parts += 1;
-    if *parts > MAX_PARTS || depth > MAX_DEPTH {
+    if depth > MAX_DEPTH {
+        budget.cut_deep("parts of a web archive", MAX_DEPTH);
         return Ok(false);
     }
+    if !budget.item(*parts, "parts of a web archive") {
+        return Ok(false);
+    }
+    *parts += 1;
     let (h, body) = split(data);
     let ctype = header(&h, "content-type").unwrap_or("text/plain");
     let lower = ctype.to_ascii_lowercase();

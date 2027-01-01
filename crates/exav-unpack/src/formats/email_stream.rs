@@ -1,9 +1,9 @@
 //! Email read from its place in the source: a mailbox split message by message
 //! at the `From ` lines that a message follows, whatever its size, a message
 //! within the buffer limit read whole by [`super::email::extract_email`] as
-//! one in memory is, and a larger one read part by part, each leaf's body
-//! decoded (base64, quoted-printable) as it is read and handed over as it
-//! goes.
+//! one in memory is, and a larger one, or one that parser may lose parts of,
+//! read part by part, each leaf's body decoded (base64, quoted-printable) as
+//! it is read and handed over as it goes.
 //!
 //! What a message read part by part holds is one header block at a time,
 //! under the buffer limit, the boundaries of the multiparts it is in, and a
@@ -18,12 +18,12 @@
 //! depth of the nesting setting, and so are the multiparts nested in a message.
 
 use super::email::{
-    MULTIPART_NOT_FOUND, PartHead, TransferEncodings, delimiter_of, extract_email_with, part_head,
-    too_deep, too_nested,
+    MULTIPART_NOT_FOUND, ParseCost, PartHead, TransferEncodings, delimiter_of, extract_email,
+    parse_room, part_head, too_deep, too_nested,
 };
 use super::email_lines::{Rest, Unheld};
 use crate::source::{ByteSource, Reader};
-use crate::stream::{MemberMeta, Visit, emit_entry, emit_stream, whole};
+use crate::stream::{MemberMeta, Visit, emit_entry, emit_range, emit_stream, read_whole};
 use crate::text_kind::{EMAIL_HEAD, is_message};
 use crate::{Budget, Entry, Format, LimitHit};
 use memchr::memmem::Finder;
@@ -48,16 +48,22 @@ pub(crate) fn walk(
     if !mbox
         && (src.as_slice().is_some() || src.len() as u64 <= max)
         && in_memory(budget, src.len())
+        && ParseCost::within(src, 0, src.len(), parse_room(max))
     {
-        return whole(Format::Email, src, budget, visit);
+        let data = read_whole(Format::Email, src, budget)?;
+        return whole_message(src, &data, 0, 0, "", budget, visit);
     }
     let len = src.len();
     let mut at = 0usize;
     let mut k = 0usize;
     while at < len {
         let (from, to, prefix) = message_at(src, mbox, at, k);
-        let stopped = if (to - from) as u64 <= max && in_memory(budget, to - from) {
-            whole_message(src, at, from, to, &prefix, budget, visit)?
+        let stopped = if (to - from) as u64 <= max
+            && in_memory(budget, to - from)
+            && ParseCost::within(src, from, to, parse_room(max))
+        {
+            let data = src.window(from, to - from);
+            whole_message(src, &data, at, from, &prefix, budget, visit)?
         } else {
             by_parts(src, at, from, to, &prefix, budget, visit)?
         };
@@ -125,26 +131,28 @@ fn next_message(src: &dyn ByteSource, from: usize) -> usize {
     len
 }
 
-/// A message within the buffer limit, read into memory and taken apart as
-/// one in memory is, its members' names after `prefix`. `at` is where it starts
-/// in `src` and `from` where the parser starts: the line of a mailbox that
-/// starts the message is between them.
+/// A message read into memory, `data`, taken apart there, its members' names
+/// after `prefix`, or part by part when its parser may lose parts of it. `at`
+/// is where it starts in `src` and `from` where `data` does: the line of a
+/// mailbox that starts the message is between them.
 fn whole_message(
     src: &dyn ByteSource,
+    data: &[u8],
     at: usize,
     from: usize,
-    to: usize,
     prefix: &str,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let lead = src.window(at, from - at);
-    let data = src.window(from, to - from);
-    let stopped = extract_email_with(&data, &lead, budget, &mut |mut e: Entry, budget| {
+    let read = extract_email(data, &lead, budget, &mut |mut e: Entry, budget| {
         e.name = format!("{prefix}{}", e.name);
         emit_entry(e, budget, visit).transpose()
     })?;
-    stopped.transpose()
+    match read {
+        Some(stopped) => stopped.transpose(),
+        None => by_parts(src, at, from, from + data.len(), prefix, budget, visit),
+    }
 }
 
 /// A line break, or none where a piece of a long line or the input ends.
@@ -400,6 +408,33 @@ enum Enc {
     Plain,
 }
 
+impl Enc {
+    fn of(encodings: TransferEncodings) -> Self {
+        if encodings.base64 {
+            Enc::Base64
+        } else if encodings.qp {
+            Enc::Qp
+        } else {
+            Enc::Plain
+        }
+    }
+}
+
+impl<'l, R> Body<'l, R> {
+    fn new(lines: &'l mut Lines<R>, stack: &'l [Delim], enc: Enc) -> Self {
+        Body {
+            lines,
+            stack,
+            enc,
+            out: Vec::new(),
+            at: 0,
+            pending: Brk::None,
+            end: None,
+            b64: LenientBase64::default(),
+        }
+    }
+}
+
 /// A leaf's body, decoded as it is read, up to the delimiter that ends it.
 struct Body<'l, R> {
     lines: &'l mut Lines<R>,
@@ -560,6 +595,24 @@ fn header_block<R: Read>(
     }
 }
 
+fn too_many_headers() -> LimitHit {
+    LimitHit::new(
+        "email: a header block lists more than the buffer limit (--max-object-bytes) leaves \
+         room to read"
+            .to_string(),
+    )
+}
+
+/// Whether an empty line comes before the end.
+fn has_empty_line<R: Read>(lines: &mut Lines<R>) -> io::Result<bool> {
+    while let Some((brk, start)) = lines.next()? {
+        if start && lines.line.is_empty() && brk != Brk::None {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn io_hit(e: io::Error) -> LimitHit {
     LimitHit::corrupt(format!("email: {e}"))
 }
@@ -588,6 +641,44 @@ fn held_end(src: &dyn ByteSource, at: usize, start: usize) -> usize {
     at.saturating_sub(cut).max(start)
 }
 
+/// A leaf's body read part by part: where it lies in the source and how it
+/// reads, for what is read from the body as a whole once the message has been.
+struct Leaf {
+    body: Range<usize>,
+    enc: Enc,
+    /// Its decoded bytes hold `begin `, which a uuencoded file starts with.
+    begins: bool,
+}
+
+/// What reading a leaf gave.
+struct LeafRead {
+    stopped: Option<()>,
+    end: End,
+    begins: bool,
+}
+
+/// A reader that notes whether `begin ` went by.
+struct Watch<R> {
+    inner: R,
+    /// The end of what was read, for one across two reads.
+    held: Vec<u8>,
+    begins: bool,
+}
+
+impl<R: Read> Read for Watch<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        const BEGIN: &[u8] = b"begin ";
+        let n = self.inner.read(buf)?;
+        if !self.begins {
+            self.held.extend_from_slice(&buf[..n]);
+            self.begins = memchr::memmem::find(&self.held, BEGIN).is_some();
+            let drop = self.held.len().saturating_sub(BEGIN.len() - 1);
+            self.held.drain(..drop);
+        }
+        Ok(n)
+    }
+}
+
 /// A leaf read from `lines` up to a delimiter of `stack` or the end, decoded
 /// from `encodings` and handed over as `meta`: what the visitor stopped the
 /// walk with, and what ended the body. The body is read as it goes by, so
@@ -599,38 +690,187 @@ fn leaf<R: Read>(
     meta: MemberMeta,
     budget: &mut Budget,
     visit: Visit<()>,
-) -> Result<(Option<()>, End), LimitHit> {
+) -> Result<LeafRead, LimitHit> {
     budget.count_entry()?;
-    let enc = if encodings.base64 {
-        Enc::Base64
-    } else if encodings.qp {
-        Enc::Qp
-    } else {
-        Enc::Plain
-    };
     let mut meta = meta;
     if encodings.any() && encodings.disagree() {
         meta.unsupported = meta.unsupported.or(Some(ENCODINGS_DISAGREE));
     }
-    let mut body = Body {
-        lines,
-        stack,
-        enc,
-        out: Vec::new(),
-        at: 0,
-        pending: Brk::None,
-        end: None,
-        b64: LenientBase64::default(),
+    let mut body = Watch {
+        inner: Body::new(lines, stack, Enc::of(encodings)),
+        held: Vec::new(),
+        begins: false,
     };
     if let Some(t) = emit_stream(&meta, &mut body, budget, visit)? {
-        return Ok((Some(t), End::Eof));
+        return Ok(LeafRead {
+            stopped: Some(t),
+            end: End::Eof,
+            begins: body.begins,
+        });
     }
     // What the visitor left of the body, to find where it ends: decoded, and
     // charged to the scan as it is.
     if let Some(e) = crate::stream::skip_decoded(&mut body, u64::MAX, budget)?.failed {
         return Err(io_hit(e));
     }
-    Ok((None, body.end.unwrap_or(End::Eof)))
+    Ok(LeafRead {
+        stopped: None,
+        end: body.inner.end.unwrap_or(End::Eof),
+        begins: body.begins,
+    })
+}
+
+/// Why a form is not all accounted for. The first one met is reported.
+const FORM_NO_DELIMITER: &str = "form: no delimiter of its boundary";
+const FORM_NOT_CLOSED: &str = "form: no closing delimiter";
+const FORM_NO_HEADER_END: &str = "form: a part with no end to its headers";
+const FORM_AMBIGUOUS: &str =
+    "form: a line that starts as a delimiter and is not one, which servers read differently";
+
+/// The next delimiter line of a form, one at the start of a line: where it
+/// starts, the break that ends it and whether it closes the form.
+///
+/// Unlike a mail reader's ([`delimiter`]), `--boundary` elsewhere in a line is
+/// content, as it is to the servers that read forms. A line that starts with
+/// it and goes on with anything else sets `ambiguous`.
+fn form_delimiter<R: Read>(
+    lines: &mut Lines<R>,
+    token: &[u8],
+    ambiguous: &mut bool,
+) -> io::Result<Option<(u64, Brk, bool)>> {
+    while let Some((brk, start)) = lines.next()? {
+        if !start || !lines.line.starts_with(token) {
+            continue;
+        }
+        match delimiter_of(&lines.line, token) {
+            Some(close) => return Ok(Some((lines.last, brk, close))),
+            None => *ambiguous = true,
+        }
+    }
+    Ok(None)
+}
+
+/// The break that ends at `at` of `src`, before a delimiter.
+fn break_before(src: &dyn ByteSource, at: usize) -> Brk {
+    let before = src.window(at.saturating_sub(2), at.min(2));
+    match &*before {
+        b if b.ends_with(b"\r\n") => Brk::Crlf,
+        b if b.ends_with(b"\n") => Brk::Lf,
+        _ => Brk::None,
+    }
+}
+
+/// One part of a form, `[start, end)` of `src`: its bytes as they are, and,
+/// with a transfer encoding, what a reader that honours it gets of them too.
+fn form_part(
+    src: &dyn ByteSource,
+    start: usize,
+    end: usize,
+    k: usize,
+    head: PartHead,
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    budget.count_entry()?;
+    let len = end - start;
+    let mut meta = MemberMeta {
+        name: head
+            .disposition_name
+            .unwrap_or_else(|| format!("form-part-{k}")),
+        comp_size: len as u64,
+        size: Some(len as u64),
+        ..MemberMeta::default()
+    };
+    let mut raw = Reader::range(src, start, end);
+    let range = (start as u64, len as u64);
+    if let Some(t) = emit_range(&mut meta, range, &mut raw, budget, visit)? {
+        return Ok(Some(t));
+    }
+    if !head.encodings.any() {
+        return Ok(None);
+    }
+    let meta = MemberMeta {
+        range: None,
+        size: None,
+        unsupported: head.encodings.disagree().then_some(ENCODINGS_DISAGREE),
+        same_member: true,
+        ..meta
+    };
+    let mut lines = Lines::new(Reader::range(src, start, end));
+    let mut decoded = Body::new(&mut lines, &[], Enc::of(head.encodings));
+    emit_stream(&meta, &mut decoded, budget, visit)
+}
+
+/// The parts of a `multipart/form-data` body (RFC 7578) of `boundary`, each a
+/// member whose content is the bytes between its headers and the next
+/// delimiter, the break before that one left out. What keeps the parts from
+/// being all of the files of the form is reported at the end.
+pub(crate) fn walk_form(
+    src: &dyn ByteSource,
+    boundary: &[u8],
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let max = budget.limits.max_buffer_bytes;
+    let len = src.len();
+    let stack = [Delim::new(boundary)];
+    let token = &stack[0].token;
+    let mut lines = Lines::new(Reader::range(src, 0, len));
+    lines.hold_for(token.len());
+    let mut ambiguous = false;
+    let mut flaw = None;
+    let Some((_, style, mut closed)) =
+        form_delimiter(&mut lines, token, &mut ambiguous).map_err(io_hit)?
+    else {
+        return Err(LimitHit::corrupt(FORM_NO_DELIMITER.to_string()));
+    };
+    let mut k = 0usize;
+    while !closed {
+        let (block, cut) = header_block(&mut lines, &stack, max)?;
+        if let Some(end) = cut {
+            flaw = flaw.or(Some(FORM_NO_HEADER_END));
+            match end {
+                End::Delim { close, .. } => closed = close,
+                End::Eof => break,
+            }
+            continue;
+        }
+        if ParseCost::of(&block) > parse_room(max) {
+            return Err(too_many_headers());
+        }
+        let head = part_head(&block);
+        let start = lines.pos as usize;
+        let found = form_delimiter(&mut lines, token, &mut ambiguous).map_err(io_hit)?;
+        let end = match found {
+            Some((at, _, close)) => {
+                closed = close;
+                let at = at as usize;
+                let before = break_before(src, at);
+                // A CRLF form with a bare LF before a delimiter, or the
+                // reverse: not every server ends the part there.
+                ambiguous |= before != Brk::None && style != Brk::None && before != style;
+                held_end(src, at, start)
+            }
+            None => len,
+        };
+        if let Some(t) = form_part(src, start.min(end), end, k, head, budget, visit)? {
+            return Ok(Some(t));
+        }
+        k += 1;
+        if found.is_none() {
+            break;
+        }
+    }
+    if !closed {
+        flaw = flaw.or(Some(FORM_NOT_CLOSED));
+    }
+    if ambiguous {
+        flaw = flaw.or(Some(FORM_AMBIGUOUS));
+    }
+    match flaw {
+        Some(why) => Err(LimitHit::corrupt(why.to_string())),
+        None => Ok(None),
+    }
 }
 
 /// A message in the course of being read part by part: what names its parts,
@@ -733,9 +973,29 @@ fn by_parts(
         keep: budget.unheld_lines,
         list: vec![Unheld::first(prefix, at..to)],
     };
-    let stopped = read_parts(src, from, to, prefix, &mut messages, budget, visit)?;
-    if stopped.is_some() || !messages.keep {
+    let mut bodies = Vec::new();
+    let stopped = read_parts(
+        src,
+        from,
+        to,
+        prefix,
+        &mut messages,
+        &mut bodies,
+        budget,
+        visit,
+    )?;
+    if stopped.is_some() {
         return Ok(stopped);
+    }
+    if let Some(t) = yenc_attachments(src, &bodies, budget, visit)? {
+        return Ok(Some(t));
+    }
+    #[cfg(feature = "uuencode")]
+    if let Some(t) = uuencoded(src, &bodies, budget, visit)? {
+        return Ok(Some(t));
+    }
+    if !messages.keep {
+        return Ok(None);
     }
     for message in messages.list {
         let meta = message.meta();
@@ -751,14 +1011,78 @@ fn by_parts(
     Ok(None)
 }
 
+/// The files uuencoded into the text of the parts `bodies`, each part decoded
+/// again from where it lies.
+#[cfg(feature = "uuencode")]
+fn uuencoded(
+    src: &dyn ByteSource,
+    bodies: &[Leaf],
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    for leaf in bodies.iter().filter(|l| l.begins) {
+        let mut lines = Lines::new(Reader::range(src, leaf.body.start, leaf.body.end));
+        let mut text = BufReader::new(Body::new(&mut lines, &[], leaf.enc));
+        let mut sink = |entry: Entry, budget: &mut Budget| match emit_entry(entry, budget, visit) {
+            Ok(stopped) => stopped.map(Ok),
+            Err(hit) => Some(Err(hit)),
+        };
+        if let Some(stopped) = super::uuencode::extract_uuencode(&mut text, budget, &mut sink)? {
+            return stopped.map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// The yEnc files of the part `bodies` of one message, each a range of `src`
+/// read whole, decoded when it has a transfer encoding. One past the object
+/// limit is not, which is said when it holds any.
+fn yenc_attachments(
+    src: &dyn ByteSource,
+    bodies: &[Leaf],
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let max = budget.limits.max_buffer_bytes;
+    let mut yenc = super::yenc::Collector::default();
+    // `begins` holds for a yEnc file too: its first line starts `=ybegin `.
+    for Leaf { body, enc, .. } in bodies.iter().filter(|l| l.begins) {
+        if body.len() as u64 <= max {
+            if *enc == Enc::Plain {
+                yenc.add(&src.window(body.start, body.len()), budget);
+                continue;
+            }
+            // Neither encoding decodes to more than it takes.
+            let mut lines = Lines::new(Reader::range(src, body.start, body.end));
+            let mut text = Vec::new();
+            Body::new(&mut lines, &[], *enc)
+                .read_to_end(&mut text)
+                .map_err(io_hit)?;
+            yenc.add(&text, budget);
+        } else if *enc != Enc::Plain || src.find(b"=ybegin ", body.start, body.end).is_some() {
+            budget.skip(format_args!(
+                "yEnc attachment in a part past --max-object-bytes {max}"
+            ));
+        }
+    }
+    for entry in yenc.finish(budget)? {
+        if let Some(t) = crate::stream::emit_entry(entry, budget, visit)? {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
 /// The parts of the message [`by_parts`] reads, handed over as they are read,
-/// and the places of their bodies noted in `messages`.
+/// the places of their bodies noted in `messages` and `bodies`.
+#[allow(clippy::too_many_arguments)]
 fn read_parts(
     src: &dyn ByteSource,
     from: usize,
     to: usize,
     prefix: &str,
     messages: &mut Messages,
+    bodies: &mut Vec<Leaf>,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
@@ -779,8 +1103,26 @@ fn read_parts(
     loop {
         let (block, cut) = match ahead.take() {
             Some(block) => (block, None),
-            None => header_block(&mut lines, &stack, max)?,
+            None => match header_block(&mut lines, &stack, max) {
+                // The message's own header block, and no empty line in all of
+                // it: a text that starts as a message does. It has no body to
+                // take apart, and its bytes are read where they lie.
+                Err(e) if !e.is_corrupt() && stack.is_empty() && frames[0].next == 0 => {
+                    if has_empty_line(&mut lines).map_err(io_hit)? {
+                        return Err(e);
+                    }
+                    return Ok(None);
+                }
+                read => read?,
+            },
         };
+        if ParseCost::of(&block) > parse_room(max) {
+            // As above, a text that starts as a message does.
+            if matches!(cut, Some(End::Eof)) && stack.is_empty() && frames[0].next == 0 {
+                return Ok(None);
+            }
+            return Err(too_many_headers());
+        }
         let mut head = part_head(&block);
         drop(block);
         let frame = frames.last_mut().expect("the message itself");
@@ -850,10 +1192,15 @@ fn read_parts(
                         unsupported: Some(MULTIPART_NOT_FOUND),
                         ..MemberMeta::default()
                     };
-                    let (stopped, _) = leaf(&mut again, &[], head.encodings, meta, budget, visit)?;
-                    if stopped.is_some() {
-                        return Ok(stopped);
+                    let read = leaf(&mut again, &[], head.encodings, meta, budget, visit)?;
+                    if read.stopped.is_some() {
+                        return Ok(read.stopped);
                     }
+                    bodies.push(Leaf {
+                        body: a..b,
+                        enc: Enc::of(head.encodings),
+                        begins: read.begins,
+                    });
                 }
                 end
             }
@@ -864,17 +1211,22 @@ fn read_parts(
                     ..MemberMeta::default()
                 };
                 let body_at = lines.pos;
-                let (stopped, end) = leaf(&mut lines, &stack, head.encodings, meta, budget, visit)?;
-                if stopped.is_some() {
-                    return Ok(stopped);
+                let read = leaf(&mut lines, &stack, head.encodings, meta, budget, visit)?;
+                if read.stopped.is_some() {
+                    return Ok(read.stopped);
                 }
                 let start = from + body_at as usize;
-                let held_to = match end {
+                let held_to = match read.end {
                     End::Delim { at, .. } => held_end(src, from + at as usize, start),
                     End::Eof => from + lines.pos as usize,
                 };
                 messages.hold(frame_message, start..held_to);
-                end
+                bodies.push(Leaf {
+                    body: start..held_to,
+                    enc: Enc::of(head.encodings),
+                    begins: read.begins,
+                });
+                read.end
             }
         };
         // A closing delimiter ends its multipart; what follows, up to a
@@ -945,20 +1297,44 @@ mod tests {
             qp_decode_body(body, &mut held);
             let mut lines = Lines::new(body);
             let mut read = Vec::new();
-            let mut text = Body {
-                lines: &mut lines,
-                stack: &[],
-                enc: Enc::Qp,
-                out: Vec::new(),
-                at: 0,
-                pending: Brk::None,
-                end: None,
-                b64: LenientBase64::default(),
-            };
-            text.read_to_end(&mut read).unwrap();
+            Body::new(&mut lines, &[], Enc::Qp)
+                .read_to_end(&mut read)
+                .unwrap();
             assert_eq!(held, want, "in memory, {body:?}");
             assert_eq!(read, want, "line by line, {body:?}");
         }
+    }
+
+    /// The parser keeps many times what a list of tiny headers takes. One with
+    /// more than the buffer limit has room for is not given to it: with a body
+    /// it is a limit stop, and without one it is a text.
+    #[test]
+    fn a_message_of_too_many_headers_is_not_parsed() {
+        let run = |file: &[u8]| {
+            let limits = Limits {
+                max_buffer_bytes: 1 << 20,
+                ..Limits::default()
+            };
+            let mut names = Vec::new();
+            let mut visit = |meta: &MemberMeta, _: Option<crate::Member<'_>>, _: &mut Budget| {
+                names.push(meta.name.clone());
+                None
+            };
+            let end = walk(&file, &mut Budget::new(limits), &mut visit);
+            (end.map_err(|e| e.is_corrupt()), names)
+        };
+        let headers = b"X:\n".repeat(200_000);
+        let start = &b"From: a\nSubject: b\n"[..];
+        let message = [start, &headers, b"\nbody\n"].concat();
+        assert_eq!(run(&message), (Err(false), vec![]));
+        assert_eq!(run(&[start, &headers].concat()), (Ok(None), vec![]));
+        // The commas of a body are no list of the parser's: it is read.
+        let commas = [start, b"\n", &b",\n".repeat(400_000)[..]].concat();
+        assert_eq!(run(&commas), (Ok(None), vec!["email-part-0".to_string()]));
+
+        assert_eq!(ParseCost::of(&b"X: a: b\n".repeat(10)), 4000);
+        assert_eq!(ParseCost::of(&b"QUJDRA==\n".repeat(10)), 0);
+        assert_eq!(ParseCost::of(b"\n------a\n"), 400);
     }
 
     /// The parser gives offsets of 32 bits: a message longer than that is read

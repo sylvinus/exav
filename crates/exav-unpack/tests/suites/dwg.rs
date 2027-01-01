@@ -433,15 +433,68 @@ fn pre_r13_header(id: &[u8; 6], one: u8, count: u16, start: u32, end: u32) -> Ve
     h
 }
 
-/// A DWG of R12 or older is a drawing exav does not read, not something
-/// else: detected as DWG, refused by version, and reported to the scanner
-/// as one unsupported entry rather than nothing (which scans clean).
-/// `fixtures/dwg/pre-r13/R12.dwg.gz` is the ODA File Converter's R12 DWG of
-/// an ezdxf drawing; the older releases are headers built as files of
-/// those releases lay them out (the converter's ACAD9 and ACAD10 outputs
-/// never finish).
+/// An R11 record: type, mode, length, the fields, their CRC.
+fn r11_record(kind: u8, fields: &[u8]) -> Vec<u8> {
+    let mut r = vec![kind, 0];
+    r.extend_from_slice(&(fields.len() as u16 + 6).to_le_bytes());
+    r.extend_from_slice(fields);
+    r.extend_from_slice(&exav_unpack::dwg::pre_r13::crc16(&r).to_le_bytes());
+    r
+}
+
+/// An R12 drawing with no table, the `entities` and one block that names the
+/// external reference `xref`.
+fn r11_drawing(entities: &[Vec<u8>], xref: &str) -> Vec<u8> {
+    const HEADER_END: usize = 0x400;
+    let entities = entities.concat();
+    // Layer 0, option 1: a path follows the base point.
+    let mut block = vec![0, 0, 2, 0];
+    block.extend_from_slice(&[0; 16]);
+    block.extend_from_slice(&(xref.len() as u16).to_le_bytes());
+    block.extend_from_slice(xref.as_bytes());
+    let blocks = [r11_record(12, &block), r11_record(13, &[0; 4])].concat();
+    let blocks_at = HEADER_END + entities.len();
+    let mut out = pre_r13_header(b"AC1009", 1, 205, HEADER_END as u32, blocks_at as u32);
+    out.resize(HEADER_END, 0);
+    out[0x1C..0x20].copy_from_slice(&(blocks_at as u32).to_le_bytes());
+    out[0x20..0x24].copy_from_slice(&(blocks.len() as u32).to_le_bytes());
+    out.extend(entities);
+    out.extend(blocks);
+    out
+}
+
+/// The names of the drawings an R11 or R12 one links to are told, and an
+/// entity of an unknown type or a file cut short is damage.
 #[test]
-fn a_drawing_older_than_r13_is_reported_unsupported() {
+fn an_old_drawing_names_its_linked_drawings_and_says_its_damage() {
+    let line = r11_record(1, &[0; 36]);
+    let whole = r11_drawing(std::slice::from_ref(&line), "site\\plan.dwg");
+    let m = members(&whole);
+    let names: Vec<_> = m.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["dwg-metadata"]);
+    assert_eq!(m[0].data, b"xref: site\\plan.dwg\n");
+
+    let unknown = r11_drawing(&[line.clone(), r11_record(40, &[0; 4])], "a.dwg");
+    let cut = &whole[..whole.len() - 10];
+    let mut bad_crc = whole.clone();
+    *bad_crc.last_mut().unwrap() ^= 1;
+    let short = r11_drawing(&[r11_record(1, &[0; 3])], "a.dwg");
+    for data in [&unknown[..], cut, &bad_crc, &short] {
+        let m = members(data);
+        assert_eq!(m.last().unwrap().name, "dwg-damaged");
+        assert!(m.last().unwrap().unsupported.is_some());
+    }
+}
+
+/// A DWG of R12 or older is a drawing, not something else: detected as DWG
+/// and refused by [`Dwg::open`]. The scanner reads it from AC2.10 on: an R12
+/// drawing read whole has no member, a header whose entities are not in the
+/// file is damaged, and an older release is one unsupported entry.
+/// `fixtures/dwg/pre-r13/R12.dwg.gz` is the ODA File Converter's R12 DWG of
+/// an ezdxf drawing; the others are headers built as files of those releases
+/// lay them out.
+#[test]
+fn a_drawing_older_than_r13_is_read_or_reported() {
     let r12 = gunzip(include_bytes!("../fixtures/dwg/pre-r13/R12.dwg.gz"));
     let older = [
         (pre_r13_header(b"AC1004", 1, 129, 1007, 6607), "AC1004"),
@@ -460,11 +513,21 @@ fn a_drawing_older_than_r13_is_reported_unsupported() {
             Ok(_) => panic!("{id}: opened"),
         }
         let m = members(&data);
-        assert_eq!(m.len(), 1, "{id}");
-        assert_eq!(m[0].name, format!("dwg-{id}"));
-        assert!(m[0].unsupported.is_some_and(|r| r.contains("before R13")));
-        assert!(m[0].data.is_empty());
+        let names: Vec<_> = m.iter().map(|e| e.name.as_str()).collect();
+        if data.len() > 0x200 {
+            assert_eq!(names, [""; 0], "{id}");
+        } else {
+            assert_eq!(names, ["dwg-damaged"], "{id}");
+            assert!(m[0].unsupported.is_some());
+        }
     }
+    let ac150 = pre_r13_header(b"AC1.50", 1, 83, 741, 935);
+    let m = members(&ac150);
+    assert_eq!(m[0].name, "dwg-AC1.50");
+    assert!(
+        m[0].unsupported
+            .is_some_and(|r| r.contains("older than AC2.10"))
+    );
     // A version ID alone, or entity offsets out of order, is not one.
     assert_eq!(
         exav_unpack::dwg::pre_r13_version(b"AC1009 is the version of an R12 drawing"),
@@ -733,6 +796,32 @@ fn an_object_whose_type_cannot_be_read_is_reported() {
     assert_eq!(dwg.object_map(), [(1, 0), (2, 3)]);
     assert!(dwg.left_out().is_empty(), "read whole as far as it goes");
     assert_eq!(names(&built.bytes), ["dwg-damaged"]);
+}
+
+/// Every handle of a map can be the same object: it is charged each time it is
+/// searched again.
+#[test]
+fn handles_that_share_an_object_are_charged_for_it() {
+    // A VBA project object of 20,000 bytes with no compound file in it.
+    let mut object = 20_000u16.to_le_bytes().to_vec();
+    object.extend([0x54, 0x40]);
+    object.resize(20_002, 0);
+    let read = |handles: usize| {
+        let mut map = ((2 + 2 * handles) as u16).to_be_bytes().to_vec();
+        map.extend([0x01, 0x00].repeat(handles));
+        map.extend([0x00, 0x00, 0x00, 0x02]);
+        let mut d = Drawing::standard();
+        for (name, data) in [("AcDb:AcDbObjects", &object), ("AcDb:Handles", &map)] {
+            let s = d.section(name);
+            s.pages[0].1 = data.clone();
+            s.size = data.len() as u64;
+        }
+        let mut limits = Limits::default();
+        limits.max_scanned_bytes = 1_000_000;
+        extract(Format::Dwg, &d.build().bytes, &mut Budget::new(limits)).map(|e| e.len())
+    };
+    assert_eq!(read(10).unwrap(), 0);
+    assert!(read(100).is_err());
 }
 
 #[test]

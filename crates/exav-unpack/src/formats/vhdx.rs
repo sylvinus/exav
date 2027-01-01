@@ -257,16 +257,7 @@ impl Layout for Vhdx<'_> {
             return Map::Zero; // unallocated or explicitly zero
         }
         // Bits 20..63 hold the file offset in megabytes.
-        let host = (entry >> 20) << 20;
-        let n = self
-            .block
-            .min(self.size.saturating_sub(idx.saturating_mul(self.block)));
-        // An entry pointing past the end of the file names bytes that are
-        // absent rather than hidden, so the block stays zero and stays quiet.
-        host.checked_add(n)
-            .is_some_and(|end| end <= self.file_len)
-            .then_some(host)
-            .map_or(Map::Zero, Map::Plain)
+        Map::plain((entry >> 20) << 20, self.file_len)
     }
 
     fn reports(&self, _health: &Health) -> Vec<(u64, &'static str)> {

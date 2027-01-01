@@ -7,12 +7,13 @@ import { useStore } from "./hooks.js";
 import { ChevronDown, ChevronUp } from "./icons.js";
 
 /**
- * The drawing's text search: a box, the hit the view is on out of how many,
+ * The text search of a drawing or a PDF (`label` names which): a box, the hit the view is on out of how many,
  * and the buttons for the next and the previous. Enter goes to the next hit,
  * Shift and Enter to the previous, Escape clears the box.
  */
-export function FindBox({ find }: { find: FindController }) {
+export function FindBox({ find, label }: { find: FindController; label?: string }) {
   const { t, locale } = useViewerContext();
+  const name = label ?? t("find_label");
   const state = useStore(find);
   const [text, setText] = useState(() => find.get().query);
   // Another file's controller starts with no query.
@@ -31,7 +32,7 @@ export function FindBox({ find }: { find: FindController }) {
     !state || state.query === ""
       ? ""
       : count === 0
-        ? t("find_none")
+        ? t(state.searching ? "find_searching" : "find_none")
         : t(state.capped ? "find_count_more" : "find_count", { current: number(state.current + 1), count: number(count) });
   const apply = (value: string) => {
     setText(value);
@@ -45,8 +46,8 @@ export function FindBox({ find }: { find: FindController }) {
           className="exav-viewer-find-input"
           value={text}
           maxLength={MAX_FIND_QUERY}
-          placeholder={t("find_label")}
-          aria-label={t("find_label")}
+          placeholder={name}
+          aria-label={name}
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => apply(e.target.value)}

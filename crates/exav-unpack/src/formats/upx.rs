@@ -28,6 +28,7 @@
 //! bytes around them. They are put back in the file's order from its program
 //! headers. A PE has one run, behind a bare `PackHeader`, in any method.
 #![allow(unused_imports)]
+use crate::relaid::{STUB_LEN, clamav_dos_stub};
 use crate::stream::{hold_prefix, prefix_len};
 use crate::*;
 use exav_pe_emu::pe::{PE32, PE32_PLUS, Pe, field, slice_window};
@@ -250,12 +251,15 @@ fn packheader_at(seen: &dyn ByteSource, len: usize, m: usize) -> bool {
 /// When none fits `cap`, the first run that is larger is decoded as far as
 /// `cap` goes, and it is handed over if that decodes without error; the flag
 /// is then set.
+///
+/// A file can hold a header every few bytes, each with a run of its own that
+/// decodes and is passed over: what such a run read and decoded to is charged.
 fn packheader_image(
     src: &dyn ByteSource,
     cap: u64,
     verify: bool,
-    budget: &Budget,
-) -> Option<(Vec<u8>, bool)> {
+    budget: &mut Budget,
+) -> Result<Option<(Vec<u8>, bool)>, LimitHit> {
     let len = src.len();
     let mut unverified = None;
     let mut larger = None;
@@ -283,27 +287,34 @@ fn packheader_image(
         // A run is no longer packed than unpacked, as a block is not.
         let cdata = hold_prefix(src, start, c_len.min(u_len), budget);
         // Decoded in part, a run falls short of `u_len` below.
+        let read = match &cdata {
+            std::borrow::Cow::Borrowed(_) => 0,
+            std::borrow::Cow::Owned(d) => d.len() as u64,
+        };
         let Some((out, ok)) = decode_run(method, &cdata, u_len, u_len) else {
+            budget.charge_scan(read)?;
             continue;
         };
-        if !ok || out.len() != u_len {
-            continue;
+        let whole = ok && out.len() == u_len;
+        if whole && adler32(&out) == u_adler {
+            return Ok(Some((out, false)));
         }
-        if adler32(&out) == u_adler {
-            return Some((out, false));
-        }
-        if !verify && unverified.is_none() {
+        budget.charge_scan(read + out.len() as u64)?;
+        if whole && !verify && unverified.is_none() {
             unverified = Some(out);
         }
     }
     if let Some(out) = unverified {
-        return Some((out, false));
+        return Ok(Some((out, false)));
     }
-    let (method, start, c_len, u_len) = larger?;
-    let want = usize::try_from(cap).ok()?;
+    let (Some((method, start, c_len, u_len)), Ok(want)) = (larger, usize::try_from(cap)) else {
+        return Ok(None);
+    };
     let cdata = hold_prefix(src, start, c_len.min(u_len), budget);
-    let (out, ok) = decode_run(method, &cdata, u_len, want)?;
-    (ok && out.len() == want).then_some((out, true))
+    let out = decode_run(method, &cdata, u_len, want);
+    Ok(out
+        .filter(|(out, ok)| *ok && out.len() == want)
+        .map(|(out, _)| (out, true)))
 }
 
 /// What `cdata` of a PackHeader run of `len` bytes decodes to, up to `want`
@@ -329,42 +340,6 @@ fn u16_le(d: &[u8], off: usize) -> u16 {
         d.get(off).copied().unwrap_or(0),
         d.get(off + 1).copied().unwrap_or(0),
     ])
-}
-
-/// The 208-byte DOS header + stub that must sit at the front of a rebuilt PE,
-/// base64-encoded.
-///
-/// Reproduced byte-for-byte because it has to be: a large family of ClamAV
-/// signatures for packed malware is an **MD5 over ClamAV's own rebuilt
-/// artifact**, so the hash only matches an image identical down to this stub and
-/// the header rewrites in [`rebuild_clamav_pe`]. It is a compatibility constant,
-/// like the signature-file formats exav already parses.
-///
-/// Kept encoded so the stub text isn't over-interpreted as a credit of any kind.
-const CLAMAV_DOS_STUB_B64: &str = concat!(
-    "TVqQAAIAAAAEAA8A//8AALAAAAAAAAAAQAAaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    "AAAA0AAAAA4ftAm6DQDNIbRMzSFUaGlzIGZpbGUgd2FzIGNyZWF0ZWQgYnkgQ2xhbUFWIGZvciBp",
-    "bnRlcm5hbCB1c2UgYW5kIHNob3VsZCBub3QgYmUgcnVuLg0KQ2xhbUFWIC0gQSBHUEwgdmlydXMg",
-    "c2Nhbm5lciAtIGh0dHA6Ly93d3cuY2xhbWF2Lm5ldA0KJAAAAA==",
-);
-
-/// Length of the decoded stub; `e_lfanew` points just past it.
-const STUB_LEN: usize = 208;
-
-/// Decode [`CLAMAV_DOS_STUB_B64`]. The input is a constant this crate controls,
-/// so a failure here is a build-time mistake, not bad input. The unit test
-/// below pins both the length and an Adler-32 of the result.
-fn clamav_dos_stub() -> Option<[u8; STUB_LEN]> {
-    use base64::Engine;
-    let v = base64::engine::general_purpose::STANDARD
-        .decode(CLAMAV_DOS_STUB_B64)
-        .ok()?;
-    let mut out = [0u8; STUB_LEN];
-    if v.len() != STUB_LEN {
-        return None;
-    }
-    out.copy_from_slice(&v);
-    Some(out)
 }
 
 /// Rebuild a PE image from a decompressed UPX stream, in the layout ClamAV
@@ -866,8 +841,8 @@ fn emit_packheader_image(
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<Option<()>>, LimitHit> {
-    let Some((image, over)) = packheader_image(src, cap, budget.should_verify_checksums(), budget)
-    else {
+    let verify = budget.should_verify_checksums();
+    let Some((image, over)) = packheader_image(src, cap, verify, budget)? else {
         return Ok(None);
     };
     // Hand over the rebuilt PE rather than the raw run: it carries the
@@ -1752,6 +1727,34 @@ mod tests {
             assert!(entries[0].unsupported.is_none());
             assert_eq!(entries[0].data, want);
         }
+    }
+
+    /// Headers that each describe a run of the bytes after them, which decodes
+    /// to less than the header says: each decoding is charged.
+    #[test]
+    fn packheader_runs_passed_over_are_charged() {
+        const HEADERS: usize = 200;
+        // One word of flags, all literals, and the 32 literals: a header.
+        let mut blob = Vec::new();
+        for _ in 0..HEADERS {
+            blob.extend_from_slice(b"UPX!");
+            blob.extend_from_slice(&[13, 9, M_NRV2B, 8]);
+            for field in [1u32, 1, 32 * 20, 36 * 20, 0] {
+                blob.extend_from_slice(&field.to_le_bytes());
+            }
+            blob.extend_from_slice(&[0; 4]);
+            blob.extend_from_slice(&[0xFF; 4]);
+        }
+        let run = |max_scanned_bytes| {
+            let limits = Limits {
+                max_scanned_bytes,
+                ..Limits::default()
+            };
+            extract(Format::Upx, &blob, &mut Budget::new(limits))
+        };
+        // About 568 bytes for each header that has a run.
+        assert!(run(200_000).is_ok());
+        assert!(!run(50_000).unwrap_err().is_corrupt());
     }
 
     #[cfg(feature = "checksums")]

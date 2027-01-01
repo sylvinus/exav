@@ -68,7 +68,7 @@ impl Out for Vec<u8> {
         Vec::push(self, b);
     }
     fn last(&self) -> Option<u8> {
-        self.as_slice().last().copied()
+        <[u8]>::last(self).copied()
     }
 }
 

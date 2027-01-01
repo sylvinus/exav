@@ -1,14 +1,15 @@
 //! What a file is, from its first bytes. The answers are exav's own: the
 //! scanner's detection of containers, documents and drawings
 //! ([`exav_unpack::detect`], which exav-core's `identify` wraps), of images
-//! ([`exav_render::image`]) and of models (`is_ply`, `is_glb` and `is_ifc`,
-//! each owned by its reader in exav-render), named in the content types the
-//! viewer's matchers use. No signature is looked for here.
+//! ([`exav_render::image`]), of models (`is_ply`, `is_glb`, `is_ifc` and
+//! `is_step_model`) and of invoices (`is_invoice`), each owned by its reader in
+//! exav-render, named in the content types the viewer's matchers use. No
+//! signature is looked for here.
 //!
 //! Two rules of the viewer, on top of the scanner's detection:
 //!
-//! - A head that reads as text is typed only as RTF, DXF, a PLY or IFC header
-//!   or a PDF that starts with its signature. Image signatures are two to four
+//! - A head that reads as text is typed only as RTF, DXF, a PLY or IFC header,
+//!   an invoice or a PDF that starts with its signature. Image signatures are two to four
 //!   bytes (`BM`, `P1`), and the scanner takes a PDF header anywhere in the
 //!   first kilobyte, so a note or a table that opens that way would otherwise
 //!   be shown as an image or a PDF. A plain PNM, which is text, is told by its
@@ -20,7 +21,7 @@
 use std::borrow::Cow;
 
 use exav_render::image::{self, raw};
-use exav_render::{gltf, ifc, ply};
+use exav_render::{dicom, gltf, ifc, invoice, ply, step};
 use exav_unpack::text::looks_text;
 use exav_unpack::{ByteSource, Format, detect};
 
@@ -51,6 +52,11 @@ impl ByteSource for Start<'_> {
 /// when its first bytes prove none the viewer opens.
 pub fn content_type(head: &[u8], size: usize) -> &'static str {
     let head = &head[..head.len().min(size)];
+    // Before the rest: what a DICOM file holds, or its free preamble, can
+    // read as another format.
+    if dicom::detect(head) {
+        return DICOM_TYPE;
+    }
     let text = looks_text(head);
     let format = if head.len() == size {
         detect(&head)
@@ -62,6 +68,10 @@ pub fn content_type(head: &[u8], size: usize) -> &'static str {
         let by_text =
             matches!(t, "application/rtf" | "image/vnd.dxf") || (t == "application/pdf" && signed);
         return if !text || by_text { t } else { "" };
+    }
+    // An invoice is XML, told by its root element and namespace.
+    if invoice::is_invoice(head) {
+        return INVOICE_TYPE;
     }
     // The headers of PLY and IFC are text: their checks name a whole line.
     if let Some(t) = model_type(head) {
@@ -83,6 +93,7 @@ pub fn content_types() -> Vec<&'static str> {
     all.extend(image::Format::ALL.iter().filter_map(|&f| format_type(f)));
     all.extend(RAW.iter().map(|&k| raw_type(k)));
     all.extend(MODEL_TYPES);
+    all.push(INVOICE_TYPE);
     all.sort_unstable();
     all.dedup();
     all
@@ -103,6 +114,7 @@ fn container_type(f: Format) -> Option<&'static str> {
         // Visio or Publisher file, an installer. The name says which.
         Format::Ole => "application/x-ole-storage",
         Format::Pdf => "application/pdf",
+        Format::Dicom => DICOM_TYPE,
         Format::SevenZip => "application/x-7z-compressed",
         Format::Iso => "application/x-iso9660-image",
         Format::Lha => "application/x-lzh-compressed",
@@ -165,8 +177,15 @@ fn image_type(head: &[u8]) -> Option<&'static str> {
     }
 }
 
+const DICOM_TYPE: &str = "application/dicom";
+
+/// An electronic invoice. No registered type says so: this one is the
+/// viewer's own, and `ts/core/detect.ts` reads it as XML where no plugin takes
+/// invoices.
+const INVOICE_TYPE: &str = "application/x-invoice+xml";
+
 /// What the readers' own checks name.
-const MODEL_TYPES: [&str; 3] = ["model/ply", "model/gltf-binary", "model/ifc"];
+const MODEL_TYPES: [&str; 4] = ["model/ply", "model/gltf-binary", "model/ifc", "model/step"];
 
 /// The type of a model whose reader says the head is its own.
 fn model_type(head: &[u8]) -> Option<&'static str> {
@@ -176,6 +195,8 @@ fn model_type(head: &[u8]) -> Option<&'static str> {
         Some(MODEL_TYPES[1])
     } else if ifc::is_ifc(head) {
         Some(MODEL_TYPES[2])
+    } else if step::is_step_model(head) {
+        Some(MODEL_TYPES[3])
     } else {
         None
     }
@@ -236,6 +257,8 @@ mod tests {
         Format::StuffIt,
         Format::CryptFf,
         Format::Lrzip,
+        Format::Pst,
+        Format::Zpaq,
         // The detector needs the end of the file, and a reader the module does
         // not link (DMG), or a feature that brings a time library with it
         // (ARJ): both are told by their names.
@@ -267,6 +290,9 @@ mod tests {
         Format::Xdp,
         Format::Binhex,
         Format::AppleSingle,
+        // A signed envelope: one that holds an invoice has the invoice's type,
+        // told by `is_invoice`; no other content is opened.
+        Format::P7m,
         // Filesystems and partition tables.
         Format::Fat,
         Format::Exfat,
@@ -277,6 +303,14 @@ mod tests {
         Format::Romfs,
         Format::Erofs,
         Format::Partition,
+        // Read by the scanner, without a view: an Electron package and two
+        // disk images.
+        Format::Asar,
+        Format::Vdi,
+        Format::AndroidSparse,
+        // Recognised so that they are reported as encrypted or not read.
+        Format::Encrypted,
+        Format::Unread,
         // Pictures: their types are told by `exav_render::image` below, and
         // the pictures they store are the scanner's business.
         Format::Jpeg,
@@ -524,7 +558,9 @@ mod tests {
     #[test]
     fn a_model_is_typed_by_the_check_of_its_reader_text_headers_included() {
         let ifc = b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n";
-        let cases: [(&str, &[u8]); 4] = [
+        let step = b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n";
+        let cases: [(&str, &[u8]); 5] = [
+            ("model/step", step),
             ("model/ply", b"ply\nformat ascii 1.0\nend_header\n"),
             ("model/ply", b"ply\r\nformat binary_little_endian 1.0\r\n"),
             ("model/gltf-binary", b"glTF\x02\0\0\0\x20\0\0\0"),
@@ -534,13 +570,51 @@ mod tests {
             assert_eq!(of(bytes), expected, "{bytes:?}");
             assert!(content_types().contains(&expected));
         }
-        // Words that open like a header, and a STEP file of another schema.
+        // Words that open like a header, and a Part 21 file of another schema.
         assert_eq!(of(b"ply\nplums are good\n"), "");
         assert_eq!(of(b"glTF\x01\0\0\0"), "");
         assert_eq!(
-            of(b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP214'));\nENDSEC;\nDATA;\n"),
+            of(b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CUTTING_TOOL'));\nENDSEC;\nDATA;\n"),
             ""
         );
+    }
+
+    #[test]
+    fn a_dicom_file_is_typed_before_what_it_holds() {
+        // A preamble that reads as a PDF, and a file meta group.
+        let mut file = vec![0u8; 128];
+        file[..8].copy_from_slice(b"%PDF-1.7");
+        file.extend(b"DICM\x02\0\x10\0UI\x14\x001.2.840.10008.1.2.1\0");
+        assert_eq!(of(&file), DICOM_TYPE);
+        assert_eq!(of(b"%PDF-1.7\n"), "application/pdf");
+    }
+
+    #[test]
+    fn an_invoice_is_typed_by_its_root_and_namespace() {
+        let ubl = b"<?xml version=\"1.0\"?>\n<Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\">";
+        assert_eq!(of(ubl), INVOICE_TYPE);
+        assert!(content_types().contains(&INVOICE_TYPE));
+        // Another root in that namespace, or that name in another, is XML text.
+        assert_eq!(of(b"<Invoice xmlns=\"urn:example:invoice\">"), "");
+        assert_eq!(of(b"<?xml version=\"1.0\"?>\n<note>Invoice</note>\n"), "");
+    }
+
+    #[test]
+    fn a_signed_envelope_has_the_type_of_the_invoice_in_it_or_none() {
+        let signed = include_bytes!("../../e2e/fixtures/invoice.xml.p7m");
+        assert_eq!(of(signed), INVOICE_TYPE);
+        // Told from the start of the file alone.
+        assert_eq!(content_type(&signed[..1024], signed.len()), INVOICE_TYPE);
+        // Another document in the envelope.
+        let name = b"FatturaElettronica";
+        let mut other = signed.to_vec();
+        for at in 0..other.len() - name.len() {
+            if other[at..].starts_with(name) {
+                other[at..at + 7].copy_from_slice(b"Lettera");
+            }
+        }
+        assert_eq!(detect(&&other[..]), Some(Format::P7m));
+        assert_eq!(of(&other), "");
     }
 
     #[test]

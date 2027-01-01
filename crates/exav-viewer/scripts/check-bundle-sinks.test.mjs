@@ -6,9 +6,6 @@ import { ALLOWED, checkBundles, scan } from "./check-bundle-sinks.mjs";
 
 /** The reviewed occurrences, as they read in the bundles built from the current dependencies. */
 const KNOWN = [
-  'function m5(e,t){if(!e||(e.innerHTML="",!t||!Number.isFinite(t.x)',
-  'let u=Math.max(4,Math.round(s*.42));c.innerHTML=`<svg width="${u}" height="${u}" viewBox="0 0 10 6" aria-hidden="true">',
-  "height:${24*o.zoom}px;`,t.innerHTML='<svg viewBox=\"0 0 24 24\" width=\"100%\" height=\"100%\" aria-hidden",
   'case"script":u=i.createElement("div"),u.innerHTML="<script><\\/script>",u=u.removeChild(u.firstChild);',
   "if(n.children!=null)throw Error(s(60));u?.__html!==e&&(t.innerHTML=e)}}break;",
   'case"suppressHydrationWarning":case"innerHTML":case"ref":break;',
@@ -16,9 +13,6 @@ const KNOWN = [
   "return _0.test(\"\"+t)?\"javascript:throw new Error('React has blocked a javascript: URL as a security precaution.')\":t}",
   'return typeof i=="string"&&i.length>0?`Function(${i})`:"Function"}',
   "  importScripts(p ? p.createScriptURL(${t}) : ${t});",
-  "this._lowerCaseName=s}parseFromString(t){if(this._currentFragment=[],this._stack=[]",
-  "let s=new pi({lowerCaseName:!0}).parseFromString(t);",
-  'try{s.parseFromString(t["xdp:xdp"])}catch{}',
   'case"document":return c.text().then(h=>new DOMParser().parseFromString(h,o));case"json":',
 ];
 

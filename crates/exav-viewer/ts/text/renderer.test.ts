@@ -260,9 +260,10 @@ describe("XML", () => {
     expect(plain.warnings).toEqual([{ key: "text_not_xml", count: 1 }]);
   });
 
-  it("does not show a SVG that way unless it is named as XML, and never draws it", async () => {
+  it("shows a SVG named as XML as text, and never draws it", async () => {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script></svg>';
     const o = await open("x.xml", enc(svg));
+    expect(shownText(o.host)).toContain("<script>alert(2)</script>");
     expect(o.host.querySelector("svg,script")).toBeNull();
   });
 });
@@ -334,7 +335,10 @@ describe("Markdown", () => {
     const o = await open("evil.md", enc(md));
     expect(o.host.querySelector("a,img,script,iframe,svg,object,embed,link,style,form")).toBeNull();
     expect(o.host.querySelector(".exav-viewer-text-link")).toBeNull();
-    for (const e of o.host.querySelectorAll("*")) for (const a of e.getAttributeNames()) expect(["class", "tabindex", "role"], a).toContain(a);
+    // The scrolled area is named after the file; nothing from the file names anything.
+    const area = o.host.querySelector(".exav-viewer-text")!;
+    expect([area.getAttribute("role"), area.getAttribute("aria-label")]).toEqual(["region", "evil.md"]);
+    for (const e of o.host.querySelectorAll("*")) for (const a of e.getAttributeNames()) if (e !== area || a !== "aria-label") expect(["class", "tabindex", "role"], a).toContain(a);
     expect(shownText(o.host)).toContain("<script>alert(1)</script>");
     expect(shownText(o.host)).toContain("[tracker]");
   });

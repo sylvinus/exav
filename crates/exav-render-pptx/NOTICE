@@ -1,0 +1,32 @@
+exav-render-pptx: third-party notices
+=====================================
+
+The code of exav-render-pptx that is its own is licensed under the MIT License
+(see LICENSE). Most of its source is a modified copy of BetterOffice, licensed
+under the Apache License, Version 2.0 (see LICENSE-APACHE). This file gives the
+notices for the third-party code in this crate's source; exav-render-ooxml,
+which it uses, has its own. The notices for the components the exav binaries
+link are in the NOTICE file at the root of the exav repository:
+https://github.com/sylvinus/exav/blob/main/NOTICE
+
+
+BetterOffice 0.7.1, Apache-2.0 (modified source copy)
+-----------------------------------------------------
+
+The directories of src/ named pptx* are copies of the crates of the same names
+of BetterOffice 0.7.1, changed as exav-render-ooxml's UPSTREAM.md lists
+(https://github.com/sylvinus/exav/blob/main/crates/exav-render-ooxml/UPSTREAM.md):
+every one of their files was rewritten by scripts/office-import.py, and parts
+that drawing does not need were left out.
+
+Upstream: https://github.com/openooxml/betteroffice
+
+Upstream's NOTICE file reads:
+
+  BetterOffice
+  Copyright 2026 Elia Hilse, The OpenOOXML Project
+
+Upstream's THIRD-PARTY-NOTICES.md says that portions of its TypeScript packages
+derive from the EigenPal docx editor
+(https://github.com/eigenpal/docx-editor), Apache License 2.0, Copyright 2026
+EigenPal Inc. Parts of the Rust code correspond to those packages.

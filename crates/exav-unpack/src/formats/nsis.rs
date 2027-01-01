@@ -695,8 +695,8 @@ mod tests {
         // A non-solid installer is charged what its block holds, and the few
         // bytes the attempt to read it as a solid stream decoded from the
         // size that heads the block: 115 here, of 10000, with the miniz_oxide
-        // backend of flate2 and none with zlib-rs (what `text-pdf` turns on),
-        // so the deflate backend decides how many.
+        // backend of flate2 and none with zlib-rs, so the deflate backend
+        // decides how many.
         let payload = vec![b'x'; 10_000];
         let blob = synthetic_nsis(&raw_deflate(&payload));
         let mut budget = Budget::new(Limits::default());

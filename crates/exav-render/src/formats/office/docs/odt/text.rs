@@ -62,6 +62,7 @@ impl Odt<'_> {
     pub(crate) fn blocks(&mut self, n: &Node) -> Result<Vec<Block>> {
         let mut out = vec![];
         if self.depth > 24 {
+            self.b.cut_deep("text boxes, tables and sections", 24);
             return Ok(out);
         }
         self.depth += 1;
@@ -310,6 +311,7 @@ impl Odt<'_> {
 
     fn inline(&mut self, n: &Node, ctx: &mut Inl, out: &mut Vec<Inline>) -> Result<()> {
         if self.depth > 48 {
+            self.b.cut_deep("runs of text", 48);
             return Ok(());
         }
         match n.name.as_str() {
@@ -337,14 +339,10 @@ impl Odt<'_> {
                 push_item(out, &ctx.rpr, RunItem::Text(" ".repeat(c)));
                 ctx.space = false;
             }
-            "text:tab" => {
-                push_item(out, &ctx.rpr, RunItem::Tab);
-                ctx.space = true;
-            }
-            "text:line-break" => {
-                push_item(out, &ctx.rpr, RunItem::Break(BreakKind::Line));
-                ctx.space = true;
-            }
+            // Neither is character data: white space collapses across them
+            // ([ODF 1.2] part 1, 6.1.2).
+            "text:tab" => push_item(out, &ctx.rpr, RunItem::Tab),
+            "text:line-break" => push_item(out, &ctx.rpr, RunItem::Break(BreakKind::Line)),
             "text:a" => {
                 let saved = ctx.rpr.clone();
                 if let Some(s) = n.attr("text:style-name") {
@@ -538,7 +536,6 @@ impl Odt<'_> {
     }
 
     fn annotation(&mut self, n: &Node, ctx: &mut Inl, out: &mut Vec<Inline>) -> Result<()> {
-        let id = self.doc.comments.len() as u32;
         let author = n.child("dc:creator").map(text_of).unwrap_or_default();
         let date = n.child("dc:date").map(text_of).filter(|d| !d.is_empty());
         let initials: String = author
@@ -554,6 +551,8 @@ impl Odt<'_> {
             }
         }
         self.depth -= 2;
+        // After the comments inside this one took theirs.
+        let id = self.doc.comments.len() as u32;
         self.doc.comments.push(Comment {
             id,
             author,
@@ -583,6 +582,7 @@ impl Odt<'_> {
         out: &mut Vec<Block>,
     ) -> Result<()> {
         if self.depth > 24 {
+            self.b.cut_deep("lists", 24);
             return Ok(());
         }
         let first_style = || {
@@ -598,7 +598,7 @@ impl Odt<'_> {
             .or_else(|| parent.map(|p| p.style.clone()))
             .or_else(|| first_style().and_then(|s| self.apply("paragraph", &s).list_style))
             .unwrap_or_default();
-        let info = match parent {
+        let mut info = match parent {
             Some(p) => ListInfo {
                 num_id: p.num_id,
                 level: p.level + 1,
@@ -629,6 +629,14 @@ impl Odt<'_> {
             let header = item.name == "text:list-header";
             if item.name != "text:list-item" && !header {
                 continue;
+            }
+            if !header
+                && let Some(start) = item
+                    .attr("text:start-value")
+                    .and_then(|v| v.parse::<u32>().ok())
+                && let Some(num) = self.list_restart(&info.style, info.num_id, info.level, start)
+            {
+                info.num_id = num;
             }
             let li = if header {
                 ListInfo {

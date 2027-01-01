@@ -6,8 +6,8 @@
 //! know it sees compressed noise and reports `OK`.
 //!
 //! Two codecs: **LZD**, a 13-bit LZW variant, and **LZH**, Dhesi's own, which
-//! is `lh5` on the wire, so `delharc` decodes it, despite ZOO sharing nothing
-//! else with LHA. Structures are in [`super::zoo_parse`].
+//! is `lh5` on the wire, so the LHA decoder (`lzh`) reads it, despite ZOO
+//! sharing nothing else with LHA. Structures are in [`super::zoo_parse`].
 //!
 //! **Deleted members are extracted too.** ZOO marks a member deleted by setting
 //! a flag in its directory entry and leaves the bytes in place, exactly like the
@@ -20,8 +20,11 @@
 //! With checksums verified (`Budget::set_verify_checksums`) the entry also
 //! carries the mismatch.
 
-use super::zoo_parse::{DIRENT_HEADER_SIZE, DirEntry, Header, Method, ZOO_HEADER_SIZE, crc16_arc};
+use super::crc16;
+use super::lzh;
+use super::zoo_parse::{DIRENT_HEADER_SIZE, DirEntry, Header, Method, ZOO_HEADER_SIZE};
 use crate::{Budget, Entry, Sink};
+use std::io::Read;
 
 pub(crate) fn is_zoo(data: &[u8]) -> bool {
     super::sniff::is(data, crate::Format::Zoo)
@@ -149,18 +152,15 @@ fn decode(method: Method, raw: &[u8], org_size: u32, cap: u64) -> Result<Vec<u8>
             }
         }
         Method::Lh5 => {
-            use delharc::decode::Decoder;
             // `org_size` decides the output length, so it is capped first: a
             // crafted entry declaring 4 GB must not allocate it.
-            let want = (org_size as u64).min(cap) as usize;
-            let mut dec = delharc::decode::DecoderAny::new_from_compression(
-                delharc::CompressionMethod::Lh5,
-                raw,
-            );
-            let mut out = vec![0u8; want];
-            dec.fill_buffer(&mut out)
-                .map_err(|_| "ZOO member could not be LZH-decoded")?;
-            Ok(out)
+            let want = (org_size as u64).min(cap);
+            let mut packed = raw;
+            let mut out = Vec::with_capacity(crate::cap_prealloc(want as usize));
+            match lzh::Decoder::new(lzh::Method::Lh5, &mut packed, want).read_to_end(&mut out) {
+                Ok(n) if n as u64 == want => Ok(out),
+                _ => Err("ZOO member could not be LZH-decoded"),
+            }
         }
         Method::Unknown(_) => Err("ZOO member uses a compression method exav does not decode"),
     }
@@ -299,7 +299,8 @@ pub(crate) fn extract_zoo(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
                     // A CRC-16 mismatch after a full decode hides nothing: the
                     // bytes are scanned, as a ZIP member's are, and the entry
                     // says so only when checksums are verified.
-                    let ok = !budget.should_verify_checksums() || crc16_arc(&bytes) == entry.crc16;
+                    let ok = !budget.should_verify_checksums()
+                        || crc16::update(0, &bytes) == entry.crc16;
                     budget.commit(bytes.len() as u64);
                     let mut e = Entry::new(name, bytes);
                     e.comp_size = entry.size_now as u64;
@@ -314,6 +315,11 @@ pub(crate) fn extract_zoo(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
                     }
                 }
                 Err(reason) => {
+                    // What decoded before a failure is not known, up to the
+                    // size said.
+                    if matches!(entry.method, Method::Lzw | Method::Lh5) {
+                        budget.charge_scan(u64::from(entry.org_size))?;
+                    }
                     // One member exav cannot decode must not stop the rest: the
                     // directory chain is still intact, so keep walking.
                     let mut e = Entry::unsupported(name, entry.size_now as u64, false, reason);
@@ -450,7 +456,7 @@ mod tests {
                     (
                         e.name,
                         e.data.len(),
-                        super::crc16_arc(&e.data),
+                        crate::formats::crc16::update(0, &e.data),
                         e.unsupported,
                     )
                 })

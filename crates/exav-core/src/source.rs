@@ -257,6 +257,23 @@ mod http {
             .map(|v| v.trim().to_string())
     }
 
+    /// Refuses a range answer that may not hold the object's own bytes: one
+    /// with a `Content-Encoding` other than identity. ureq is built without
+    /// its `gzip` feature, so it hands the header over as sent.
+    fn check_identity(url: &str, resp: &ureq::http::Response<ureq::Body>) -> io::Result<()> {
+        if let Some(coding) = resp
+            .headers()
+            .get_all("Content-Encoding")
+            .iter()
+            .find(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Err(io::Error::other(format!(
+                "{url} answered a range request with Content-Encoding {coding:?}"
+            )));
+        }
+        Ok(())
+    }
+
     impl HttpRangeReader {
         /// Open a URL, probing its length and range support with a single
         /// `bytes=0-0` request. A request that does not continue the previous
@@ -309,6 +326,7 @@ mod http {
                 }
                 s => return Err(io::Error::other(format!("{url} answered with status {s}"))),
             }
+            check_identity(&url, &resp)?;
             let etag = header(&resp, "ETag").filter(|t| !t.starts_with("W/"));
             let pin = etag.clone().or_else(|| header(&resp, "Last-Modified"));
             let total = resp
@@ -409,6 +427,8 @@ mod http {
             ureq::Agent::config_builder()
                 .tls_config(tls_config())
                 .user_agent(concat!("exav/", env!("CARGO_PKG_VERSION")))
+                // A range of a compressed form is not a range of the object.
+                .accept_encoding("identity")
                 .max_redirects(0)
                 .http_status_as_error(false)
                 .timeout_per_call(config.timeout)
@@ -658,6 +678,7 @@ mod http {
                     resp.status()
                 )));
             }
+            check_identity(&self.url, &resp)?;
             if let Some(etag) = &self.etag
                 && header(&resp, "ETag").is_some_and(|t| t != *etag)
             {
@@ -677,14 +698,20 @@ mod http {
                 .and_then(|cr| cr.trim().strip_prefix("bytes "))
                 .and_then(|cr| {
                     let (span, total) = cr.split_once('/')?;
-                    let (from, _) = span.split_once('-')?;
+                    let (from, to) = span.split_once('-')?;
                     Some((
                         from.trim().parse::<u64>().ok()?,
+                        to.trim().parse::<u64>().ok()?,
                         total.trim().parse::<u64>().ok(),
                     ))
                 });
-            match range {
-                Some((from, total)) if from == start && total.is_none_or(|t| t == self.len) => {}
+            // How many bytes it says it sends.
+            let declared = match range {
+                Some((from, to, total))
+                    if from == start && to >= from && total.is_none_or(|t| t == self.len) =>
+                {
+                    (to - from).saturating_add(1)
+                }
                 other => {
                     return Err(io::Error::other(format!(
                         "range request for bytes {start}-{last} of {} answered with {other:?} \
@@ -692,12 +719,26 @@ mod http {
                         self.url, self.len
                     )));
                 }
-            }
+            };
+            // A chunked answer declares no length: the body is held to what
+            // `Content-Range` says. One byte more is asked for, so that a body
+            // that goes on is seen.
+            let sent = declared.min(size);
             let mut buf = Vec::new();
             resp.into_body()
                 .into_reader()
-                .take(size)
+                .take(sent.saturating_add(1))
                 .read_to_end(&mut buf)?;
+            let got = buf.len() as u64;
+            // A range longer than asked for is cut at what was asked.
+            if got < sent || (declared <= size && got > sent) {
+                return Err(io::Error::other(format!(
+                    "range request for bytes {start}-{last} of {} answered with a body that \
+                     is not the {declared} bytes its Content-Range declares",
+                    self.url
+                )));
+            }
+            buf.truncate(usize::try_from(sent).unwrap_or(usize::MAX));
             self.bytes_fetched += buf.len() as u64;
             self.requests += 1;
             self.block = buf;
@@ -782,6 +823,7 @@ mod tests {
         host: String,
         range: Option<(usize, usize)>,
         if_range: Option<String>,
+        accept_encoding: Option<String>,
     }
 
     /// Serve on a local port, one request per connection, answering the
@@ -803,6 +845,7 @@ mod tests {
                     host: String::new(),
                     range: None,
                     if_range: None,
+                    accept_encoding: None,
                 };
                 let mut first = true;
                 loop {
@@ -821,6 +864,9 @@ mod tests {
                     }
                     if lower.starts_with("if-range:") {
                         req.if_range = Some(line[9..].trim().to_string());
+                    }
+                    if let Some(v) = lower.strip_prefix("accept-encoding:") {
+                        req.accept_encoding = Some(v.trim().to_string());
                     }
                     if lower.starts_with("host:") {
                         req.host = line[5..].trim().to_string();
@@ -952,6 +998,109 @@ mod tests {
                 seen[1..].iter().all(|p| p.as_deref() == Some(want)),
                 "{seen:?}"
             );
+        }
+    }
+
+    /// Every request, the probe included, asks for the object's own bytes.
+    #[test]
+    fn requests_ask_for_identity() {
+        let b = body(5000);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let (base, _) = serve_fn(move |_, req| {
+            log.lock().unwrap().push(req.accept_encoding.clone());
+            partial(&b, req.range.unwrap(), "")
+        });
+        let mut r = HttpRangeReader::open_with(&format!("{base}/obj"), 1000, 1000).unwrap();
+        r.read_to_end(&mut Vec::new()).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 1);
+        assert!(
+            seen.iter().all(|a| a.as_deref() == Some("identity")),
+            "{seen:?}"
+        );
+    }
+
+    /// A server that compresses anyway gives ranges of the compressed form:
+    /// an error, on the probe and on a later read.
+    #[test]
+    fn a_range_of_a_compressed_form_is_refused() {
+        let plain = body(300_000);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&plain).unwrap();
+        let packed = enc.finish().unwrap();
+        for coding in ["gzip", "deflate"] {
+            for from_request in [0, 1] {
+                let (plain, packed) = (plain.clone(), packed.clone());
+                let (base, _) = serve_fn(move |n, req| {
+                    let r = req.range.unwrap();
+                    match n >= from_request {
+                        true => partial(&packed, r, &format!("Content-Encoding: {coding}\r\n")),
+                        false => partial(&plain, r, ""),
+                    }
+                });
+                let e = HttpRangeReader::open_with(&format!("{base}/obj"), 1000, 1000)
+                    .and_then(|mut r| r.read_to_end(&mut Vec::new()))
+                    .expect_err("a compressed range");
+                let names = format!("Content-Encoding \"{coding}\"");
+                assert!(e.to_string().contains(&names), "{coding}: {e}");
+            }
+        }
+    }
+
+    /// A range answer sent in chunks declares no length: its body is the bytes
+    /// its `Content-Range` says, or an error.
+    #[test]
+    fn a_chunked_range_is_held_to_its_content_range() {
+        let b = body(5000);
+        // Bytes the body has more or fewer than declared.
+        for off in [0isize, -1, 1] {
+            let sent = b.clone();
+            let (base, _) = serve_fn(move |n, req| {
+                let (from, to) = req.range.unwrap();
+                let to = to.min(sent.len() - 1);
+                // The probe's answer is not read.
+                let off = if n == 0 { 0 } else { off };
+                let part = &sent[from..(to + 1).saturating_add_signed(off).min(sent.len())];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\n\
+                     Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                    sent.len(),
+                    part.len()
+                );
+                [head.as_bytes(), part, b"\r\n0\r\n\r\n"].concat()
+            });
+            let mut read = Vec::new();
+            let done = HttpRangeReader::open_with(&format!("{base}/obj"), 1000, 1000)
+                .and_then(|mut r| r.read_to_end(&mut read));
+            match off {
+                0 => {
+                    done.unwrap();
+                    assert_eq!(read, b);
+                }
+                _ => {
+                    let e = done.expect_err("not the range declared");
+                    assert!(e.to_string().contains("Content-Range declares"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// A server without ranges that compresses anyway: what it sends is what
+    /// is scanned, the compressed bytes, for the scan to unpack.
+    #[test]
+    fn a_whole_answer_in_gzip_is_scanned_as_sent() {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&body(5000)).unwrap();
+        let packed = enc.finish().unwrap();
+        let sent = packed.clone();
+        let (base, _) = serve_fn(move |_, _| whole(&sent, "Content-Encoding: gzip\r\n"));
+        let opts = crate::ScanOptions::default();
+        match open_http_object(&format!("{base}/obj"), &opts).unwrap() {
+            HttpObject::Held { bytes, size } => {
+                assert_eq!((bytes, size), (packed.clone(), packed.len() as u64));
+            }
+            HttpObject::Source(..) => panic!("a small object is held"),
         }
     }
 

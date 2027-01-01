@@ -1,12 +1,13 @@
 #![no_main]
 //! Image decoding on hostile bytes: every decoder exav-imagehash has (JPEG
 //! 2000 and JBIG2 included), with both presets' grey conversions and resizes,
-//! within a small decode budget; then exav-render's `decode_any`, and the
-//! JPXDecode, JBIG2Decode and CCITTFaxDecode decoders @exav/viewer gives
-//! pdf.js, with parameters taken from the input's length (JBIG2 with and
-//! without a globals stream).
+//! within a small decode budget; then exav-render's `decode_any`, and
+//! `from_raster` on the input as a PDF's JBIG2Decode stream (with and without
+//! globals) and CCITTFaxDecode stream, with parameters taken from its length.
+use exav_fuzz_support::alloc::bounded;
 use exav_imagehash::{Hasher, Params};
-use exav_render::pdf_image::{CcittParams, JpxParams, decode_ccitt, decode_jbig2, decode_jpx};
+use exav_render::image::from_raster;
+use exav_unpack::{Raster, RasterCodec};
 use libfuzzer_sys::fuzz_target;
 
 const BUDGET: u64 = 64 << 20;
@@ -17,8 +18,15 @@ const BUDGET: u64 = 64 << 20;
 /// still get `BUDGET` through `decode_any` below.
 const HASH_BUDGET: u64 = 4 << 20;
 
+/// The largest budget in its decoded and converted forms, and some room.
+const HELD: usize = 224 << 20;
+
 fuzz_target!(|data: &[u8]| {
     exav_fuzz_support::panics::contained_panics();
+    bounded(HELD, || run(data));
+});
+
+fn run(data: &[u8]) {
     for p in [Params::CLAMAV, Params::IMAGEHASH_PHASH] {
         let h = Hasher::with_params(Params {
             max_decode_bytes: HASH_BUDGET,
@@ -30,14 +38,16 @@ fuzz_target!(|data: &[u8]| {
     let _ = exav_render::image::decode_any(data, BUDGET);
 
     let n = data.len();
-    let jpx = JpxParams {
-        num_components: [0, 1, 3, 4][n % 4],
-        indexed: n & 4 != 0,
-        smask_in_data: n & 8 != 0,
-        reduce_power: (n >> 4) as u32 & 1,
-        pad_components: n & 32 != 0,
+    let decode = |data: &[u8], codec| {
+        let raster = Raster {
+            width: 97,
+            height: 61,
+            bits: 1,
+            codec: Some(codec),
+            ..Raster::default()
+        };
+        let _ = from_raster(&raster, data, BUDGET, None);
     };
-    let _ = decode_jpx(data, jpx, BUDGET);
     // A JBIG2 file's segments are an embedded stream once its header (ID,
     // flags, and the page count unless unknown) is skipped.
     let embedded = match data {
@@ -46,21 +56,23 @@ fuzz_target!(|data: &[u8]| {
             .unwrap_or_default(),
         _ => data,
     };
-    let _ = decode_jbig2(embedded, 97, 61, None, BUDGET);
+    let jbig2 = |globals: Option<&[u8]>| RasterCodec::Jbig2 {
+        globals: globals.map(Into::into),
+        globals_unread: false,
+    };
+    decode(embedded, jbig2(None));
     // The JBIG2Globals stream a PDF shares among its images (symbol
     // dictionaries, mostly), from the front of the input: the only way
     // segments in one stream refer to segments in another.
     let (globals, page) = embedded.split_at(embedded.len() / 3);
-    let _ = decode_jbig2(page, 97, 61, Some(globals), BUDGET);
-    let fax = CcittParams {
-        width: 97,
-        height: 61,
+    decode(page, jbig2(Some(globals)));
+    let fax = RasterCodec::Ccitt {
         k: [-1, 0, 1][n % 3],
         end_of_line: n & 1 != 0,
         encoded_byte_align: n & 2 != 0,
         black_is_1: n & 4 != 0,
-        columns: 97,
+        columns: if n & 16 != 0 { 50 } else { 97 },
         rows: if n & 8 != 0 { 0 } else { 61 },
     };
-    let _ = decode_ccitt(data, fax, BUDGET);
-});
+    decode(data, fax);
+}

@@ -3,30 +3,58 @@
 
 use crate::formats::office::common::error::{Error, Result};
 use crate::formats::office::common::limits::Budget;
-use crate::formats::office::slides::model::{Paragraph, Run, RunKind, Shape, Sp, TextBody};
+use crate::formats::office::slides::model::{
+    Geometry, Link, Paragraph, PathCmd, Run, RunKind, RunProps, Shape, Sp, TextBody,
+};
 
 /// What one shape costs in the model, beyond its text and pictures: the shape
 /// and the largest of what it holds.
 pub(crate) const SHAPE_BYTES: u64 = (size_of::<Shape>() + size_of::<Sp>()) as u64;
 
-/// What the paragraphs and runs of a text body take in the model: each one's
-/// size, as it is held, and the text of the runs.
+/// The names of fonts and the link run properties hold.
+fn strings(p: &RunProps) -> usize {
+    let fonts = [&p.font, &p.ea_font, &p.cs_font, &p.sym_font];
+    let link = match &p.link {
+        Some(Link::Url(u)) => u.len(),
+        _ => 0,
+    };
+    fonts.into_iter().flatten().map(String::len).sum::<usize>() + link
+}
+
+/// What a run takes in the model: its size, its text and what its properties
+/// hold.
+pub(crate) fn run_bytes(kind: &RunKind, props: &RunProps) -> u64 {
+    let text = match kind {
+        RunKind::Text(s) | RunKind::Field(_, s) => s.len(),
+        RunKind::Break => 0,
+    };
+    (size_of::<Run>() + text + strings(props)) as u64
+}
+
+/// What a paragraph takes besides its runs; `end` are the properties of its
+/// mark.
+pub(crate) fn paragraph_bytes(end: &RunProps) -> u64 {
+    (size_of::<Paragraph>() + strings(end)) as u64
+}
+
+/// What the commands of a geometry's paths take in the model.
+pub(crate) fn geometry_bytes(g: &Geometry) -> u64 {
+    match g {
+        Geometry::Preset { .. } => 0,
+        Geometry::Custom(paths) => {
+            let cmds: usize = paths.iter().map(|p| p.cmds.len()).sum();
+            (cmds * size_of::<PathCmd>()) as u64
+        }
+    }
+}
+
+/// What the paragraphs and runs of a text body take in the model.
 pub(crate) fn text_bytes(text: &TextBody) -> u64 {
     text.paras
         .iter()
         .map(|p| {
-            let runs: usize = p
-                .runs
-                .iter()
-                .map(|r| {
-                    size_of::<Run>()
-                        + match &r.kind {
-                            RunKind::Text(s) | RunKind::Field(_, s) => s.len(),
-                            RunKind::Break => 0,
-                        }
-                })
-                .sum();
-            (size_of::<Paragraph>() + runs) as u64
+            let runs: u64 = p.runs.iter().map(|r| run_bytes(&r.kind, &r.props)).sum();
+            paragraph_bytes(&p.end) + runs
         })
         .sum()
 }

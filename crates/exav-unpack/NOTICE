@@ -105,10 +105,21 @@ unarc-rs ARJ and ZOO readers, MIT OR Apache-2.0 (source derivative)
 
 src/formats/arj_parse/ and src/formats/zoo_parse.rs are vendored from unarc-rs
 and adapted (multi-volume support and volume providers removed, exav's own
-error handling, LH6 through delharc). Used under the MIT License.
+error handling, LH6 through src/formats/lzh/). Used under the MIT License.
 
 Upstream: https://github.com/mkrueger/unarc-rs
 Copyright (c) Mike Krüger
+
+
+delharc LHA reader, MIT OR Apache-2.0 (source derivative)
+---------------------------------------------------------
+
+src/formats/lha_header.rs and src/formats/lzh/ read LHA headers and decode the
+LHA and PMarc methods after the layouts of delharc 0.8.0, and lzh/pm.rs carries
+its PMarc tables. Used under the MIT License.
+
+Upstream: https://github.com/royaltm/rust-delharc
+Copyright 2023 Rafal Michalski
 
 
 bzip2-rs bzip2 decoder, MIT OR Apache-2.0 (source derivative)
@@ -142,6 +153,27 @@ DCL "implode" members as the explode crate 0.1.2 does, a port of blast.c
 
 Upstream: https://github.com/agrif/unshield, https://github.com/agrif/explode
 Copyright (c) 2020 Aaron Griffith
+
+
+unshield (C library), MIT (source derivative)
+---------------------------------------------
+
+src/formats/ishield_cab.rs is a port of the reader of InstallShield
+InstallScript cabinets (`ISc(`) of the unshield C library, altered to read a
+member as it is streamed.
+
+Upstream: https://github.com/twogood/unshield
+Copyright (c) 2003 David Eriksson <twogood@users.sourceforge.net>
+
+
+ISx, MIT (source derivative)
+----------------------------
+
+src/formats/ishield_msi.rs reads the files in an InstallShield setup executable
+as ISx.c 0.3.11 does, altered to hand them over as they are decoded.
+
+Upstream: https://github.com/lifenjoiner/ISx
+Copyright (c) 2017 lifenjoiner
 
 
 cmpfs decmpfs decoder, MIT (source derivative)
@@ -203,8 +235,15 @@ Upstream: https://github.com/nazywam/AutoIt-Ripper
 Copyright (c) nazywam and contributors
 
 
-NSIS format headers and blast.c, zlib
--------------------------------------
+innoextract, NSIS format headers and blast.c, zlib
+--------------------------------------------------
+
+src/formats/inno.rs reads Inno Setup installers as innoextract does, altered:
+written in Rust, the setup header read only up to its compression method,
+members streamed.
+
+Upstream: https://github.com/dscharrer/innoextract
+Copyright (C) 2011-2020 Daniel Scharrer <daniel@constexpr.org>
 
 src/formats/nsis.rs implements the installer layout from NSIS's format header
 Source/exehead/fileform.h.
@@ -259,11 +298,41 @@ Copyright the sevenz-rust2 authors. Licensed under the Apache License, Version
 2.0 (text below).
 
 
+hayro-syntax, Apache-2.0 OR MIT (source copy)
+---------------------------------------------
+
+src/hayro/syntax/ is a copy of hayro-syntax 0.10.0 (the PDF parser, filters and
+encryption), edited as exav's own code. Its README.md lists what differs from
+upstream, and it keeps upstream's LICENSE-MIT and LICENSE-APACHE.
+
+Upstream: https://github.com/LaurenzV/hayro
+Copyright (c) The Hayro Authors
+
+The copy also carries code that hayro took from other projects:
+
+- pdf.js (https://github.com/mozilla/pdf.js), Apache-2.0 (text below),
+  Copyright Mozilla Foundation: the ciphers and digests of crypto/.
+- The png crate (https://github.com/image-rs/image-png), MIT OR Apache-2.0,
+  Copyright (c) 2015 nwin: the PNG predictor filters of filter/png/.
+
+
+zune-jpeg, MIT OR Apache-2.0 OR Zlib (source copy)
+--------------------------------------------------
+
+src/zune_jpeg/ is a copy of zune-jpeg 0.5.19, the JPEG decoder, with changes of
+exav's own that its README.md lists. Used under the MIT License; the directory
+keeps upstream's three licenses.
+
+Upstream: https://github.com/etemesi254/zune-image
+The zune-image developers.
+
+
 Specifications and public-domain sources, recorded for completeness
 -------------------------------------------------------------------
 
 - src/formats/ppmd7/ is vendored and adapted from ppmd-rust 1.4.0
-  (https://crates.io/crates/ppmd-rust), CC0-1.0 OR MIT-0.
+  (https://crates.io/crates/ppmd-rust), CC0-1.0 OR MIT-0, and
+  src/formats/ppmd8/ is ported from its version 1.5.0.
 - The BIFF reader (src/formats/biff/) follows Microsoft's [MS-XLS] under the
   Microsoft Open Specifications Promise, and, for BIFF2 to BIFF5 formula
   tokens and the argument counts of the function table (ftab.rs),

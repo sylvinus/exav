@@ -176,7 +176,7 @@ pub(super) fn parse_archive_with(
                 .unwrap_or(false);
             if uses_aes && !passwords.is_empty() {
                 // Encrypted header (`-mhe=on`).
-                open_header(passwords, streams_info.blocks.first(), |word| {
+                open_header(passwords, streams_info.blocks.first(), max_buffer, |word| {
                     let pass = crate::kdf::Pass { word, kdf };
                     decompress_encoded_header(src, &streams_info, Some(pass), budget)
                 })?
@@ -194,7 +194,7 @@ pub(super) fn parse_archive_with(
         }
     };
 
-    parse_header(&streams_data)
+    parse_header(&streams_data, max_buffer)
 }
 
 // ─── Streams info parsing ──────────────────────────────────────────────────
@@ -272,6 +272,18 @@ fn parse_streams_info(r: &mut SevenZReader) -> Result<StreamsInfo, LimitHit> {
     // With no sub-streams info each folder is one sub-stream, of the folder's
     // size and with its CRC.
     let sub_streams_info = sub_streams_info.unwrap_or_else(|| SubStreamsInfo::of_folders(&blocks));
+    // The CRC of a folder with one sub-stream may be recorded there instead.
+    let mut first = 0usize;
+    for block in &mut blocks {
+        if block.num_unpack_sub_streams == 1
+            && !block.has_crc
+            && sub_streams_info.has_crc.get(first) == Some(&true)
+        {
+            block.has_crc = true;
+            block.crc = sub_streams_info.crcs[first];
+        }
+        first = first.saturating_add(block.num_unpack_sub_streams);
+    }
 
     Ok(StreamsInfo {
         pack_pos,
@@ -626,12 +638,21 @@ fn parse_files_info(
     r: &mut SevenZReader,
     blocks: &[Block],
     sub_streams_info: &Option<SubStreamsInfo>,
+    max_buffer: u64,
 ) -> Result<Vec<FileEntry>, LimitHit> {
     // Bound by the bytes left in the header: every file consumes at least some
     // header bytes (name table / bit vectors), so a count larger than that is
     // malformed. Without this the `collect()` and `BitSet::new` below try to
     // pre-allocate an astronomical count and hit `capacity overflow`.
     let num_files = read_var_usize(r)?.min(r.remaining());
+    // A small archive can declare millions of files: what is kept of them is
+    // held like any buffer.
+    if (num_files as u64).saturating_mul(size_of::<FileEntry>() as u64) > max_buffer {
+        return Err(LimitHit::new(format!(
+            "7z header declares {num_files} files, too many to hold in the \
+             {max_buffer}-byte buffer limit (--max-object-bytes)"
+        )));
+    }
     let mut files: Vec<FileEntry> = (0..num_files)
         .map(|_| FileEntry {
             name: String::new(),
@@ -840,12 +861,13 @@ fn calculate_stream_map(blocks: &[Block], files: &[FileEntry], pack_sizes: &[u64
 fn open_header(
     passwords: &[String],
     folder: Option<&Block>,
+    max_buffer: u64,
     mut decode: impl FnMut(&str) -> Result<Vec<u8>, LimitHit>,
 ) -> Result<Vec<u8>, LimitHit> {
     let mut first_parsed = None;
     for pw in passwords {
         match decode(pw) {
-            Ok(bytes) if parse_header(&bytes).is_ok() => {
+            Ok(bytes) if parse_header(&bytes, max_buffer).is_ok() => {
                 if !folder.is_some_and(|b| refuses_folder_crc(b, &bytes)) {
                     return Ok(bytes);
                 }
@@ -955,7 +977,7 @@ fn decompress_encoded_header(
 
 // ─── Parse the full header ─────────────────────────────────────────────────
 
-fn parse_header(data: &[u8]) -> Result<Archive, LimitHit> {
+fn parse_header(data: &[u8], max_buffer: u64) -> Result<Archive, LimitHit> {
     let mut r = SevenZReader::new(data);
 
     let mut streams = None;
@@ -985,7 +1007,12 @@ fn parse_header(data: &[u8]) -> Result<Archive, LimitHit> {
                     blocks: Vec::new(),
                     sub_streams_info: None,
                 });
-                files = Some(parse_files_info(&mut r, &s.blocks, &s.sub_streams_info)?);
+                files = Some(parse_files_info(
+                    &mut r,
+                    &s.blocks,
+                    &s.sub_streams_info,
+                    max_buffer,
+                )?);
             }
             _ => {
                 return Err(LimitHit::corrupt(format!(
@@ -1204,7 +1231,7 @@ mod tests {
         padded.extend([0u8; 6]);
         let words = ["one", "two", "three"].map(String::from);
         let mut tried = Vec::new();
-        let opened = open_header(&words, Some(&folder), |word| {
+        let opened = open_header(&words, Some(&folder), 1 << 20, |word| {
             tried.push(word.to_string());
             Ok(if word == "one" {
                 header_of_file(b'a')
@@ -1230,7 +1257,7 @@ mod tests {
         };
         let folder = folder_of(&header_of_file(b'c'));
         let mut tried = 0;
-        let opened = open_header(&words, Some(&folder), |w| {
+        let opened = open_header(&words, Some(&folder), 1 << 20, |w| {
             tried += 1;
             decode(w)
         })
@@ -1243,7 +1270,7 @@ mod tests {
             ..folder
         };
         let mut tried = 0;
-        let opened = open_header(&words, Some(&without), |w| {
+        let opened = open_header(&words, Some(&without), 1 << 20, |w| {
             tried += 1;
             decode(w)
         })
@@ -1615,6 +1642,28 @@ mod tests {
         data[12..20].copy_from_slice(&(packed.len() as u64).to_le_bytes());
         data.splice(32..32, packed);
         data
+    }
+
+    /// The CRC of a folder of one sub-stream is the folder's wherever it is
+    /// written: it is what tells a right password for an encoded header.
+    #[test]
+    fn a_folder_takes_the_crc_its_one_sub_stream_records() {
+        let data = stored_with_digests(&[b"abc"], Some((&[&[3]], false)), &["a"], &[7]);
+        let size = u64::from_le_bytes(data[20..28].try_into().unwrap()) as usize;
+        let mut r = SevenZReader::new(&data[35..35 + size]);
+        r.read_nid().unwrap();
+        r.read_nid().unwrap();
+        let folder = &parse_streams_info(&mut r).unwrap().blocks[0];
+        assert!(folder.has_crc && folder.crc == 7);
+    }
+
+    #[test]
+    fn more_declared_files_than_can_be_held_are_a_limit() {
+        // A header of one `kFilesInfo` with 100 files and nothing about them.
+        let mut header = vec![NID_HEADER, NID_FILES_INFO, 100, NID_END, NID_END];
+        header.extend([0; 100]);
+        let refused = parse_header(&header, 1000).err().expect("over the room");
+        assert!(refused.reason.contains("100 files"), "{}", refused.reason);
     }
 
     /// The files of `data`: name, bytes and what is said of them.

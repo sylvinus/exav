@@ -105,9 +105,14 @@ impl<'a> Lexer<'a> {
                     .and_then(|t| t.parse().ok())
                     .unwrap_or(0);
                 let v = if neg { -v } else { v };
-                // Parameters are small in any real document; the bound keeps
-                // the arithmetic on them from overflowing.
-                param = Some(v.clamp(-100_000_000, 100_000_000) as i32);
+                param = Some(if name == "listid" {
+                    // A random 32-bit number, compared and never computed with.
+                    v as i32
+                } else {
+                    // Other parameters are small in any real document; the bound
+                    // keeps the arithmetic on them from overflowing.
+                    v.clamp(-100_000_000, 100_000_000) as i32
+                });
                 self.p = e;
             }
             // One space after a control word belongs to it.

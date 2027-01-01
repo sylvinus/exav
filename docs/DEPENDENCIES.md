@@ -30,24 +30,36 @@ So we are deliberate about what we pull in.
    - **YARA** (`yara`, on by default): see the outlier note below.
    - **HTTP(S) range scanning** (`http`, off by default): the only feature that
      links a TLS stack (`ureq → rustls → ring`).
-   - **Visible text** (`visible-text` in `exav-core` and `exav`, `text` in
-     `exav-grep`, on by default): the text a reader sees in Markdown
+   - **Visible text** (`text`, on by default): the text a reader sees in Markdown
      (pulldown-cmark, `forbid(unsafe_code)` as built), HTML (html5gum's
      tokenizer alone: `forbid(unsafe_code)`, no dependency), XML parts (quick-xml, already
      in) and drawings (exav-render's model, already in). No C.
    - **Office formats** (exav-render's `office-sheets`, `office-slides`,
-     `office-docs`, off by default; `visible-text-office` and `text-office` add
-     their text): exav-unpack's ZIP reader, `quick-xml`, `encoding_rs`, `md-5` and
-     `sha1` (Numbers and iWork) and what they pull in: 26 more crates than the
-     default `exav-render` tree (`cargo tree -p exav-render --features
-     office`). The viewer builds them for the browser; the scanner reads them
-     only when `visible-text-office` is on.
-   - **PDF text** (`visible-text-pdf`, `text-pdf`, off by default): hayro. Its
-     `hayro-interpret` turns on `hayro-syntax`'s `unsafe` feature itself, which
-     switches every `flate2` to zlib-rs and adds SIMD to the image decoders, and
-     adds some 40 crates. It is built without the predefined CJK CMaps so that
-     `brotli` stays out. Making it a default means patching hayro-interpret
-     (vendoring it, as `zenjxl-decoder` is for the viewer).
+     `office-docs`, off by default; `text-office` adds their text): exav-unpack's readers and ZIP writer, `quick-xml`,
+     `encoding_rs`, and `md-5` and `sha1` (an XLS with Excel's default password),
+     and what they pull in (`cargo tree -p exav-render --features office`). The
+     viewer builds them for the browser; the scanner reads them
+     only when `text-office` is on.
+   - **Office pages** (`exav-render-docx`, `exav-render-xlsx`,
+     `exav-render-pptx` over `exav-render-ooxml`):
+     DOCX, XLSX and PPTX drawn by a changed copy of BetterOffice, a vendored
+     tree (`crates/exav-render-ooxml/UPSTREAM.md`, imported by
+     `scripts/office-import.py`). The outside crates upstream called are
+     replaced by stand-in modules over crates exav already has, so that the
+     copy brings few new ones: `harfrust` (shaping), `unicode-linebreak`,
+     `unicode-script`, `svgtypes`, `simplecss` and `libm`. Fonts are handed to
+     it; it bundles none.
+     The JavaScript Office library the viewer used to call is gone.
+   - **PDF**: the parser is the one PDF reader of the scanner (`pdf`, a default
+     of the scanner): a copy of hayro-syntax in exav-unpack
+     (`crates/exav-unpack/src/hayro/syntax`), exav's own code, with no `unsafe`
+     feature (the Flate reader is `miniz_oxide`, shared with `flate2`, so one
+     inflater is compiled). **PDF text** (`text-pdf`, off by
+     default) adds exav-render-pdf's copies of hayro-cmap, hayro-font and
+     hayro-interpret (`crates/exav-render-pdf/src/hayro`) and the crates they use
+     (fonts, curves, colour management, the image decoders). The predefined CJK
+     CMaps come with drawing only (`pdf-cmaps`). Each copy has a `README.md`
+     that lists what differs from upstream.
 
 4. **Prefer pure-Rust, and keep the tree pruned.** The default build links no C
    and no native JIT. Concretely:
@@ -71,16 +83,16 @@ WASM runtime **with Cranelift** pulls a ~200-crate subtree (a WASM runtime plus 
 codegen backend), squarely at odds with principle 2.
 
 exav avoids that. It has its **own native, in-tree YARA engine**: it uses the
-YARA-X parser and compiles rule conditions to a native tree-walking evaluator. As
-a result:
+YARA-X parser, vendored in `exav-core/src/yara/parser/` without the syntax-tree
+crates it does not need, and compiles rule conditions to a native tree-walking
+evaluator. As a result:
 
 - There is **no `wasmtime` and no Cranelift** anywhere in the build, and no
   runtime JIT / W^X page at scan time.
 - The `rsa` crate (and other crypto-module dependencies a WASM-backed engine
   would pull) are absent.
-- What remains for YARA is a small pure-Rust subtree (the `yara-x` parser plus a
-  handful of leaf crates such as `regex-automata`, `base64`, `bstr`,
-  `crc32fast`).
+- What remains for YARA is a small pure-Rust subtree of leaf crates such as
+  `logos` (the parser's lexer), `regex-automata`, `base64` and `crc32fast`.
 - It stays **behind the `yara` feature (on by default)**; `--no-default-features`
   compiles the YARA parser/evaluator away entirely for an even smaller,
   still-useful compatible scanner.
@@ -174,7 +186,8 @@ turns off (`default-features = false`) so its own budgeted decoders handle those
 methods. The ZIP-codec suite went red immediately.
 
 The fix was to vendor the ~200 lines of ZOO structures instead, as the ARJ
-reader already was, leaving `delharc`, which exav already had for LHA. ZOO's
+reader already was, leaving only the LHA decoder, which was then `delharc`'s
+and is in-tree now (`delharc` is the tests' oracle). ZOO's
 LZW (LZD) was `salzweg`'s until it was found to stop at 12-bit codes where LZD
 goes to 13; the decoder is in-tree now. **Feature unification is a real
 cost of a dependency and it does not show up in `cargo tree`**: this is the
@@ -424,9 +437,9 @@ switch it asks `cargo tree`, for each binary the release workflow builds, whethe
 the feature is as recorded: only then are its keywords taken off the totals. A
 switch that another crate undid (a dependency that turns the feature on), or
 whose crate is locked at another version than the one counted, is flagged and
-takes nothing off. `scripts/test-deps-review.py` tests that part and the count,
-`scripts/test-rustlex.py` the reader (`scripts/rustlex.py`) that the count and
-`scripts/stats.py` share.
+takes nothing off. `scripts/test-deps-review.py` tests that part, the count and
+the reading of upstream tags, `scripts/test-rustlex.py` the reader
+(`scripts/rustlex.py`) that the count and `scripts/stats.py` share.
 
 ### The numbers
 
@@ -467,6 +480,11 @@ both ways:
 
 The first review with tokens is not a drop of that size: the older entries are
 left as they were.
+
+The last column counts the switches recorded at that date. Those for zune-jpeg,
+lzma-rust2 and xz4rust were recorded in 0.0.5, for settings the builds already
+had: they lower `unsafe_after` without any change to what is compiled. On the
+root tree of 2026-12-22 the default 4227 tokens are 4075 with all switches.
 
 ### Two passes a release
 

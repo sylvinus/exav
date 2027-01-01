@@ -153,6 +153,9 @@ fn local_table(doc: &Node) -> HashMap<(u32, u32), Value> {
     out
 }
 
+/// What the colour of a point takes written as XML.
+const XML_PER_COLOR: usize = 144;
+
 /// What the tree of one chart may take; it is dropped once the chart is read.
 const CHART_TREE_BYTES: u64 = 64 << 20;
 
@@ -369,14 +372,20 @@ fn read_in(
             cs.marker = sp.attr("chart:symbol-type").is_some_and(|t| t != "none");
             cs.smooth = sp.attr("chart:interpolation").is_some_and(|i| i != "none");
         }
-        // Points with their own colour (a pie's slices).
+        // Points with their own colour (a pie's slices), no more than the
+        // series has.
+        let points = cs.vals.len() as u32;
         let mut idx = 0u32;
         for p in s.all("chart:data-point").take(4096) {
             let n = p
                 .attr("chart:repeated")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(1)
-                .clamp(1, 4096);
+                .clamp(1, 4096)
+                .min(points - idx);
+            if n == 0 || !data.afford(n as usize * XML_PER_COLOR) {
+                break;
+            }
             if let Some(col) = graphic(p.attr("chart:style-name"))
                 .and_then(|g| g.attr("draw:fill-color"))
                 .and_then(|v| super::styles::parse_color(v).flatten())
@@ -385,7 +394,7 @@ fn read_in(
                     cs.point_colors.push((idx + k, col));
                 }
             }
-            idx = idx.saturating_add(n);
+            idx += n;
         }
         c.series.push(cs);
     }

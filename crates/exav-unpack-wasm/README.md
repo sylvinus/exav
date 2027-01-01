@@ -22,7 +22,10 @@ wasm-pack build --release --target web      # or --target bundler / nodejs
 
 This emits a `pkg/` directory with the `.wasm` module + JS bindings.
 
-**Publish from this directory with `npm publish`, never `wasm-pack publish`.**
+**Pack from this directory with `npm pack`, never `wasm-pack publish`.** The
+release workflow does, and the tarball it attaches to the release is what gets
+published
+([RELEASING](https://github.com/sylvinus/exav/blob/main/docs/RELEASING.md)).
 `wasm-pack` regenerates `pkg/package.json` on every build, and that manifest
 lists only the three build artifacts: no `LICENSE`, no `NOTICE`, no author.
 Publishing from `pkg/` would ship a compiled module that statically links a large
@@ -44,7 +47,7 @@ Three, and each is a complete choice rather than a starting point:
 **Why the emulator is not in the default.** `pe-emu` unpacks a packed executable
 by running its own stub under an x86 interpreter, the one component that
 follows control flow the scanned file supplies rather than parsing data it
-supplies. Its bounds are a fixed 120M-instruction budget that no caller can
+supplies. Its budget here is a billion instructions a file, which no caller can
 lower, so a page that hits it hangs the tab, and that is not something a user
 should discover from a hung tab.
 
@@ -109,6 +112,14 @@ await archive.close();
   `extract()` member by member. `source` is a `File`/`Blob`, a `Uint8Array`, or
   a `{ read(offset, length): Uint8Array, size: number }` object. `close()` when
   you are done with it.
+- `isVolumePart(name)` → whether a *filename* marks one part of a byte-split
+  archive. Names only, so it is cheap enough to run over a whole drop.
+- `joinVolumes(files)` → rejoin the split archives among files dropped together.
+- `volumeSet(name, names)` → the volumes of the set `name` belongs to among
+  `names` (the file names of one directory): `{ parts, scheme, complete }`, or
+  `null` for a name that is not one of two or more volumes. Names only.
+- `joinSet(scheme, parts)` → a complete set's volumes, in order, as the one
+  archive they make (`"split"`, `"rar"` or `"zip"`).
 
 ### Why a `File` uses a Worker
 
@@ -129,12 +140,31 @@ replaced, and the next archive opens on a fresh one. An archive opened on the ol
 one reports that it was replaced instead of waiting forever on a Worker that can
 no longer answer.
 
-The in-process path gets the same treatment without the isolation: a trap there
-drops the module instance and rebuilds it on the next call, so one hostile
-archive costs you that archive rather than the page.
+Bytes already in memory take no Worker, until a crash in the page.
 
-Bytes already in memory take no Worker at all. If your bundler cannot resolve
-`new URL("./worker.js", import.meta.url)`, pass your own:
+### After a crash in the page
+
+A trap of the module in the page (a decoder panic or a stack or memory
+exhaustion) fails that call, and the module in the page is not called again:
+
+- `Archive.open` and `unpack` of a `Uint8Array` or `ArrayBuffer` go to a
+  Worker, which is sent a copy: your buffer stays as it was.
+- An archive opened in the page before the crash rejects `list`, `extract` and
+  `extractAll`: reopen it. `close()` works as before.
+- A `{ read, size }` source cannot go to a Worker (`read` is a function), so
+  `Archive.open` rejects it.
+- `detectFormat`, `zipTail`, `isVolumePart`, `volumeSet`, `joinVolumes` and
+  `joinSet` are synchronous and run in the page only: they throw.
+- Where no Worker can be made or started (a Content-Security-Policy that
+  forbids it, a runtime without `Worker` such as Node), the calls above fail
+  with that reason.
+
+Reload the page to decode in it again. The memory of the trapped module stays
+taken until then: the generated bindings keep their one instance. To have a
+crash cost a Worker from the start, pass a `Blob` of the bytes.
+
+If your bundler cannot resolve `new URL("./worker.js", import.meta.url)`, pass
+your own:
 
 ```js
 import workerUrl from "@exav/unpack-wasm/worker?url";
@@ -143,21 +173,31 @@ const archive = await Archive.open(file, undefined, {
 });
 ```
 
+One Worker is shared: the one given is used when there is none yet. `unpack`
+takes no options, so after a crash in the page it uses the shared Worker, or
+the package's own script if there is none. A Worker that was stopped after a
+failure is refused: give a new one.
+
 `list()` decodes nothing it can avoid: where an archive carries an index (a
 ZIP's central directory, a tar's headers) it decompresses nothing, and
 `uncompressedSize` is what the archive declares, or -1 where it declares none
 (a gzip or xz stream). A member's `synthetic` is true for the one member of a
 single-stream format (gzip, bzip2, xz, zstd...), which the format does not name:
-its `name` (`gzip-content`) is the library's. `extract(i)` walks the archive up
+its `name` (`gzip-content`) is the library's. A list cut short by a limit ends
+with an entry that is no member: its `unsupported` says why the walk stopped,
+and extracting it throws. `extract(i)` walks the archive up
 to member `i`, skipping the members before it undecoded where the format
-allows; a format read whole
-(7z, RAR) is decoded to be listed or extracted from, so for those,
+allows. A solid 7z or RAR is decoded up to the member, and a format read whole
+(ARJ) is decoded to be listed or extracted from, so for those,
 `extractAll()` is one pass where `extract(i)` over every `i` is many.
 
 ### Limits
 
 Both entry points take an optional limits object. Every key is optional; what
-you leave out keeps the browser default.
+you leave out (or set to `undefined` or `null`) keeps the browser default, and
+`Infinity` lifts a limit other than `maxRecursion`. A negative number, a
+fraction, `NaN`, a value of another type or an unknown key makes the call fail
+with an error that names it.
 
 ```js
 const archive = await Archive.open(file, {
@@ -187,9 +227,8 @@ was nothing here". Those are different facts and should stay different.
 `maxExtractedBytes` is 128 MiB against the library's 1 GiB, and `maxBufferBytes`
 is 32 MiB against 256 MiB. wasm32 caps the address space at 4 GiB and a browser
 commonly allows far less, so the library's budgets let a page ask for more than
-the tab can give. Running out is not an error you can catch: the module aborts
-and takes its instance with it, so your `await` never resolves and you get no
-result at all.
+the tab can give. Running out aborts the module: the call throws, and nothing
+of the archive is returned.
 
 `maxMembers` (100000) and `maxRecursion` (16) keep the library's values: they
 bound counts and shapes rather than bytes, so the address space is not what
@@ -199,14 +238,6 @@ here, so such a member is over the buffer limit first.
 
 Raise them if the page can afford it: a desktop app in a Web Worker is not a
 phone browser.
-- `isVolumePart(name)` → whether a *filename* marks one part of a byte-split
-  archive. Names only, so it is cheap enough to run over a whole drop.
-- `joinVolumes(files)` → rejoin the split archives among files dropped together.
-- `volumeSet(name, names)` → the volumes of the set `name` belongs to among
-  `names` (the file names of one directory): `{ parts, scheme, complete }`, or
-  `null` for a name that is not one of two or more volumes. Names only.
-- `joinSet(scheme, parts)` → a complete set's volumes, in order, as the one
-  archive they make (`"split"`, `"rar"` or `"zip"`).
 
 ## Split archives
 

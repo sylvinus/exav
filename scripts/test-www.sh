@@ -25,6 +25,8 @@ fi
 
 # The format registry against the code, and the pages generated from it.
 node "$REPO/scripts/formats.mjs" check
+# The description of the HTTP API against the listener's source.
+python3 -I "$REPO/scripts/check-openapi.py"
 
 if [ ! -d node_modules ]; then
   npm ci || npm install

@@ -23,7 +23,7 @@
 //! signature or certificate that a `.crb` entry lists makes a detection, and
 //! nothing about a signature clears a file.
 
-mod der;
+use crate::unpack::der;
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -55,6 +55,9 @@ pub struct CertInfo {
     /// SHA-1 of the subject `Name` DER (tag+length+value): the key a ClamAV
     /// `.crb` entry matches its `Subject` field against.
     pub subject_sha1: [u8; 20],
+    /// SHA-1 of the serial number (the content of its DER `INTEGER`): what a
+    /// `.crb` entry matches its `Serial` field against.
+    pub serial_sha1: [u8; 20],
 }
 
 /// The result of inspecting a PE's Authenticode signature.
@@ -77,9 +80,10 @@ pub struct PeSignature {
 struct CrbEntry {
     name: String,
     /// SHA-1 of the subject `Name` DER, hex-decoded (the `Subject` field).
-    subject_sha1: Option<[u8; 20]>,
-    /// Optional serial number (lowercase hex), the `Serial` field.
-    serial: Option<String>,
+    subject_sha1: [u8; 20],
+    /// SHA-1 of the serial number's bytes, hex-decoded (the `Serial` field);
+    /// `None` when the entry gives none.
+    serial_sha1: Option<[u8; 20]>,
 }
 
 /// A ClamAV `.crb` certificate database. We honour **block** entries
@@ -115,8 +119,10 @@ impl CrbDb {
 
     /// Parse `.crb` text into this database. Format (`;`-separated):
     /// `Name;Trusted;Subject;Serial;PublicKey;Exp;CodeSign;TimeSign;CertSign;NotBefore;Comment`.
-    /// Malformed lines are skipped (best effort: a bad line never aborts a load).
-    pub fn parse_into(&mut self, text: &str) {
+    /// `Subject` and `Serial` are SHA-1 digests. A bad line never aborts a
+    /// load. Returns how many did not parse.
+    pub fn parse_into(&mut self, text: &str) -> usize {
+        let mut skipped = 0;
         self.sources.push(text.to_string());
         for line in text.lines() {
             let line = line.trim();
@@ -125,48 +131,41 @@ impl CrbDb {
             }
             let f: Vec<&str> = line.split(';').collect();
             if f.len() < 3 {
+                skipped += 1;
                 continue;
             }
             // Only block entries (Trusted == 0).
             if f[1].trim() != "0" {
                 continue;
             }
-            let subject_sha1 = hex20(f[2].trim());
-            let serial = f
-                .get(3)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-            if subject_sha1.is_none() && serial.is_none() {
-                continue; // nothing to match on
-            }
+            let serial = f.get(3).map_or("", |s| s.trim());
+            let serial_sha1 = hex20(serial);
+            let (Some(subject_sha1), true) = (
+                hex20(f[2].trim()),
+                serial.is_empty() || serial_sha1.is_some(),
+            ) else {
+                skipped += 1;
+                continue;
+            };
             self.blocked.push(CrbEntry {
                 name: f[0].trim().to_string(),
                 subject_sha1,
-                serial,
+                serial_sha1,
             });
         }
+        skipped
     }
 
     /// The block-list signature name if `cert` matches any block entry: its
     /// subject hash matches and, when the entry pins a serial, that matches too.
     pub fn blocked(&self, cert: &CertInfo) -> Option<&str> {
-        let cser = cert.serial_hex.trim_start_matches('0');
-        for e in &self.blocked {
-            if let Some(s) = e.subject_sha1 {
-                if s != cert.subject_sha1 {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-            if let Some(ref ser) = e.serial
-                && ser.trim_start_matches('0') != cser
-            {
-                continue;
-            }
-            return Some(&e.name);
-        }
-        None
+        self.blocked
+            .iter()
+            .find(|e| {
+                e.subject_sha1 == cert.subject_sha1
+                    && e.serial_sha1.is_none_or(|s| s == cert.serial_sha1)
+            })
+            .map(|e| e.name.as_str())
     }
 }
 
@@ -230,10 +229,7 @@ fn parse_certificate(cert_der: &[u8]) -> Option<CertInfo> {
         return None;
     }
 
-    let mut thumb = [0u8; 20];
-    thumb.copy_from_slice(&Sha1::digest(cert.full));
-    let mut subj = [0u8; 20];
-    subj.copy_from_slice(&Sha1::digest(subject.full));
+    let sha1 = |b: &[u8]| -> [u8; 20] { Sha1::digest(b).into() };
 
     Some(CertInfo {
         serial_hex: hex(serial.content),
@@ -241,8 +237,9 @@ fn parse_certificate(cert_der: &[u8]) -> Option<CertInfo> {
         issuer_cn: extract_cn(issuer.content),
         // Self-signed ⇔ issuer DN and subject DN are byte-identical.
         self_signed: issuer.full == subject.full,
-        sha1_thumbprint: thumb,
-        subject_sha1: subj,
+        sha1_thumbprint: sha1(cert.full),
+        subject_sha1: sha1(subject.full),
+        serial_sha1: sha1(serial.content),
     })
 }
 
@@ -628,13 +625,20 @@ mod tests {
         db.parse_into(&format!("Blocked.Signer;0;{subj};;;;;;;;stolen cert"));
         assert_eq!(db.blocked(&cert), Some("Blocked.Signer"));
 
-        // Subject + matching serial matches; a wrong serial does not.
+        // Subject + SHA-1 of the serial matches; another serial does not.
+        let serial = "48ab58f6be6875e3e58a85546b5b0b819d0d68bc";
         let mut db = CrbDb::default();
-        db.parse_into(&format!("Blocked.Serial;0;{subj};{}", cert.serial_hex));
+        db.parse_into(&format!("Blocked.Serial;0;{subj};{serial}"));
         assert_eq!(db.blocked(&cert), Some("Blocked.Serial"));
         let mut db = CrbDb::default();
-        db.parse_into(&format!("No.Match;0;{subj};deadbeef"));
+        db.parse_into(&format!("No.Match;0;{subj};{subj}"));
         assert_eq!(db.blocked(&cert), None);
+
+        // An entry whose digests cannot be read is counted, not loaded.
+        let mut db = CrbDb::default();
+        let bad = format!("Bad.Serial;0;{subj};deadbeef\nBad.Subject;0;x;\nshort\n");
+        assert_eq!(db.parse_into(&bad), 3);
+        assert!(db.is_empty());
 
         // A trusted (whitelist) entry is ignored; a different subject misses.
         let mut db = CrbDb::default();

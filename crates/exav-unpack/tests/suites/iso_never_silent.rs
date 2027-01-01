@@ -71,10 +71,8 @@ fn a_truncated_image_is_not_flagged_it_is_simply_short() {
 fn a_directory_extent_outside_the_image_is_not_flagged() {
     // Same reasoning: the directory block lies past the end of a truncated
     // image, so neither it nor the files it would name exist here.
-    let blob = iso(&[], 200);
-    let mut img = blob.clone();
-    let rd = 16 * SECTOR + 156;
-    img[rd + 2..rd + 6].copy_from_slice(&9999u32.to_le_bytes());
+    let mut img = iso(&[("SUB", 9999, 200)], 200);
+    img[18 * SECTOR + 25] = 0x02;
     let e = entries(&img);
     assert!(
         e.iter().all(|x| x.unsupported.is_none()),
@@ -82,6 +80,67 @@ fn a_directory_extent_outside_the_image_is_not_flagged() {
         e.iter()
             .map(|x| (&x.name, x.unsupported))
             .collect::<Vec<_>>()
+    );
+}
+
+/// The reasons a walk of `img` gives for what it did not read.
+fn unread(img: &[u8]) -> Vec<&'static str> {
+    let mut unsupported = Vec::new();
+    let mut b = Budget::new(Limits::default());
+    let _ = exav_unpack::walk(
+        Format::Iso,
+        &img,
+        &mut b,
+        &mut |m: &exav_unpack::MemberMeta, _: Option<exav_unpack::Member<'_>>, _: &mut Budget| {
+            unsupported.extend(m.unsupported);
+            None::<()>
+        },
+    );
+    unsupported
+}
+
+#[test]
+fn a_tree_that_cannot_be_read_is_said() {
+    let sound = iso(&[("A.TXT", 19, 4)], 200);
+    assert_eq!(unread(&sound), Vec::<&str>::new());
+    let rd = 16 * SECTOR + 156;
+    let root = |lba: u32, len: u32| {
+        let mut img = sound.clone();
+        img[rd + 2..rd + 6].copy_from_slice(&lba.to_le_bytes());
+        img[rd + 10..rd + 14].copy_from_slice(&len.to_le_bytes());
+        img
+    };
+    let mut no_tree = sound.clone();
+    no_tree[16 * SECTOR] = 3;
+    for (label, img) in [
+        ("root outside the image", root(9999, 200)),
+        ("root of no length", root(18, 0)),
+        ("root at nothing", root(0, 0)),
+        ("root of zeros", root(19, 200)),
+        ("no primary or supplementary descriptor", no_tree),
+        ("cut after the descriptors", sound[..18 * SECTOR].to_vec()),
+    ] {
+        let said = unread(&img);
+        assert!(
+            said.iter().any(|r| r.contains("directory tree")),
+            "{label}: {said:?}"
+        );
+    }
+    // A directory the buffer limit cuts short.
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = 40;
+    let mut b = Budget::new(limits);
+    let cut = exav_unpack::walk(
+        Format::Iso,
+        &sound.as_slice(),
+        &mut b,
+        &mut |_: &exav_unpack::MemberMeta, _: Option<exav_unpack::Member<'_>>, _: &mut Budget| {
+            None::<()>
+        },
+    );
+    assert!(
+        cut.is_err_and(|e| !e.is_corrupt() && e.reason.contains("buffer limit")),
+        "a directory over the limit"
     );
 }
 

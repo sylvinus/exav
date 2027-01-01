@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes the PDFs (and their image streams) on which this package's
-JPXDecode, JBIG2Decode and CCITTFaxDecode decoders are compared with pdf.js's
-own (e2e/pdf-decoders.spec.ts, ts/pdf/decoders.test.ts).
+"""Writes PDFs, and their image streams, of JPXDecode, JBIG2Decode and
+CCITTFaxDecode images: e2e/frame.spec.ts draws some, exav-render's tests read
+a stream, and scripts/fuzz-seeds.sh takes them all.
 
 The pictures are drawn here with Pillow; the encoders run as black boxes:
 opj_compress (OpenJPEG's, Debian's libopenjp2-tools), jbig2 (jbig2enc,
@@ -169,7 +169,7 @@ for mode, compression in [("g4", "g4"), ("g3-1d", "g3:1d"), ("g3-2d", "g3:2d"), 
 ImageOps.invert(page.convert("L")).convert("1").save(tmp("rle.tif"), compression="tiff_ccitt", tiffinfo={278: page.height})
 stream("rle.ccitt", strip(tmp("rle.tif")))
 
-# An sRGB ICC profile, for an ICCBased image: pdf.js converts it with qcms.
+# An sRGB ICC profile, for an ICCBased image.
 icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 # Without its creation time and profile ID (zero: not computed), so that
 # every run writes the same file.
@@ -217,7 +217,7 @@ cases = []
 
 
 def case(name, stream_name, d, decode, extra_objects=()):
-    """A PDF, and how pdf.js asks for its image (`decode`)."""
+    """A PDF, and what a decoder of its image is asked (`decode`)."""
     pdf(f"{name}.pdf", d, streams[stream_name], extra_objects)
     cases.append({"pdf": f"{name}.pdf", "stream": stream_name, **decode})
 
@@ -273,8 +273,7 @@ ccitt("ccitt-g3-2d", "g3-2d.ccitt", 1, eol=True)
 ccitt("ccitt-g3-fill", "g3-fill.ccitt", 0, eol=True, align=True)
 ccitt("ccitt-rle", "rle.ccitt", 0, align=True)
 
-# Not decoded by either decoder under test: an ICCBased image, to see pdf.js
-# load its ICC engine from the same directory.
+# An ICCBased image.
 rgb = photo("RGB").tobytes()
 pdf("icc.pdf", {"Width": W, "Height": H, "BitsPerComponent": 8, "ColorSpace": "[/ICCBased 6 0 R]", "Filter": "/FlateDecode"},
     zlib.compress(rgb), [("/N 3", icc)])

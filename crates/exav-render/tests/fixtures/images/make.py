@@ -4,7 +4,7 @@
 Each source picture is drawn here with Pillow and saved as PNG; the encoders
 are independent of the decoders under test and run as black boxes:
 opj_compress (OpenJPEG, Debian's libopenjp2-tools) in its default lossless
-mode (and its opj_decompress for one decode at half the size), jbig2 (jbig2enc, Debian's jbig2), and libtiff's tiffcp and Pillow for
+mode, jbig2 (jbig2enc, Debian's jbig2), and libtiff's tiffcp and Pillow for
 the CCITT strips (bilevel.<mode>, the strip of a one-strip TIFF). The
 random-access JBIG2 file is the sequential one with its segment headers
 moved before their data (T.88 Annex D.2), done below.
@@ -55,12 +55,10 @@ opj("rgb.png", "rgb-offset.j2k", "-d", "40,30")
 pattern("L", 29, 17).save(out("grey.png"))
 opj("grey.png", "grey.j2k")
 opj("grey.png", "grey-subsampled-tiles.j2k", "-s", "2,2", "-t", "16,16")
-# Tiles: a last column one sample wide, empty at half the size; and tiles
-# of 16, with OpenJPEG's decode at half the size.
+# Tiles: a last column one sample wide; and tiles of 16.
 pattern("RGB", 38, 23).save(out("rgb38.png"))
 opj("rgb38.png", "rgb38-narrow-tile.j2k", "-t", "37,23")
 opj("rgb38.png", "rgb38-tiles.j2k", "-t", "16,16")
-subprocess.run(["opj_decompress", "-r", "1", "-i", out("rgb38-tiles.j2k"), "-o", out("rgb38-tiles-r1.png")], check=True, capture_output=True)
 pattern("RGBA", 21, 13).save(out("rgba.png"))
 opj("rgba.png", "rgba.jp2")
 
@@ -143,7 +141,11 @@ os.remove(tmp)
 
 # A baseline JPEG of one picture twice (libjpeg's cjpeg, Debian's
 # libjpeg-turbo-progs): with its three components in one scan, and with a scan
-# for each. zune-jpeg 0.5.8 draws the second flat.
+# for each. zune-jpeg 0.5.8 draws the second flat. Then with 2x2 luma, in one
+# scan and in three (0.5.15 misplaces the blocks of the three); with luma
+# sampled below chroma (0.5.15 gives wrong colours); and with a horizontal
+# factor of 3 (0.5.19 refuses it). With 2x2 luma also progressive, with restart
+# markers, and arithmetic coded.
 ppm = out("jpeg-source.ppm")
 jpeg_source = Image.new("RGB", (48, 40))
 for y in range(40):
@@ -153,11 +155,45 @@ jpeg_source.save(ppm)
 scans = out("jpeg-scans.txt")
 with open(scans, "w") as f:
     f.write("0: 0 63 0 0;\n1: 0 63 0 0;\n2: 0 63 0 0;\n")
-sampling = ["-quality", "85", "-sample", "1x1,1x1,1x1"]
-subprocess.run(["cjpeg", *sampling, "-outfile", out("sequential-interleaved.jpg"), ppm], check=True)
-subprocess.run(["cjpeg", *sampling, "-scans", scans, "-outfile", out("sequential-non-interleaved.jpg"), ppm], check=True)
+for name, sample, order in [
+    ("sequential-interleaved", "1x1,1x1,1x1", []),
+    ("sequential-non-interleaved", "1x1,1x1,1x1", ["-scans", scans]),
+    ("luma-2x2-interleaved", "2x2,1x1,1x1", []),
+    ("luma-2x2-non-interleaved", "2x2,1x1,1x1", ["-scans", scans]),
+    ("luma-below-chroma", "1x1,2x2,2x2", []),
+    ("luma-3x1", "3x1,1x1,1x1", []),
+    ("luma-2x2-progressive", "2x2,1x1,1x1", ["-progressive"]),
+    ("luma-2x2-restart", "2x2,1x1,1x1", ["-restart", "2B"]),
+    ("arithmetic", "2x2,1x1,1x1", ["-arithmetic"]),
+    ("arithmetic-progressive", "2x2,1x1,1x1", ["-arithmetic", "-progressive"]),
+]:
+    subprocess.run(["cjpeg", "-quality", "85", "-sample", sample, *order, "-outfile", out(f"{name}.jpg"), ppm], check=True)
 os.remove(ppm)
 os.remove(scans)
+
+
+# A progressive JPEG of 2000 by 2000 grey pixels, long to decode for its size:
+# three scans that say next to nothing.
+def segment(marker, body):
+    return struct.pack(">BBH", 0xFF, marker, len(body) + 2) + body
+
+
+def scan(first, last, refines):
+    return segment(0xDA, bytes([1, 1, 0, first, last, refines])) + bytes(64)
+
+
+with open(out("progressive-2000.jpg"), "wb") as f:
+    f.write(
+        b"\xff\xd8"
+        + segment(0xDB, bytes([0]) + b"\1" * 64)
+        + segment(0xC2, struct.pack(">BHHBBBB", 8, 2000, 2000, 1, 1, 0x11, 0))
+        # One code in each table: no difference, and sixteen zeros.
+        + segment(0xC4, bytes([0x00, 1]) + bytes(15) + b"\x00")
+        + segment(0xC4, bytes([0x10, 1]) + bytes(15) + b"\xf0")
+        + scan(0, 0, 0)
+        + scan(1, 63, 0x10) * 2
+        + b"\xff\xd9"
+    )
 
 for name in os.listdir(WORK):
     shutil.copy(out(name), os.path.join(HERE, name))

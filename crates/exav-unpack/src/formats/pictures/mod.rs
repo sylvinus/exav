@@ -34,7 +34,7 @@ pub use tiff::{Dir, Header, Ifd, Val};
 pub enum Cost {
     /// A directory was read.
     Directory,
-    /// Bytes of headers were examined that are no picture's.
+    /// Bytes were examined: headers, or an image's data to find its end.
     Examined(u64),
 }
 

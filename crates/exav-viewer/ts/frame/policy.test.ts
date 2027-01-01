@@ -1,11 +1,6 @@
-import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { describe, expect, it } from "vitest";
 
-import { FRAME_CSP, frameCsp, frameHeaders, OFFICE_STYLE_HASH, policyMismatch, readPolicy } from "./policy.js";
+import { FRAME_CSP, frameCsp, frameHeaders, policyMismatch, readPolicy } from "./policy.js";
 
 /** The policy's directives, by name. */
 const directives = (csp: string) => new Map(csp.split(";").map((d) => d.trim().split(/\s+/)).map(([name, ...values]) => [name!, values]));
@@ -18,7 +13,7 @@ describe("the frame's policy", () => {
     expect(d.get("connect-src")).toEqual(["'self'"]);
     expect(d.get("worker-src")).toEqual(["blob:"]);
     expect(d.get("require-trusted-types-for")).toEqual(["'script'"]);
-    expect(d.get("trusted-types")).toEqual(["exav-worker", "default"]);
+    expect(d.get("trusted-types")).toEqual(["exav-worker"]);
     for (const name of ["base-uri", "form-action", "object-src", "frame-src"]) expect(d.get(name), name).toEqual(["'none'"]);
     // Nothing that would let a string become code, or a style be anything.
     expect(FRAME_CSP).not.toMatch(/'unsafe-eval'|'unsafe-inline'|\*|https?:/);
@@ -72,16 +67,7 @@ describe("the frame's policy", () => {
     for (const f of ["camera", "microphone", "geolocation", "payment", "usb", "clipboard-read"]) expect(h["Permissions-Policy"]).toContain(`${f}=()`);
   });
 
-  it("allows the spreadsheet engine's stylesheet by the hash of the installed engine's", () => {
-    const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "node_modules", "@silurus", "ooxml", "dist");
-    const hashes = fs
-      .readdirSync(dir)
-      .filter((f) => f.endsWith(".js"))
-      .flatMap((f) => {
-        const m = /"data-xlsx-viewer-styles",\s*\w+\s*=\s*("(?:[^"\\]|\\.)*")/.exec(fs.readFileSync(path.join(dir, f), "utf8"));
-        return m ? [`sha256-${createHash("sha256").update(JSON.parse(m[1]!)).digest("base64")}`] : [];
-      });
-    expect(hashes).toEqual([OFFICE_STYLE_HASH]);
-    expect(directives(FRAME_CSP).get("style-src")).toEqual(["'self'", `'${OFFICE_STYLE_HASH}'`]);
+  it("allows no stylesheet but its own", () => {
+    expect(directives(FRAME_CSP).get("style-src")).toEqual(["'self'"]);
   });
 });

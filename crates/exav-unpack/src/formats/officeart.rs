@@ -544,7 +544,7 @@ pub fn dib_to_bmp(dib: &[u8]) -> Vec<u8> {
 }
 
 /// Records written for tests.
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 pub mod build {
     pub fn rec(ver: u8, inst: u16, typ: u16, body: &[u8]) -> Vec<u8> {
         let mut v = Vec::with_capacity(body.len() + 8);

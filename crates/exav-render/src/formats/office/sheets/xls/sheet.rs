@@ -71,6 +71,9 @@ pub(crate) fn rk(v: u32) -> f64 {
     if v & 1 != 0 { x / 100.0 } else { x }
 }
 
+/// What [`Budget::push`] says of a list of comments.
+const NOTES: &str = "comments of a sheet";
+
 /// Reads the sheet; returns whether it has filter buttons (AUTOFILTERINFO),
 /// which the _FilterDatabase name alone does not draw.
 pub(crate) fn read_sheet(
@@ -112,7 +115,7 @@ pub(crate) fn read_sheet(
                 };
                 let rgce = c.bytes(cce).to_vec();
                 let extra = r.data[c.p.min(r.data.len())..].to_vec();
-                if shared.len() < 1 << 20 {
+                if budget.item(shared.len(), "shared formulas") {
                     shared.insert(
                         (r1, c1),
                         Shared {
@@ -506,15 +509,16 @@ pub(crate) fn read_sheet(
                 let x = c.u16();
                 let flags = c.u16();
                 let st = g.style_id(wb, x);
-                if first <= MAX_COL && sheet.cols.len() < 1 << 16 {
-                    sheet.cols.push(ColInfo {
+                if first <= MAX_COL {
+                    let col = ColInfo {
                         first,
                         last: last.clamp(first, MAX_COL),
                         width: Some(f64::from(w) / 256.0),
                         hidden: flags & 1 != 0,
                         style: Some(st).filter(|&s| s != 0),
                         outline: ((flags >> 8) & 7) as u8,
-                    });
+                    };
+                    budget.push(&mut sheet.cols, col, "column widths")?;
                 }
             }
             0x0024 => {
@@ -579,9 +583,9 @@ pub(crate) fn read_sheet(
                     if c.short {
                         break;
                     }
-                    if r2 >= r1 && c2 >= c1 && (r2 > r1 || c2 > c1) && sheet.merges.len() < 1 << 20
-                    {
-                        sheet.merges.push(Range { r1, c1, r2, c2 });
+                    if r2 >= r1 && c2 >= c1 && (r2 > r1 || c2 > c1) {
+                        let m = Range { r1, c1, r2, c2 };
+                        budget.push(&mut sheet.merges, m, "merged cells")?;
                     }
                 }
             }
@@ -650,8 +654,9 @@ pub(crate) fn read_sheet(
             0x009D => has_autofilter = true,
             0x01B8 => {
                 if let Some(h) = read_hlink(&r.data)
-                    && sheet.hyperlinks.len() < 1 << 16
+                    && budget.item(sheet.hyperlinks.len(), "links of a sheet")
                 {
+                    budget.alloc(size_of_val(&h) as u64)?;
                     link_at.insert(Key::new((h.range.r1, h.range.c1)), sheet.hyperlinks.len());
                     sheet.hyperlinks.push(h);
                 }
@@ -675,9 +680,10 @@ pub(crate) fn read_sheet(
                 drawing.extend_from_slice(&r.data);
             }
             0x005D => {
-                if objs.len() >= 1 << 16 {
+                if !budget.item(objs.len(), "drawings of a sheet") {
                     continue;
                 }
+                budget.alloc(size_of::<Obj>() as u64)?;
                 if ver >= 8 {
                     // The first subrecord, ftCmo, has the type and id.
                     c.skip(4);
@@ -721,23 +727,21 @@ pub(crate) fn read_sheet(
                     let flags = c.u16();
                     let id = c.u16();
                     let author = g.book.string(&mut c, 2);
-                    if notes.len() < 1 << 16 {
-                        notes.push((row, col, Some(id), author, flags & 2 != 0));
-                    }
+                    let note = (row, col, Some(id), author, flags & 2 != 0);
+                    budget.push(&mut notes, note, NOTES)?;
                 } else {
                     let n = c.u16() as usize;
                     let text = crate::formats::office::common::codepage::decode(
                         c.bytes(n.min(2048)),
                         g.book.codepage,
                     );
+                    budget.alloc(text.len() as u64)?;
                     if row == 0xFFFF {
-                        if let Some(last) = notes.last_mut()
-                            && last.3.len() < 1 << 20
-                        {
+                        if let Some(last) = notes.last_mut() {
                             last.3.push_str(&text);
                         }
-                    } else if notes.len() < 1 << 16 {
-                        notes.push((row, col, None, text, false));
+                    } else {
+                        budget.push(&mut notes, (row, col, None, text, false), NOTES)?;
                     }
                 }
             }
@@ -752,10 +756,8 @@ pub(crate) fn read_sheet(
             }
             0x01BE => {
                 let ctx = g.book.ctx(&ext5);
-                if let Some(v) = cf::validation(&ctx, &r.data, &r.breaks)
-                    && sheet.validations.len() < 1 << 16
-                {
-                    sheet.validations.push(v);
+                if let Some(v) = cf::validation(&ctx, &r.data, &r.breaks) {
+                    budget.push(&mut sheet.validations, v, "data validations")?;
                 }
             }
             _ => {}
@@ -801,15 +803,15 @@ pub(crate) fn read_sheet(
     let shapes = if drawing.is_empty() {
         vec![]
     } else {
-        escher::shapes(&drawing)
+        escher::shapes(&drawing, budget)?
     };
-    escher::place(g, wb, sheet, budget, &shapes, &objs, recs)?;
+    escher::place(g, sheet, budget, &shapes, &objs, recs)?;
     for o in &objs {
         // BIFF5 charts, anchored by their OBJ record.
         if ver < 8
             && o.kind == 5
             && let (Some((a, b)), Some(anchor)) = (o.chart, o.anchor)
-            && let Some(ch) = chart::read_chart(g, &recs[a..b], Some(anchor), wb)
+            && let Some(ch) = chart::read_chart(g, &recs[a..b], Some(anchor), budget)?
         {
             sheet.charts.push(ch);
         }

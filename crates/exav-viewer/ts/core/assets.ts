@@ -6,9 +6,7 @@
  */
 export interface AssetManifest {
   /** Directories, relative to `assetBase`, ending in "/". */
-  dirs: {
-    pdfjs?: string;
-  };
+  dirs: Record<string, string>;
   /** Single files, relative to `assetBase`, by name. */
   files: Record<string, string>;
   /**

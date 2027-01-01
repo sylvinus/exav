@@ -43,7 +43,7 @@ use crate::byte_source::{ByteSource, CHUNK};
 use crate::engine::WholeLimits;
 use crate::grams::Sweeper;
 use crate::hashes::Digests;
-use crate::stream_regex::Begin;
+use crate::stream_regex::{Begin, STARTS_KEPT, join_pairs};
 use crate::yara::atoms::PatternGate;
 use crate::yara::matcher::{Found, RegexTap, StreamRegexes, WindowedTap};
 use crate::yara::modules::ranges::{Whole, WholeUse};
@@ -52,6 +52,10 @@ use crate::yara::scanner::Rules;
 /// Bytes of the object searched together for the patterns that an atom found
 /// in or near them names. Small in tests, so that hits fall near the edges.
 const SEG: usize = if cfg!(test) { 64 } else { 4096 };
+
+/// Most bytes swept before the followers are told where the atoms are and take
+/// them: what bounds the stretches held for one pattern.
+const PIECE: usize = 64 << 10;
 
 /// The patterns that wait for a read of what passed get it once the bytes fed
 /// are this many times what they were at the last such read, so that the
@@ -65,11 +69,16 @@ pub(crate) struct FeedPlan {
     /// Per partition and atom, the most bytes from the start of a match of
     /// one of those patterns to the atom in it.
     span: [Vec<usize>; 2],
+    /// Per partition and atom, the regexp and hex patterns behind it, whose
+    /// followers are told where it occurs.
+    hinted: [Vec<Vec<usize>>; 2],
     /// The patterns with no atom, which are searched all over.
     ungated_windowed: Vec<usize>,
     ungated_regex: Vec<usize>,
     /// Whether any atom has a literal or base64 pattern behind it.
     any_windowed: bool,
+    /// Whether any atom has a regexp or hex pattern behind it.
+    any_hinted: bool,
 }
 
 impl FeedPlan {
@@ -77,6 +86,7 @@ impl FeedPlan {
         let gate = &rules.gate;
         let by_atom = |part: usize| vec![Vec::new(); gate.atoms(part)];
         let mut windowed = [by_atom(0), by_atom(1)];
+        let mut hinted = [by_atom(0), by_atom(1)];
         let mut span = [vec![0; gate.atoms(0)], vec![0; gate.atoms(1)]];
         for part in 0..2 {
             for value in 0..gate.atoms(part) {
@@ -85,6 +95,8 @@ impl FeedPlan {
                     if p.windowed() {
                         windowed[part][value].push(pid);
                         span[part][value] = span[part][value].max(p.hit_span());
+                    } else {
+                        hinted[part][value].push(pid);
                     }
                 }
             }
@@ -100,6 +112,8 @@ impl FeedPlan {
         }
         FeedPlan {
             any_windowed: windowed.iter().flatten().any(|v| !v.is_empty()),
+            any_hinted: hinted.iter().flatten().any(|v| !v.is_empty()),
+            hinted,
             windowed,
             span,
             ungated_windowed,
@@ -152,7 +166,17 @@ struct Hits<'a> {
     long: Vec<Stretch>,
     /// The patterns slated since last asked, with where their first atom was.
     slated: Vec<(usize, usize)>,
+    /// Per regexp or hex pattern, whether its follower still wants to be told
+    /// where its atoms are.
+    wants: Vec<bool>,
+    /// Per such pattern, the stretches its atoms were found in since last
+    /// asked, and the patterns that have any.
+    spans: Vec<Vec<(usize, usize)>>,
+    spanned: Vec<usize>,
 }
+
+/// Atoms this close are told to a follower as one stretch.
+const JOINED: usize = 64;
 
 /// Segments `lo..=hi` that the atom `value` of partition `part` names, left
 /// to search from `lo`.
@@ -179,6 +203,32 @@ impl Hits<'_> {
                     self.run[pid] = true;
                     self.unslated -= 1;
                     self.slated.push((pid, start));
+                }
+            }
+        }
+        let last = start + count.max(1) - 1;
+        for &pid in &self.plan.hinted[part][v] {
+            if !self.wants[pid] {
+                continue;
+            }
+            let spans = &mut self.spans[pid];
+            match spans.last_mut() {
+                // Atoms come a few bytes out of order.
+                Some((a, b))
+                    if start <= b.saturating_add(JOINED) && last.saturating_add(JOINED) >= *a =>
+                {
+                    (*a, *b) = ((*a).min(start), (*b).max(last));
+                }
+                Some(_) => {
+                    if spans.len() == STARTS_KEPT {
+                        let left = join_pairs(spans);
+                        spans.truncate(left);
+                    }
+                    spans.push((start, last));
+                }
+                None => {
+                    self.spanned.push(pid);
+                    spans.push((start, last));
                 }
             }
         }
@@ -274,6 +324,7 @@ impl<'a> YaraFeed<'a> {
         for &pid in &plan.ungated_windowed {
             lits[pid] = Some(WindowedTap::new(rules.anchored[pid]));
         }
+        let wants = vec![true; n];
         Some(YaraFeed {
             rules,
             plan,
@@ -292,6 +343,9 @@ impl<'a> YaraFeed<'a> {
                 dirty: BTreeMap::new(),
                 long: Vec::new(),
                 slated: Vec::new(),
+                wants,
+                spans: vec![Vec::new(); n],
+                spanned: Vec::new(),
             },
             end: 0,
             searched: 0,
@@ -309,12 +363,18 @@ impl<'a> YaraFeed<'a> {
 
     /// The bytes `at..at + w.len()` of the object, following those fed before.
     pub(crate) fn feed(&mut self, at: usize, w: &[u8]) {
+        for (i, piece) in w.chunks(PIECE).enumerate() {
+            self.feed_piece(at + i * PIECE, piece);
+        }
+    }
+
+    fn feed_piece(&mut self, at: usize, w: &[u8]) {
         debug_assert_eq!(at, self.end, "the bytes come in order");
         self.begin();
         self.end = at + w.len();
         let rules = self.rules;
         // Atoms first: they slate patterns, and name the stretches to search.
-        if (self.hits.unslated > 0 || self.plan.any_windowed)
+        if (self.hits.unslated > 0 || self.plan.any_windowed || self.plan.any_hinted)
             && let Some(sweeper) = &mut self.sweeper
         {
             let hits = &mut self.hits;
@@ -334,6 +394,7 @@ impl<'a> YaraFeed<'a> {
             self.catch_up(at);
             self.caught_up = at;
         }
+        self.tell_followers();
         self.feed_regexes(at, w);
         self.search_ungated(self.end);
         self.close(false);
@@ -416,6 +477,32 @@ impl<'a> YaraFeed<'a> {
         match hit {
             Some(_) if RegexTap::from_start(regexes) => self.waiting.push(spec),
             _ => self.follow(spec),
+        }
+        // Only a follower made at its first atom hears of them all.
+        match &mut self.rxs[pid] {
+            Some(tap) if hit.is_some() => tap.expect_hints(),
+            _ => self.hits.wants[pid] = false,
+        }
+    }
+
+    /// Tell the followers where their atoms were found, and how far they were
+    /// looked for.
+    fn tell_followers(&mut self) {
+        for pid in self.hits.spanned.drain(..) {
+            let spans = &mut self.hits.spans[pid];
+            match &mut self.rxs[pid] {
+                Some(tap) => spans.drain(..).for_each(|(a, b)| tap.hint(a, b)),
+                None => {
+                    spans.clear();
+                    self.hits.wants[pid] = false;
+                }
+            }
+        }
+        let whole = self.end == self.len;
+        for &pid in &self.active {
+            if let Some(tap) = self.rxs[pid].as_mut() {
+                tap.known_to(self.end, whole);
+            }
         }
     }
 
@@ -752,6 +839,60 @@ mod tests {
         }
         // Some gated patterns were slated and some were not.
         assert!(slated[0] > 50 && slated[1] > 50, "{slated:?}");
+    }
+
+    /// A pattern that begins with no literal is followed only around where its
+    /// atoms are, and finds what a search of the whole object finds.
+    #[test]
+    fn a_follower_told_where_its_atoms_are_finds_every_match() {
+        let rules = rules(
+            r#"
+            rule a { strings: $a = { ?? ?? 61 62 63 64 } $b = { ?? [1-4] 77 78 79 7a 30 31 }
+                     $c = /[0-9]{2,6}qrstuv/ $d = /[A-Z].{0,40}mnopq[0-9]/ condition: any of them }
+            "#,
+        );
+        let mut state = 0x7a7a_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let planted: [&[u8]; 6] = [
+            b"abcd",
+            b"wxyz01",
+            b"123qrstuv",
+            b"Kxxxmnopq7",
+            b"xxabcd",
+            b"mnopq",
+        ];
+        crate::stream_regex::HINT_SKIPPED.with(|n| n.set(0));
+        let mut matched = 0;
+        for _ in 0..60 {
+            let mut hay = Vec::new();
+            for _ in 0..1 + next(20) {
+                hay.extend((0..next(900)).map(|_| b"0123ABq wxm"[next(11)]));
+                hay.extend_from_slice(planted[next(planted.len())]);
+            }
+            let cache = BlockCache::with_sizes(Cursor::new(hay.clone()), 64, 1024).unwrap();
+            for piece in [7, 100, 1000, 100_000] {
+                let mut feed = rules.feed(&cache, &WholeLimits::NONE).expect("patterns");
+                for (i, w) in <[u8]>::chunks(&hay, piece).enumerate() {
+                    feed.feed(i * piece, w);
+                }
+                let pass = feed.finish().expect("all of the object was fed");
+                for (pid, p) in rules.patterns.iter().enumerate() {
+                    let data = &hay.as_slice();
+                    let want = p.find_all(data, &|| None, 0, usize::MAX, None).matches;
+                    let got = pass.found[pid].as_ref().map(|f| f.matches.clone());
+                    assert_eq!(got.unwrap_or_default(), want, "{pid}, {piece}, {hay:?}");
+                    matched += want.len();
+                }
+            }
+        }
+        assert!(matched > 100, "{matched}");
+        let skipped = crate::stream_regex::HINT_SKIPPED.with(std::cell::Cell::get);
+        assert!(skipped > 100_000, "{skipped}");
     }
 
     /// A source that counts the reads of one byte.

@@ -9,7 +9,13 @@ export interface DecodeResult {
   width: number;
   height: number;
   rgba: ArrayBuffer;
+  /** A camera RAW file shown by a preview far smaller than the photo. */
+  smallPreview: boolean;
+  /** A camera RAW file developed without a mandatory lens or sensor correction. */
+  uncorrected: boolean;
 }
+
+export const decodeWorker = (): Worker => new Worker(new URL("./decode.worker.js", import.meta.url), { type: "module" });
 
 /**
  * Decodes with exav-render in a worker of its own for this one image,
@@ -18,9 +24,7 @@ export interface DecodeResult {
  * page. `signal` (the session's) stops it at once.
  */
 export async function decodeInWorker(bytes: ArrayBuffer, maxBytes: number, signal?: AbortSignal): Promise<DecodeResult> {
-  const host: WorkerHost<DecodeRequest, DecodeResult> = createWorkerHost(
-    () => new Worker(new URL("./decode.worker.js", import.meta.url), { type: "module" }),
-  );
+  const host: WorkerHost<DecodeRequest, DecodeResult> = createWorkerHost(decodeWorker);
   const stop = () => host.destroy();
   signal?.addEventListener("abort", stop, { once: true });
   try {

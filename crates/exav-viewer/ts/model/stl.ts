@@ -1,5 +1,6 @@
 import type * as THREE from "three";
 
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { Renderer } from "../core/types.js";
 import {
@@ -23,20 +24,29 @@ import type { ModelOptions } from "./index.js";
 import { batchMaterial, createTextures, decodeImages } from "./materials.js";
 import { cloudMesh, pointSize } from "./points.js";
 import { createScene } from "./scene.js";
+import { loadThree } from "./three.js";
 
 /**
- * A mid grey rather than white: the ground behind is pale, and a white part
+ * A blue grey rather than white: the ground behind is pale, and a white part
  * on it is a silhouette with no faces.
  */
-const SURFACE = 0x8c97a8;
+const SURFACE = 0xbfc9d7;
+
+/** The kinds drawn here: IFC and STEP have parts to list, and a renderer of their own. */
+type MeshKind = Exclude<ModelKind, "ifc" | "step">;
 
 /** STL and 3MF (its specification) are Z up. OBJ and PLY say nothing, and what three.js and Blender write is Y up; glTF is Y up. */
-const Z_UP: Record<Exclude<ModelKind, "ifc">, boolean> = { stl: true, obj: false, ply: false, gltf: false, "3mf": true };
+const Z_UP: Record<MeshKind, boolean> = { stl: true, obj: false, ply: false, gltf: false, "3mf": true };
 
-const KIND_NAMES: Record<Exclude<ModelKind, "ifc">, string> = { stl: "STL", obj: "OBJ", ply: "PLY", gltf: "glTF", "3mf": "3MF" };
+const KIND_NAMES: Record<MeshKind, string> = { stl: "STL", obj: "OBJ", ply: "PLY", gltf: "glTF", "3mf": "3MF" };
+
+const loadRoom = () => import("three/examples/jsm/environments/RoomEnvironment.js");
+
+/** What a model whose meshes `worker` makes fetches. */
+export const prefetchWith = (worker: () => Worker) => fetchNeeds({ workers: [worker], chunks: [loadThree, loadRoom] });
 
 /** The renderer of `kind`, its meshes made in the worker `worker` starts (`modelWorker`, or `threemfWorker` for a 3MF). */
-export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worker): Renderer<ModelOptions> => ({
+export const rendererFor = (kind: MeshKind, worker: () => Worker): Renderer<ModelOptions> => ({
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
     const engine = createModelEngine(worker);
@@ -50,12 +60,7 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
     ctx.signal.addEventListener("abort", dispose, { once: true });
 
     try {
-      const [three, { OrbitControls }, { RoomEnvironment }, source] = await Promise.all([
-        import("three"),
-        import("three/examples/jsm/controls/OrbitControls.js"),
-        import("three/examples/jsm/environments/RoomEnvironment.js"),
-        ctx.source.bytes(),
-      ]);
+      const [[three, { OrbitControls }], { RoomEnvironment }, source] = await Promise.all([loadThree(), loadRoom(), ctx.source.bytes()]);
       if (disposed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
       ctx.status({ phase: "loading", step: "read" });
       const bytes = source.slice();
@@ -211,7 +216,7 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
         Controls: OrbitControls,
         root,
         file: { name: ctx.file.name, kind: KIND_NAMES[kind] },
-        renderer: { alpha: true, shadows: true, toneMapping: three.ACESFilmicToneMapping, exposure: 0.95 },
+        renderer: { alpha: true, shadows: true, toneMapping: three.NeutralToneMapping, exposure: 1 },
         camera: {
           near: span / 100,
           far: span * 100,
@@ -239,10 +244,10 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
         pmrem.dispose();
       });
       scene.environment = environment.texture;
-      scene.environmentIntensity = 0.75;
+      scene.environmentIntensity = 0.5;
 
       // One directional light, for the shadow that says where the part sits.
-      const sun = new three.DirectionalLight(0xffffff, 1.6);
+      const sun = new three.DirectionalLight(0xffffff, 1.2);
       sun.position.set(span * 0.8, span * 1.6, span);
       sun.castShadow = true;
       sun.shadow.mapSize.set(2048, 2048);

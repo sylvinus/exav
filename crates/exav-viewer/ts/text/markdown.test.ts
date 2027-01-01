@@ -127,6 +127,15 @@ describe("links", () => {
     for (const c of [0x61c, 0x200e, 0x200f]) expect(safeTarget(`https://example.com/a${String.fromCharCode(c)}b`), c.toString(16)).toBeNull();
   });
 
+  it("percent-encodes a backslash and brackets after the host, as CommonMark does", () => {
+    expect(safeTarget("https://example.com/\\[\\")).toBe("https://example.com/%5C%5B%5C");
+    expect(safeTarget("https://example.com?find=\\*")).toBe("https://example.com/?find=%5C*");
+    expect(safeTarget("https://example.com/?search=][ref]")).toBe("https://example.com/?search=%5D%5Bref%5D");
+    // The host is left as the browser reads it.
+    expect(safeTarget("https://[::1]/a")).toBe("https://[::1]/a");
+    expect(safeTarget("https://example.com\\a")).toBe("https://example.com/a");
+  });
+
   it("uses the browser's own reading of the address, so a lookalike host is shown as it really is", () => {
     expect(safeTarget("https://EXAMPLE.com:443/a")).toBe("https://example.com/a");
     expect(safeTarget(`https://${String.fromCharCode(0x430)}pple.com/`)).toBe("https://xn--pple-43d.com/");

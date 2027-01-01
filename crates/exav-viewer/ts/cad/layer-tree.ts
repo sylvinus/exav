@@ -138,7 +138,7 @@ function buildLevel(
  *
  * Without this the ungroupable names all share one bucket and land in a single
  * block at the top, which buries the structured layers a user is looking for.
- * `numeric` keeps `15_TX_100` after `15_TX_020` rather than before it.
+ * `numeric` keeps `15_TX_100` after `15_TX_20` rather than before it.
  */
 function sortNodes(nodes: LayerTreeNode[]): LayerTreeNode[] {
   const cmp = (a: string, b: string) =>

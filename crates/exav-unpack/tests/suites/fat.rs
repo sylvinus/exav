@@ -147,6 +147,18 @@ fn a_corrupt_filesystem_is_reported_not_shrugged_off() {
     );
 }
 
+/// FAT12 and FAT16 count their root directory's entries in the boot sector: a
+/// count of none is a volume that cannot be read, not an empty one.
+#[test]
+fn a_root_directory_of_no_entries_is_reported() {
+    let mut img = fixture();
+    assert_ne!(img[22..24], [0, 0], "a FAT12 or FAT16 volume");
+    img[17..19].fill(0);
+    let (e, end) = walked(&img);
+    assert!(e.is_empty());
+    assert!(end.unwrap_err().is_corrupt());
+}
+
 /// The fixture with the first cluster of the root directory's entry `name`
 /// (8.3, padded to 11 bytes) set to `cluster`.
 fn with_first_cluster(name: &[u8; 11], cluster: u16) -> Vec<u8> {

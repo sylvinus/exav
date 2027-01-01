@@ -15,7 +15,7 @@ fn storage(stg: &Rec, budget: &mut Budget) -> Result<Vec<u8>> {
         let body = stg.data.get(4..).unwrap_or_default();
         let mut out = Vec::new();
         let mut z = flate2::read::ZlibDecoder::new(body);
-        let n = exav_unpack::source::read_capped(&mut z, &mut out, max + 1);
+        let n = exav_unpack::source::read_capped(&mut z, &mut out, max.saturating_add(1));
         if n.is_err() {
             return Ok(vec![]);
         }

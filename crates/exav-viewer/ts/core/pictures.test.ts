@@ -199,6 +199,7 @@ describe("options that cross a message", () => {
   it("keep the known fields and drop the rest", () => {
     expect(checkRasterOptions({ longEdge: 5, extra: 1, signal: {} })).toEqual({ longEdge: 5 });
     expect(checkRasterOptions({})).toEqual({});
+    expect([checkRasterOptions({ use: "print" }), checkRasterOptions({ use: "paper" })]).toEqual([{ use: "print" }, null]);
     expect(checkRasterOptions({ region: { x: 1, y: 2, width: 3, height: 4, z: 5 } })).toEqual({ region: { x: 1, y: 2, width: 3, height: 4 } });
   });
 

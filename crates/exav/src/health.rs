@@ -1,11 +1,11 @@
 //! Health listeners (`--listen-health`): an address that answers "are you
 //! there?" and nothing else, in the protocol of its scheme.
 //!
-//! Why a listener of its own. The clamd pool's workers take one job at a time
-//! and accept from the kernel's backlog, so a `PING` sent while every worker is
-//! in a long scan waits for one to finish, and a container health check that
-//! times out restarts a daemon that is only busy. Nothing here scans, loads a
-//! database or waits for a worker, so it answers however the rest is doing:
+//! Why a listener of its own. A scan listener holds no more than its
+//! `?max-connections=`, so a `PING` sent to a full one waits for a place, and a
+//! container health check that times out restarts a daemon that is only busy.
+//! Nothing here scans, loads a database or waits for a worker, so it answers
+//! however the rest is doing:
 //!
 //! * `clamd://…` answers `PING` with `PONG`, `VERSION` with the version line
 //!   and `STATS` with the pool's totals (the counters are shared by the
@@ -13,9 +13,10 @@
 //!   listener.
 //! * `icap://…` answers `OPTIONS`, and `405` to a method that would adapt
 //!   anything.
-//! * `http://…` answers `GET /healthz` with `ok` and `GET /metrics` with the
-//!   counters `STATS` reports, in the Prometheus text format; anything else gets
-//!   `404` or `405`.
+//! * `http://…` answers `GET /healthz` with `ok`, `GET /readyz` with `ok`, or
+//!   `503` once the daemon is stopping, and `GET /metrics` with the counters
+//!   `STATS` reports, in the Prometheus text format; anything else gets `404`
+//!   or `405`.
 //!
 //! Under the pool the listeners are served by one child of their own, forked,
 //! reaped and re-forked with the workers; in the thread model by threads. Each
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon;
 use crate::endpoint::{Addr, Endpoint, Proto};
+use crate::http_request::{HeadError, read_head};
 
 /// Connections served at once unless the address says (`?max-connections=`).
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -40,7 +42,7 @@ pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// address says (`?idle-secs=`).
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The longest an ICAP or HTTP request head is read.
+/// The longest an ICAP request head is read.
 const HEAD_MAX: u64 = 8192;
 
 /// What `OPTIONS` is answered with: the one method, and no body.
@@ -187,10 +189,19 @@ fn serve(l: &Listener, version: &Version, retire: Option<i32>) {
                 }
                 let (live, version, proto) = (Arc::clone(&live), Arc::clone(version), l.proto);
                 let within = l.within;
-                std::thread::spawn(move || {
-                    let _slot = Slot(live);
+                // Given back by the drop of the closure if the thread cannot be
+                // made, which closes the connection.
+                let slot = Slot(live);
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    let _slot = slot;
                     handle(proto, r, w, version.as_ref(), within);
                 });
+                if let Err(e) = spawned {
+                    eprintln!(
+                        "exav: health: no thread for a new connection on {}, dropping it: {e}",
+                        l.name
+                    );
+                }
             }
             Err(e)
                 if matches!(
@@ -215,12 +226,13 @@ fn serve(l: &Listener, version: &Version, retire: Option<i32>) {
 /// time cannot hold the connection.
 struct Deadline<R> {
     inner: R,
-    end: Instant,
+    /// `None` for a time past the range of a clock, which is no limit.
+    end: Option<Instant>,
 }
 
 impl<R: Read> Read for Deadline<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if Instant::now() >= self.end {
+        if self.end.is_some_and(|end| Instant::now() >= end) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the client took too long",
@@ -240,7 +252,7 @@ fn handle(
 ) {
     let r = Box::new(Deadline {
         inner: r,
-        end: Instant::now() + within,
+        end: Instant::now().checked_add(within),
     });
     match proto {
         Proto::Clamd => clamd(r, &mut w, version),
@@ -249,52 +261,43 @@ fn handle(
     }
 }
 
-/// `GET /healthz` and `GET /metrics` (`HEAD` too), and a refusal of everything
-/// else. The request head is read, so a client that sent it whole is not reset
+/// `GET /healthz`, `/readyz` and `/metrics` (`HEAD` too), and a refusal of
+/// everything else. The request head is read, so a client that sent it whole is not reset
 /// on the reply, and the connection is closed after one answer.
 fn http(r: Box<dyn Read + Send>, w: &mut dyn Write) {
-    let mut r = BufReader::new(r.take(HEAD_MAX));
-    let mut line = String::new();
-    if r.read_line(&mut line).unwrap_or(0) == 0 {
-        return;
-    }
-    loop {
-        let mut header = String::new();
-        match r.read_line(&mut header) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if header.trim().is_empty() => break,
-            Ok(_) => {}
+    let reply = match read_head(&mut BufReader::new(r)) {
+        Ok(head) => http_reply(&head.method, &head.target, &|| {
+            crate::metrics::prometheus(daemon::daemon_max_workers() as u64)
+        }),
+        Err(HeadError::Empty | HeadError::Io(_)) => return,
+        Err(HeadError::Bad(_)) => {
+            http_response("400 Bad Request", "", "text/plain", "bad request\n", false)
         }
-    }
-    let reply = http_reply(&line, &|| {
-        crate::metrics::prometheus(daemon::daemon_max_workers() as u64)
-    });
-    let _ = w.write_all(&reply);
-    let _ = w.flush();
-}
-
-/// The answer to the request line `line`; `metrics` renders the body of
-/// `/metrics`.
-fn http_reply(line: &str, metrics: &dyn Fn() -> String) -> Vec<u8> {
-    let mut parts = line.split_whitespace();
-    let (Some(method), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return http_response("400 Bad Request", "", "text/plain", "bad request\n", false);
-    };
-    if !version.starts_with("HTTP/1.") {
-        return http_response(
+        Err(HeadError::Version) => http_response(
             "505 HTTP Version Not Supported",
             "",
             "text/plain",
             "HTTP/1.x only\n",
             false,
-        );
-    }
+        ),
+    };
+    let _ = w.write_all(&reply);
+    let _ = w.flush();
+}
+
+/// The answer to `method` of `target`; `metrics` renders the body of
+/// `/metrics`.
+fn http_reply(method: &str, target: &str, metrics: &dyn Fn() -> String) -> Vec<u8> {
     let head_only = method == "HEAD";
     let path = target.split('?').next().unwrap_or(target);
+    let mut status = "200 OK";
     let (kind, body) = match path {
         "/healthz" => ("text/plain; charset=utf-8", "ok\n".to_string()),
+        "/readyz" if daemon::stopping() => {
+            status = "503 Service Unavailable";
+            ("text/plain; charset=utf-8", "stopping\n".to_string())
+        }
+        "/readyz" => ("text/plain; charset=utf-8", "ok\n".to_string()),
         "/metrics" => ("text/plain; version=0.0.4; charset=utf-8", metrics()),
         _ => return http_response("404 Not Found", "", "text/plain", "not found\n", head_only),
     };
@@ -307,7 +310,7 @@ fn http_reply(line: &str, metrics: &dyn Fn() -> String) -> Vec<u8> {
             false,
         );
     }
-    http_response("200 OK", "", kind, &body, head_only)
+    http_response(status, "", kind, &body, head_only)
 }
 
 /// A response: the head with its length, and the body unless `head_only`.
@@ -448,6 +451,20 @@ mod tests {
             DEFAULT_CLIENT_TIMEOUT,
         );
         String::from_utf8_lossy(&out.lock().unwrap()).into_owned()
+    }
+
+    /// `?idle-secs=` takes any number of seconds.
+    #[test]
+    fn a_client_time_past_the_clock_is_no_limit() {
+        for proto in [Proto::Clamd, Proto::Icap, Proto::Http] {
+            handle(
+                proto,
+                Box::new(Cursor::new(b"nPING\n".to_vec())),
+                Box::new(io::sink()),
+                &String::new,
+                Duration::from_secs(u64::MAX),
+            );
+        }
     }
 
     #[test]

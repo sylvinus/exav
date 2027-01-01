@@ -9,14 +9,14 @@
 //! * the bytes are a valid instruction this decoder does not implement.
 //!
 //! Nothing here can distinguish them, so a caller that treats `None` as
-//! "illegal instruction" would fabricate a CPU fault for code a real processor
-//! runs. The emulator's rule is the safe one: `None` is *unsupported*, reported
-//! and never delivered to the program being emulated as an exception.
+//! "illegal instruction" fabricates a CPU fault wherever this decoder has a
+//! gap. `exav-pe-emu` does treat it so, on the ground that the scope below is
+//! all of 32-bit mode.
 //!
 //! # Scope
 //!
 //! 32-bit protected mode: no REX, no RIP-relative addressing, no 64-bit forms.
-//! Everything else (the integer and control-flow instruction set, port I/O,
+//! Everything else: the integer and control-flow instruction set, port I/O,
 //! far transfers and segment-register loads, both address sizes, the whole x87
 //! escape map, the system-instruction space, SSE/MMX with the `0F 38` and
 //! `0F 3A` escapes, 3DNow!, VEX, EVEX and AMD's XOP.
@@ -693,6 +693,9 @@ pub struct Insn {
     pub osize: Size,
     /// True when a `67` prefix selected 16-bit addressing.
     pub addr16: bool,
+    /// The segment override prefix, which the string operations and `xlatb`
+    /// have no operand to carry.
+    pub seg: Option<Seg>,
 }
 
 impl Insn {
@@ -1492,6 +1495,7 @@ fn vex_tail(
         lock: false,
         osize,
         addr16: asz16,
+        seg,
     })
 }
 
@@ -1832,6 +1836,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
             lock,
             osize,
             addr16: asz16,
+            seg,
         });
     }
 
@@ -1914,10 +1919,27 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
         let (mn, ops) = if peeked >= 0xc0 {
             let modrm = r.u8()?;
             let (mn, takes_st) = x87_reg(op, modrm)?;
-            let ops = if takes_st {
-                [Op::St(modrm & 7), Op::None, Op::None]
-            } else {
-                [Op::None; 3]
+            let sti = Op::St(modrm & 7);
+            let ops = match mn {
+                _ if !takes_st => [Op::None; 3],
+                // The arithmetic names both of its registers, destination
+                // first: `D8` writes ST(0), `DC` and `DE` write ST(i).
+                Mn::Fadd | Mn::Fmul | Mn::Fsub | Mn::Fsubr | Mn::Fdiv | Mn::Fdivr if op == 0xd8 => {
+                    [Op::St(0), sti, Op::None]
+                }
+                Mn::Fadd
+                | Mn::Fmul
+                | Mn::Fsub
+                | Mn::Fsubr
+                | Mn::Fdiv
+                | Mn::Fdivr
+                | Mn::Faddp
+                | Mn::Fmulp
+                | Mn::Fsubp
+                | Mn::Fsubrp
+                | Mn::Fdivp
+                | Mn::Fdivrp => [sti, Op::St(0), Op::None],
+                _ => [sti, Op::None, Op::None],
             };
             (mn, ops)
         } else {
@@ -1961,6 +1983,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
             lock,
             osize,
             addr16: asz16,
+            seg,
         });
     }
 
@@ -2029,6 +2052,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
                 lock,
                 osize,
                 addr16: asz16,
+                seg,
             });
         }
         // `0F 38` and `0F 3A` are three-byte escapes: the byte after them is a
@@ -2109,6 +2133,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
                 lock,
                 osize,
                 addr16: asz16,
+                seg,
             });
         }
         // Where an opcode is keyed on the whole ModRM byte, a byte missing from
@@ -2253,6 +2278,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
             lock,
             osize,
             addr16: asz16,
+            seg,
         });
     }
 
@@ -2301,6 +2327,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
             lock,
             osize,
             addr16: asz16,
+            seg,
         });
     }
 
@@ -2434,6 +2461,7 @@ pub fn decode(bytes: &[u8], ip: u64) -> Option<Insn> {
         lock,
         osize,
         addr16: asz16,
+        seg,
     })
 }
 
@@ -2748,7 +2776,8 @@ fn decode_form(
             if !matches!(rm, Op::Mem { .. }) {
                 return None;
             }
-            [rm, n, n]
+            // The offset at the operand size, then the two-byte selector.
+            [sized_mem(rm, osize.bytes() as u8 + 2), n, n]
         }
         FarPtrForm => {
             // `ptr16:32` stores the offset first, then the segment selector.

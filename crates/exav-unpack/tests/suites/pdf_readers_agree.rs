@@ -260,8 +260,10 @@ fn a_filter_nothing_decodes_is_reported() {
         )],
     ));
     assert!(es.iter().any(|e| e.unsupported.is_some()), "{es:?}");
-    // An image codec ends a chain without a word: nothing follows it to hide.
-    let es = entries(&pdf(b"", &[stream_object(5, "/Filter /DCTDecode", &z)]));
+    // An image codec ends the chain of a picture without a word: nothing
+    // follows it to hide.
+    let image = "/Subtype /Image /Filter /DCTDecode";
+    let es = entries(&pdf(b"", &[stream_object(5, image, &z)]));
     assert!(es.iter().all(|e| e.unsupported.is_none()), "{es:?}");
 }
 
@@ -287,8 +289,8 @@ fn a_comment_mark_before_an_object_on_the_same_line_does_not_hide_it() {
 
 /// Reading on after an object that does not end costs the bytes read twice. A
 /// file of thousands of objects that each leave a string open would cost the
-/// square of its size, so the bytes read again are charged to the extraction
-/// budget, and the limit is reported when it is reached.
+/// square of its size, so the bytes read again are bounded by a share of the
+/// extraction limit, and that is reported when it is reached.
 #[test]
 fn many_objects_that_do_not_end_are_charged_to_the_budget() {
     let mut p = b"%PDF-1.5\n".to_vec();
@@ -297,10 +299,11 @@ fn many_objects_that_do_not_end_are_charged_to_the_budget() {
             format!("{} 0 obj\n<< /A (never closed >>\nendobj\n", i + 1).as_bytes(),
         );
     }
-    let mut limits = Limits::default();
-    limits.max_extracted_bytes = 4 << 20;
     // The 240 KB file is read again object after object, about 700 MB in all
-    // if nothing stopped it: the limit does, at 4 MiB.
-    let hit = extract(Format::Pdf, &p, &mut Budget::new(limits)).unwrap_err();
-    assert!(hit.reason.contains("extracted bytes"), "{hit}");
+    // if nothing stopped it.
+    let hit = extract(Format::Pdf, &p, &mut Budget::new(Limits::default())).unwrap_err();
+    assert!(
+        hit.reason.contains("8,388,608 bytes to read again"),
+        "{hit}"
+    );
 }

@@ -89,7 +89,7 @@ pub(crate) fn has_adobe_root(data: &[u8]) -> bool {
 
 /// Whether the root element of `data`, past the XML declaration, processing
 /// instructions, comments and a doctype, is `xdp` under any prefix.
-fn root_is_xdp(data: &[u8]) -> bool {
+pub(crate) fn root_is_xdp(data: &[u8]) -> bool {
     let head = &data[..data.len().min(65536)];
     let mut rest = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
     loop {

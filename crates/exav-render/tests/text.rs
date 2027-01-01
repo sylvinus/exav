@@ -205,6 +205,31 @@ fn an_ifc_model_is_the_strings_of_its_instances() {
     assert!(v.truncated);
 }
 
+/// Each instance is read once and by itself: the strings of a complex one, of
+/// one whose number another has and of one that does not parse are there, and
+/// a long first instance costs the others of its number nothing.
+#[test]
+fn every_instance_of_a_step_file_gives_its_strings() {
+    let step = |data: &str| {
+        format!(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;"
+        )
+    };
+    let odd = step(
+        "#1=(A(*)B('inch',#5));#2=C('one');#2=C('two /* it''s */');\
+         #3=D('three',@,\"0'F\",/* 'no' */('four'));",
+    );
+    assert_eq!(
+        text("m.stp", odd.as_bytes()).unwrap(),
+        "inch\none\ntwo /* it's */\nthree four\n"
+    );
+    let long = format!("#1=A('x',({}1));", "1,".repeat(500_000));
+    let many = step(&format!("{long}{}", "#1=B('y');".repeat(20_000)));
+    let start = std::time::Instant::now();
+    assert_eq!(text("m.stp", many.as_bytes()).unwrap().len(), 2 + 40_000);
+    assert!(start.elapsed().as_secs() < 20);
+}
+
 #[test]
 fn what_has_no_text_gives_none() {
     assert_eq!(text("notes.txt", b"just some words"), None);

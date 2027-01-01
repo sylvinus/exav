@@ -36,14 +36,15 @@ const MAGIC: &[u8; 8] = b"EXAVDB\x00\x01";
 /// YARA engine without recompiling. Version 3 is exav 0.0.1's; version 4
 /// (exav 0.0.2's) replaced the signature automatons with the anchor index and
 /// the pinned bodies, and the trailing SHA-256 with a CRC-32; version 5 keeps
-/// the `imphash:` lines of a `.fdb` file apart from the `.imp` signatures.
+/// the `imphash:` lines of a `.fdb` file apart from the `.imp` signatures;
+/// version 6 is exav 0.0.5's.
 /// Bumped once per release at most.
 ///
 /// Enum variants are stored by index ([`to_vec_indexed`]), so reordering the
 /// variants of a stored enum, or inserting one before others, changes the
 /// format as much as a new field does: bump this then, and exav-update's
 /// `EXAV_DB_VERSION` with it. New variants go at the end instead.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Fixed header: 8-byte magic + 4-byte little-endian version.
 const HEADER_LEN: u64 = 12;
 /// Trailing CRC-32 of the payload, little-endian. The file is trusted (see the
@@ -344,17 +345,28 @@ impl serde::ser::SerializeStructVariant for Indexed<'_> {
 
 /// Run `f` on a thread of its own while `g` runs on this one, and return both:
 /// how a load decodes independent parts of a database at once. One after the
-/// other where there are no threads.
+/// other where there are no threads, or the system gives no more.
 pub(crate) fn alongside<A: Send, B>(f: impl FnOnce() -> A + Send, g: impl FnOnce() -> B) -> (A, B) {
     #[cfg(target_family = "wasm")]
     return (f(), g());
     #[cfg(not(target_family = "wasm"))]
-    std::thread::scope(|s| {
-        let h = s.spawn(f);
-        let b = g();
-        let a = h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-        (a, b)
-    })
+    {
+        // Left here for this thread to run when the other does not start.
+        let job = std::sync::Mutex::new(Some(f));
+        let run = || {
+            let f = job.lock().unwrap_or_else(|p| p.into_inner()).take();
+            f.map(|f| f())
+        };
+        std::thread::scope(|s| {
+            let started = std::thread::Builder::new().spawn_scoped(s, run);
+            let b = g();
+            let a = match started {
+                Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                Err(_) => run(),
+            };
+            (a.expect("run once"), b)
+        })
+    }
 }
 
 /// Bytes serde writes as one binary blob, as [`enc_bytes`] does outside it.
@@ -561,7 +573,9 @@ fn read_header<R: Read>(r: &mut R, total_len: u64) -> io::Result<u64> {
     let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     if version != VERSION {
         return Err(bad(format!(
-            "unsupported database version {version} (this build expects {VERSION})"
+            "unsupported database version {version} (this build expects {VERSION}): \
+             build it again from the signature files with \
+             `exav -d <signatures> --build-db <file.exavdb>`"
         )));
     }
     total_len
@@ -570,10 +584,16 @@ fn read_header<R: Read>(r: &mut R, total_len: u64) -> io::Result<u64> {
 }
 
 /// Deserialize the payload sections (already integrity-checked) into a database.
-fn read_payload<R: PayloadRead>(mut r: R) -> io::Result<Scanner> {
-    let engine = SigEngine::read_cache(&mut r)?;
-    let hashes: HashDb = dec(&mut r)?;
-    let sections: SectionHashDb = dec(&mut r)?;
+/// With the database comes what [`PayloadRead::left`] said before and after
+/// its passwords, when it has any.
+fn read_payload<R: PayloadRead>(mut r: R) -> io::Result<(Scanner, Option<(u64, u64)>)> {
+    // The hash tables, the largest of what is left, are read while the engine's
+    // signatures still decode.
+    let (engine, (hashes, sections)) = SigEngine::read_cache(&mut r, |r| {
+        let hashes: HashDb = dec(r)?;
+        let sections: SectionHashDb = dec(r)?;
+        Ok((hashes, sections))
+    })?;
     let fuzzy = FuzzyDb::from_cache(dec(&mut r)?);
     let cdb: crate::container::CdbDb = dec(&mut r)?;
     let yara: crate::yara::YaraDb = dec(&mut r)?;
@@ -584,13 +604,17 @@ fn read_payload<R: PayloadRead>(mut r: R) -> io::Result<Scanner> {
     let ftm = dec(&mut r)?;
     let icons = dec(&mut r)?;
     let crb_sources: Vec<String> = dec(&mut r)?;
+    let left = r.left();
     let passwords: Vec<String> = dec(&mut r)?;
+    let span = (!passwords.is_empty()).then(|| (left, r.left()));
     // Phishing DB parts (always present in the format; empty when built without
     // the `phishing` feature). Regexes are recompiled from the sources on load.
     #[cfg_attr(not(feature = "phishing"), allow(unused_variables))]
     let phishing_parts: crate::PhishingPartsOwned = dec(&mut r)?;
     let db_version: Option<(u32, String)> = dec(&mut r)?;
-    Ok(Scanner {
+    let db = Scanner {
+        // Set by the caller, which has the checksum.
+        fingerprint: [0; 32],
         engine,
         hashes,
         sections,
@@ -607,9 +631,11 @@ fn read_payload<R: PayloadRead>(mut r: R) -> io::Result<Scanner> {
         crb: crate::authenticode::CrbDb::from_sources(&crb_sources),
         passwords,
         db_version,
+        unread: Vec::new(),
         #[cfg(feature = "phishing")]
         phishing: crate::phishing::PhishingDb::from_cache_parts(phishing_parts),
-    })
+    };
+    Ok((db, span))
 }
 
 /// Reverse of [`write()`] over an arbitrary reader, held whole in memory and
@@ -623,7 +649,45 @@ pub fn read<R: Read>(mut r: R) -> io::Result<Scanner> {
     let payload = &head_payload[HEADER_LEN as usize..];
     debug_assert_eq!(payload.len() as u64, payload_len);
     verify_digest(payload, trailer)?;
-    read_payload(payload)
+    let (mut db, span) = read_payload(payload)?;
+    db.fingerprint = match span {
+        None => fingerprint_of(payload_len, trailer, 0),
+        Some(span) => fingerprint_without(payload, payload_len, span, db.passwords.len())?,
+    };
+    Ok(db)
+}
+
+/// [`Scanner::fingerprint`] of a database file: its payload's length and
+/// checksum, and the number of its passwords.
+fn fingerprint_of(payload_len: u64, trailer: &[u8], passwords: usize) -> [u8; 32] {
+    let mut out = [0; 32];
+    out[..8].copy_from_slice(&payload_len.to_le_bytes());
+    out[8..8 + trailer.len()].copy_from_slice(trailer);
+    out[16..24].copy_from_slice(&(passwords as u64).to_le_bytes());
+    out
+}
+
+/// [`fingerprint_of`] a payload without its passwords, whose checksum is told
+/// to clients by way of the fingerprint: `span` is what [`read_payload`] gave.
+fn fingerprint_without<R: Read>(
+    mut payload: R,
+    payload_len: u64,
+    (before, after): (u64, u64),
+    passwords: usize,
+) -> io::Result<[u8; 32]> {
+    let mut rest = HashWriter {
+        inner: io::sink(),
+        hasher: Crc32::new(),
+    };
+    io::copy(&mut (&mut payload).take(payload_len - before), &mut rest)?;
+    io::copy(&mut (&mut payload).take(before - after), &mut io::sink())?;
+    io::copy(&mut payload.take(after), &mut rest)?;
+    let crc = rest.hasher.finalize().to_le_bytes();
+    Ok(fingerprint_of(
+        payload_len - (before - after),
+        &crc,
+        passwords,
+    ))
 }
 
 /// Checksum the payload and compare to the stored trailer.
@@ -673,7 +737,17 @@ pub fn load(path: &Path) -> io::Result<Scanner> {
     if hashed.hasher.finalize().to_le_bytes() != trailer {
         return Err(bad("database integrity check failed (checksum mismatch)"));
     }
-    decoded
+    let (mut db, span) = decoded?;
+    db.yara.announce_left_out();
+    db.fingerprint = match span {
+        None => fingerprint_of(payload_len, &trailer, 0),
+        Some(span) => {
+            let mut f = hashed.inner;
+            io::Seek::seek(&mut f, io::SeekFrom::Start(HEADER_LEN))?;
+            fingerprint_without(f, payload_len, span, db.passwords.len())?
+        }
+    };
+    Ok(db)
 }
 
 #[cfg(test)]
@@ -827,20 +901,18 @@ mod tests {
         }
     }
 
-    /// A database of version 4, which exav 0.0.2 wrote, is refused and not read
-    /// with the layout of this one: `.imp` signatures and `imphash:` lines
-    /// are kept apart since, so the fuzzy part of its payload is not this
-    /// one's. Same for a version past this one.
+    /// A database of another version (5 is exav 0.0.4's) is refused and not
+    /// read with the layout of this one, with the command that builds it again.
     #[test]
-    fn a_database_of_exav_0_0_2_is_refused() {
+    fn a_database_of_another_version_is_refused() {
         let mut bytes = Vec::new();
         super::write(&crate::loader::Builder::new().build().unwrap(), &mut bytes).unwrap();
         assert_eq!(
             bytes[8..12],
-            5u32.to_le_bytes(),
+            6u32.to_le_bytes(),
             "the version this build writes"
         );
-        for version in [4u32, 6] {
+        for version in [5u32, 7] {
             bytes[8..12].copy_from_slice(&version.to_le_bytes());
             let Err(err) = super::read(&bytes[..]) else {
                 panic!("version {version} was read");
@@ -850,6 +922,7 @@ mod tests {
                     .contains(&format!("unsupported database version {version}")),
                 "{err}"
             );
+            assert!(err.to_string().contains("--build-db"), "{err}");
         }
     }
 
@@ -1036,16 +1109,15 @@ mod tests {
         ]
     }
 
-    /// A PCRE that translates but that neither engine builds (a lookbehind of
-    /// variable length on a high byte: `regex` has no lookaround, and the
-    /// backtracking engine builds variable lookbehinds of ASCII only) is found
-    /// when the database is written. Each logical signature counts once
+    /// A PCRE that translates but that neither engine builds (repeats that
+    /// compile to more than the size either allows) is found when the database
+    /// is written. Each logical signature counts once
     /// however many it holds, and a database written again keeps its count.
     #[test]
     fn a_pcre_no_engine_builds_is_counted_when_written() {
         let [lazy, stored, again] = unsupported_through_a_file(
-            "T.One;Engine:81-255,Target:0;0&1&2;4d41524b;0/(?<=\\xe9{1,2})x/;0/(?<=\\xe9{1,2})y/\n\
-             T.Two;Engine:81-255,Target:0;0&1;4d41524b;0/(?<=\\xe9{1,2})z/\n\
+            "T.One;Engine:81-255,Target:0;0&1&2;4d41524b;0/(?:[a-x]{1000}){500}/;0/(?:[a-y]{1000}){500}/\n\
+             T.Two;Engine:81-255,Target:0;0&1;4d41524b;0/(?=a)(?:[a-z]{1000}){500}/\n\
              T.Fine;Engine:81-255,Target:0;0&1;4d41524b;0/ab+c/\n",
         );
         assert_eq!(lazy, 0, "the lazy count is unchanged");

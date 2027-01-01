@@ -163,9 +163,6 @@ fn persist_directory(stream: &[u8], current_edit: Option<usize>) -> HashMap<u32,
                 map.insert(id + k as u32, word(p + 1 + k) as usize);
             }
             p += 1 + n;
-            if map.len() > 1 << 20 {
-                break;
-            }
         }
     }
     map
@@ -595,6 +592,7 @@ impl<'a> Reader<'a> {
                     masters.push(ms);
                 }
                 if masters.len() > 1024 {
+                    budget.cut("master slides past the first 1024");
                     break;
                 }
             }
@@ -1227,7 +1225,7 @@ impl<'a> Reader<'a> {
         } else {
             let connector = shapes::is_connector(o);
             let geom = shapes::geometry(o, xf.w, xf.h);
-            let text = self.text_body(o, &props, ctx, master_ph);
+            let text = self.text_body(o, &props, ctx, master_ph, budget);
             if let Some(t) = &text {
                 budget.alloc(text_bytes(t))?;
             }
@@ -1298,6 +1296,7 @@ impl<'a> Reader<'a> {
         props: &Props,
         ctx: &SlideCtx<'a, '_>,
         master_ph: Option<&OShape<'a>>,
+        budget: &mut Budget,
     ) -> Option<TextBody> {
         let tb = o.textbox?;
         let mut bodies = text::read_bodies(tb.children());
@@ -1344,7 +1343,7 @@ impl<'a> Reader<'a> {
             },
             links: &links,
         };
-        let paras = text::paragraphs(&body, &tctx);
+        let paras = text::paragraphs(&body, &tctx, budget);
         Some(TextBody {
             body: shapes::body_props(props),
             paras,

@@ -18,6 +18,7 @@ import { RasterError, throwIfAborted } from "../core/pictures.js";
 import { createPictures } from "../core/raster.js";
 import { MAX_FIND_QUERY } from "../core/highlights.js";
 import { leavesToPage } from "../core/keys.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { createSourceReader } from "../core/source.js";
 import { writable } from "../core/store.js";
 import { isColor } from "../core/theme.js";
@@ -41,7 +42,8 @@ import {
   serial,
   viewportRegion,
 } from "./raster.js";
-import { familiesFor, loadFamilies, setFontsUrl } from "./renderer/fonts.js";
+import { bindReferences, type Attached } from "./references.js";
+import { familiesFor, fontUrls, loadFamilies, setFontsUrl } from "./renderer/fonts.js";
 import { Renderer } from "./renderer/renderer.js";
 import { facesUsed } from "./renderer/text-layout.js";
 import { advanceKey, aimAt, facesAndChars, findText, folded, type Hit } from "./search.js";
@@ -51,9 +53,6 @@ import { createZoomGesture, viewTransform } from "./zoom-gesture.js";
 import type { CadAnswer, CadRequest } from "./cad.worker.js";
 
 export const GROUNDS = { light: "#ffffff", dark: "#212830" } as const;
-
-/** The external references bound from the files around a drawing: those it names, and those they name. */
-const MAX_BOUND_REFERENCES = 64;
 
 /** An arrow key moves the view by this much (CSS pixels); `+` and `-` zoom by `KEY_ZOOM`. */
 const KEY_PAN = 64;
@@ -104,6 +103,10 @@ export function layerColor(packed: number): string {
   return `rgb(${packed & 0xff} ${(packed >>> 8) & 0xff} ${(packed >>> 16) & 0xff})`;
 }
 
+const cadWorker = (): Worker => new Worker(new URL("./cad.worker.js", import.meta.url), { type: "module" });
+
+export const prefetch = (o: CadOptions) => fetchNeeds({ workers: [cadWorker], urls: fontUrls(o.fontsUrl) });
+
 export const renderer: PluginRenderer<CadOptions> = {
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
@@ -135,9 +138,7 @@ export const renderer: PluginRenderer<CadOptions> = {
     wire(gl);
     gl.lineweights = ctx.options.lineweights ?? "drawing";
     gl.monochrome = ctx.options.monochrome ?? false;
-    const engine = createWorkerHost<CadRequest, CadAnswer>(
-      () => new Worker(new URL("./cad.worker.js", import.meta.url), { type: "module" }),
-    );
+    const engine = createWorkerHost<CadRequest, CadAnswer>(cadWorker);
     let ground: "light" | "dark" = ctx.options.ground ?? "light";
     const timeoutMs = ctx.options.timeoutMs ?? 120_000;
     const maxPrimitives = ctx.options.maxPrimitives ?? DEFAULT_MAX_PRIMITIVES;
@@ -280,6 +281,26 @@ export const renderer: PluginRenderer<CadOptions> = {
       ctx.status({ phase: "ready" });
     };
 
+    // The layout a request under way will show, null when there is none.
+    let asked: string | null = null;
+    /**
+     * Draws `layout` again from the document the worker holds. The layers
+     * stay as they are for the layout shown; another has its own.
+     */
+    const redraw = async (layout: string) => {
+      asked = layout;
+      const answer = engine.call({ kind: "layout", layout, background: backgroundBytes(), maxPrimitives }, [], timeoutMs);
+      const drawn = show(answer, layout === drawing?.layout);
+      const mine = request;
+      try {
+        await drawn;
+      } catch (error) {
+        if (mine === request && !destroyed) ctx.status({ phase: "error", error: { code: "drawing", cause: error } });
+      } finally {
+        if (mine === request) asked = null;
+      }
+    };
+
     // ── input ──
     const dpr = () => Math.min(window.devicePixelRatio || 1, 2);
     // The root's box, which is the canvas's: the canvas's own moves with a zoom gesture.
@@ -370,7 +391,8 @@ export const renderer: PluginRenderer<CadOptions> = {
     };
     const onUp = (e: PointerEvent) => {
       pointers.delete(e.pointerId);
-      if (pointers.size < 2) lastPinch = 0;
+      // Of three fingers, the two left are another pair.
+      lastPinch = pinchDistance();
     };
     const onMove = (e: PointerEvent) => {
       const prev = pointers.get(e.pointerId);
@@ -489,14 +511,9 @@ export const renderer: PluginRenderer<CadOptions> = {
     const layouts: LayoutsController = {
       ...layoutsStore,
       async select(id) {
-        if (!drawing || drawing.layout === id) return;
+        if (!drawing || (asked ?? drawing.layout) === id) return;
         ctx.status({ phase: "loading" });
-        try {
-          // Each layout has its own layers: visibility starts from the file's.
-          await show(engine.call({ kind: "layout", layout: id, background: backgroundBytes(), maxPrimitives }, [], timeoutMs), false);
-        } catch (error) {
-          if (!destroyed) ctx.status({ phase: "error", error: { code: "drawing", cause: error } });
-        }
+        await redraw(id);
       },
     };
     const groundController: GroundController = {
@@ -511,9 +528,7 @@ export const renderer: PluginRenderer<CadOptions> = {
         if (drawing && wasLight !== isLight(gl.background)) {
           // Indexed colours resolve against the ground: tessellated again,
           // layers kept as they are.
-          void show(engine.call({ kind: "layout", layout: drawing.layout, background: backgroundBytes(), maxPrimitives }, [], timeoutMs), true).catch(
-            (error) => !destroyed && ctx.status({ phase: "error", error: { code: "drawing", cause: error } }),
-          );
+          void redraw(asked ?? drawing.layout);
         } else gl.requestDraw();
       },
     };
@@ -534,10 +549,7 @@ export const renderer: PluginRenderer<CadOptions> = {
       wire(gl);
       Object.assign(gl, { background, lineweights, monochrome });
       Object.assign(gl.camera, { cx: camera.cx, cy: camera.cy, scale: camera.scale });
-      if (!drawing) return;
-      void show(engine.call({ kind: "layout", layout: drawing.layout, background: backgroundBytes(), maxPrimitives }, [], timeoutMs), true).catch(
-        (error) => !destroyed && ctx.status({ phase: "error", error: { code: "drawing", cause: error } }),
-      );
+      if (drawing) void redraw(asked ?? drawing.layout);
     };
     canvas.addEventListener("webglcontextlost", onLost);
     canvas.addEventListener("webglcontextrestored", onRestored);
@@ -739,37 +751,26 @@ export const renderer: PluginRenderer<CadOptions> = {
     const viewport = { get: viewportStore.get, subscribe: viewportStore.subscribe };
 
     /**
-     * Binds the files the parsed drawing's references name that the tree has,
-     * and those they name in turn. A reference the tree does not have, or a
-     * file that does not read, stays as it is: its path drawn where it is
-     * inserted, and counted in the warnings.
+     * Binds the file of the tree that a reference names. One the tree does not
+     * have, or that does not read, leaves the reference as it is: its path
+     * drawn where it is inserted, and counted in the warnings.
      */
-    const bindReferences = async (tree: FileTree, named: string[]) => {
-      const tried = new Set<string>();
-      let wanted = named;
-      for (let n = 0; n < MAX_BOUND_REFERENCES; ) {
-        const path = wanted.find((p) => !tried.has(p.toLowerCase()));
-        if (path === undefined) return;
-        tried.add(path.toLowerCase());
-        const found = resolveInTree(tree, path, [".dwg"]);
-        if (found === null) continue;
-        n++;
+    const attach = async (tree: FileTree, path: string): Promise<Attached | null> => {
+      const found = resolveInTree(tree, path, [".dwg"]);
+      if (found === null) return null;
+      try {
+        const reader = createSourceReader(await tree.open(found, ctx.signal), ctx.signal);
+        let bytes: Uint8Array;
         try {
-          const reader = createSourceReader(await tree.open(found, ctx.signal), ctx.signal);
-          let bytes: Uint8Array;
-          try {
-            bytes = (await reader.bytes()).slice();
-          } finally {
-            reader.dispose();
-          }
-          const answer = (await engine.call({ kind: "attach", path, bytes: bytes.buffer as ArrayBuffer, maxDecompressedBytes, maxEntities }, [bytes.buffer as ArrayBuffer], timeoutMs)) as {
-            xrefs: string[];
-          };
-          wanted = answer.xrefs;
-        } catch (error) {
-          if (destroyed || ctx.signal.aborted) throw error;
-          console.warn(`cad: could not bind ${path} from ${found}`, error);
+          bytes = (await reader.bytes()).slice();
+        } finally {
+          reader.dispose();
         }
+        return (await engine.call({ kind: "attach", path, bytes: bytes.buffer as ArrayBuffer, maxDecompressedBytes, maxEntities }, [bytes.buffer as ArrayBuffer], timeoutMs)) as Attached;
+      } catch (error) {
+        if (destroyed || ctx.signal.aborted) throw error;
+        console.warn(`cad: could not bind ${path} from ${found}`, error);
+        return { attached: 0 };
       }
     };
 
@@ -798,7 +799,7 @@ export const renderer: PluginRenderer<CadOptions> = {
         again = (await ctx.source.bytes()).slice().buffer as ArrayBuffer;
       }
       if (unsupported) {
-        // A DWG release the engine does not read (R12 and older) is said
+        // A DWG release the engine does not read (before 2.1) is said
         // so, rather than as a file that would not parse.
         console.warn(`cad: DWG version ${unsupported} is not supported`);
         ctx.status({ phase: "error", error: { code: "drawing_version" } });
@@ -812,7 +813,7 @@ export const renderer: PluginRenderer<CadOptions> = {
           again ? [again] : [],
           timeoutMs,
         )) as { xrefs: string[] };
-        await bindReferences(tree, parsed.xrefs);
+        await bindReferences(parsed.xrefs, (path) => attach(tree, path));
         await show(engine.call({ kind: "layout", layout: "", background: backgroundBytes(), maxPrimitives }, [], timeoutMs), false);
       } else {
         await show(

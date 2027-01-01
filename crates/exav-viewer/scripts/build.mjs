@@ -11,7 +11,7 @@ import { wasmFiles } from "./wasm-modules.mjs";
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tsc = path.join(root, "node_modules", "typescript", "bin", "tsc");
 
-for (const f of [...wasmFiles(), "pdf_decoders.js"]) {
+for (const f of wasmFiles()) {
   if (!fs.existsSync(path.join(root, "wasm", f))) {
     console.error(`wasm/${f} is missing: run npm run build:wasm first`);
     process.exit(1);

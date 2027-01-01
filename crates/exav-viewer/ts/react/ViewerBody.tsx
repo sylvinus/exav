@@ -1,8 +1,11 @@
-import { useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { createPortal, flushSync } from "react-dom";
 
+import { isFindKey } from "../core/keys.js";
 import type { Controllers, Session, Status, ViewerFile } from "../core/types.js";
-import { PanelContext, RAIL_FITS, shownSession, useSession, useStore, whenControllers, type PanelInfo } from "./hooks.js";
+import { useViewerContext } from "./context.js";
+import { languageDirection } from "./messages.js";
+import { PanelChoiceContext, PanelContext, RAIL_FITS, shownSession, useSession, useStore, whenControllers, type PanelChoice, type PanelInfo } from "./hooks.js";
 import { Piece } from "./parts.js";
 
 export interface ViewerBodyProps {
@@ -12,6 +15,13 @@ export interface ViewerBodyProps {
   onStatus?: (status: Status) => void;
   /** Pages of a PDF or a Word document, slides of a presentation. */
   onPages?: (pages: { unit: "page" | "slide"; current: number; total: number } | null) => void;
+  /**
+   * Ctrl+F (Cmd+F on a Mac) with the focus in the viewer opens the find of
+   * what is shown, where it has one, in place of the browser's; with the box
+   * focused it goes to the browser. Default true. In a `ViewerDialog`, the
+   * focus anywhere in the dialog counts.
+   */
+  findKey?: boolean;
   className?: string;
   /**
    * Drawn in the stage, over the surface, after the default overlays: a
@@ -42,17 +52,95 @@ export interface ViewerBodyHandle {
  * member's own session, one level down, so a PDF inside a zip has its
  * outline.
  */
-function Layer({ session, depth, rails, bars }: { session: Session; depth: number; rails: HTMLElement | null; bars: HTMLElement | null }) {
+interface LayerProps {
+  session: Session;
+  depth: number;
+  rails: HTMLElement | null;
+  bars: HTMLElement | null;
+  /** The viewer's box, or null where the find has no key. */
+  findKeyOn: HTMLElement | null;
+  /** For the files shown here, one after the other. */
+  sidePanel: PanelChoice;
+}
+
+function Layer({ session, depth, rails, bars, findKeyOn, sidePanel }: LayerProps) {
   const status = useStore(session.status) ?? { phase: "loading" as const };
   const c = useStore(session.controllers) ?? {};
   const archive = useStore(c.archive);
   const warnings = useStore(c.warnings);
   const info = useStore(c.info);
+  const sections = useStore(c.outline)?.length ?? 0;
   const opened = archive?.opened;
-  // The rail's fold state is here, as its toggle is among the tools. Decided once: turning a tablet must not close it.
-  const [panelOpen, setPanelOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= RAIL_FITS);
+  // The rail's fold state is here, as its toggle is among the tools. The width is read once: turning a tablet must not close it.
+  const [wide] = useState(() => typeof window === "undefined" || window.innerWidth >= RAIL_FITS);
+  /** What the person last did with the panel; null: nothing. It holds for the files that follow. */
+  const [choice, choose] = sidePanel;
+  /** Opened by the find key: for this file only. */
+  const [found, setFound] = useState(false);
+  /** The comments of a Word file are listed: for this file only. */
+  const [commented, setCommented] = useState(false);
+  useEffect(() => {
+    setFound(false);
+    setCommented(false);
+  }, [session]);
+  // A drawing's find is the one that comes with layouts; slides and sheets have theirs without an outline.
+  const ofDocument = !!c.outline || (!!c.find && !c.layouts);
+  // A document's panel is open by itself only for two sections or more.
+  const panelOpen = found || commented || (choice ?? (wide && (!ofDocument || sections >= 2)));
+  const setPanelOpen = useCallback(
+    (open: boolean) => {
+      setFound(false);
+      setCommented(false);
+      choose(open);
+    },
+    [choose],
+  );
   const [panel, setPanel] = useState<PanelInfo | null>(null);
-  const panelContext = useMemo(() => ({ open: panelOpen, setOpen: setPanelOpen, register: setPanel }), [panelOpen]);
+  const panelContext = useMemo(() => ({ open: panelOpen, setOpen: setPanelOpen, register: setPanel }), [panelOpen, setPanelOpen]);
+  const find = opened ? undefined : c.find;
+  useEffect(() => {
+    if (!find || !findKeyOn) return undefined;
+    const target = findKeyOn.closest<HTMLElement>("dialog.exav-viewer-dialog") ?? findKeyOn;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isFindKey(e)) return;
+      // A key the frame handed back arrives on the `<iframe>` wherever the focus is.
+      const focused = (target.getRootNode() as Document | ShadowRoot).activeElement;
+      if (!focused || !target.contains(focused)) return;
+      const box = () => findKeyOn.querySelector<HTMLInputElement>(".exav-viewer-find input");
+      if (!box()) flushSync(() => setFound(true));
+      const input = box();
+      // Pressed again in the box, the key is the browser's.
+      if (!input || input === focused) return;
+      e.preventDefault();
+      input.focus();
+      input.select();
+    };
+    target.addEventListener("keydown", onKey);
+    find.takeKey?.(true);
+    return () => {
+      target.removeEventListener("keydown", onKey);
+      find.takeKey?.(false);
+    };
+  }, [find, findKeyOn]);
+  const comments = opened ? undefined : c.comments;
+  const { t, locale } = useViewerContext();
+  useEffect(() => {
+    comments?.localize?.(t, locale);
+  }, [comments, t, locale]);
+  const page = c.page;
+  useEffect(() => {
+    page?.localize(t, locale);
+  }, [page, t, locale]);
+  // A sandboxed frame hears no press outside itself: the host's closes the box.
+  useEffect(() => {
+    if (!comments || !rails) return undefined;
+    const onPress = (e: PointerEvent) => {
+      const at = e.composedPath()[0];
+      if (at instanceof Element && !at.closest(".exav-viewer-surface, .exav-viewer-comments")) comments.open(null);
+    };
+    document.addEventListener("pointerdown", onPress, true);
+    return () => document.removeEventListener("pointerdown", onPress, true);
+  }, [comments, rails]);
   if (opened && c.archive) {
     return (
       <>
@@ -64,24 +152,32 @@ function Layer({ session, depth, rails, bars }: { session: Session; depth: numbe
             </div>,
             bars,
           )}
-        <Layer session={opened.session} depth={depth + 1} rails={rails} bars={bars} />
+        <Layer session={opened.session} depth={depth + 1} rails={rails} bars={bars} findKeyOn={findKeyOn} sidePanel={sidePanel} />
       </>
     );
   }
   // A model with nothing in it has no figures to show.
-  const drawing = c.layers || c.storeys || c.layouts || c.ground || c.selection || c.find || (info?.triangles ?? 0) + (info?.points ?? 0) > 0;
+  const drawingFind = ofDocument ? undefined : c.find;
+  const drawingLayers = c.outline ? undefined : c.layers;
+  const drawing = drawingLayers || c.storeys || c.layouts || c.ground || c.selection || drawingFind || (info?.triangles ?? 0) + (info?.points ?? 0) > 0;
   return (
     <PanelContext.Provider value={panelContext}>
       {c.archive && <Piece name="ArchiveList" props={{ archive: c.archive }} />}
       {c.pages && <Piece name="SlidePager" props={{ pages: c.pages }} />}
+      {c.pages && <Piece name="SlideNotes" props={{ pages: c.pages }} />}
+      {c.sheets && <Piece name="CellBar" props={{ sheets: c.sheets }} />}
       {c.sheets && <Piece name="SheetTabs" props={{ sheets: c.sheets }} />}
       {warnings && <Piece name="Warnings" props={{ warnings }} />}
       {(c.zoom || c.drag || c.pictures || panel) && (
         <div className="exav-viewer-tools">
+          {c.pages && <Piece name="PageBox" props={{ pages: c.pages }} />}
           {c.drag && <Piece name="DragToggle" props={{ drag: c.drag }} />}
           {c.zoom && <Piece name="ZoomControls" props={{ zoom: c.zoom }} />}
           <div className="exav-viewer-tool-group exav-viewer-tool-end" role="group">
+            {c.pictures && <Piece name="PrintButton" props={{ pictures: c.pictures, pages: c.pages }} />}
+            {c.pages && c.pictures && <Piece name="PresentToggle" props={{ pages: c.pages, pictures: c.pictures }} />}
             <Piece name="FullscreenToggle" props={{}} />
+            {panel && c.comments?.known && <Piece name="CommentsToggle" props={{ open: commented, toggle: () => setCommented(!commented) }} />}
             {panel && <Piece name="PanelToggle" props={{ ...panel, open: panelOpen, toggle: () => setPanelOpen(!panelOpen) }} />}
           </div>
         </div>
@@ -90,8 +186,8 @@ function Layer({ session, depth, rails, bars }: { session: Session; depth: numbe
       {rails &&
         createPortal(
           <>
-            {c.outline && <Piece name="OutlineRail" props={{ outline: c.outline }} />}
-            {drawing && <Piece name="DrawingRail" props={{ layers: c.layers, storeys: c.storeys, layouts: c.layouts, ground: c.ground, selection: c.selection, find: c.find, info: c.info, format: session.format }} />}
+            {ofDocument && <Piece name="OutlineRail" props={{ outline: c.outline, find: c.find, comments: c.comments?.known && !commented ? undefined : c.comments, layers: c.layers, attachments: c.attachments }} />}
+            {drawing && <Piece name="DrawingRail" props={{ layers: drawingLayers, storeys: c.storeys, layouts: c.layouts, ground: c.ground, selection: c.selection, find: drawingFind, info: c.info, format: session.format }} />}
           </>,
           rails,
         )}
@@ -120,10 +216,13 @@ function PagesOf({ session, onPages }: { session: Session; onPages: NonNullable<
  * previous session first, which is what frees its worker, WebGL context and
  * bitmaps.
  */
-export function ViewerBody({ file, chrome = "default", onStatus, onPages, className, children, ref: handle }: ViewerBodyProps) {
+export function ViewerBody({ file, chrome = "default", findKey = true, onStatus, onPages, className, children, ref: handle }: ViewerBodyProps) {
   const { session, status, controllers, ref } = useSession(file.source ? file : null);
+  const [body, setBody] = useState<HTMLDivElement | null>(null);
   const [rails, setRails] = useState<HTMLDivElement | null>(null);
   const [bars, setBars] = useState<HTMLDivElement | null>(null);
+  const kept = useContext(PanelChoiceContext);
+  const own = useState<boolean | null>(null);
 
   // A call made before the document is shown waits for it, and ends with the session.
   const waiting = useRef(new Set<() => void>());
@@ -164,17 +263,19 @@ export function ViewerBody({ file, chrome = "default", onStatus, onPages, classN
   }, [session, onPages]);
 
   const pending = !file.source;
+  const { locale, waiting: unworded } = useViewerContext();
   return (
     // `data-phase`: the session's phase, for a host's styles and tests.
-    <div className={`exav-viewer-body${className ? ` ${className}` : ""}`} data-phase={pending ? "pending" : status.phase}>
+    <div ref={setBody} className={`exav-viewer-body${className ? ` ${className}` : ""}`} dir={locale === undefined ? undefined : languageDirection(locale)} data-waiting={unworded || undefined} data-phase={pending ? "pending" : status.phase}>
       <div className="exav-viewer-main">
         {chrome === "default" && <div ref={setBars} className="exav-viewer-bars" />}
         {/* The overlays cover the stage, never the bars above it. */}
         <div className="exav-viewer-stage">
-          <div ref={ref} className="exav-viewer-surface" />
+          {/* What is drawn has its own direction, and scrolls from its left. */}
+          <div ref={ref} className="exav-viewer-surface" dir="ltr" />
           {pending && file.placeholder && <Piece name="Placeholder" props={{ state: file.placeholder.state, label: file.placeholder.label }} />}
           {pending && !file.placeholder && <Piece name="Placeholder" props={{ state: "unavailable" }} />}
-          {chrome === "default" && session && <Layer session={session} depth={0} rails={rails} bars={bars} />}
+          {chrome === "default" && session && <Layer session={session} depth={0} rails={rails} bars={bars} findKeyOn={findKey ? body : null} sidePanel={kept ?? own} />}
           {typeof children === "function" ? children({ session, status, controllers }) : children}
         </div>
       </div>

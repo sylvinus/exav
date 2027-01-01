@@ -26,6 +26,8 @@
 //! that would are present so a stub gets a plausible answer, and they fail the
 //! way they would on a machine where the operation is not permitted.
 
+use std::collections::HashMap;
+
 use rustc_hash::FxHashMap;
 
 use crate::cpu::{Cpu, EAX, ESP, Stop};
@@ -107,6 +109,67 @@ const EXTRA_EXPORTS: &[(&str, &str)] = &[
     ("advapi32.dll", include_str!("exports/advapi32.txt")),
 ];
 
+macro_rules! export_lists {
+    ($($file:literal),*) => {
+        &[$(($file, include_str!(concat!("exports/", $file, ".txt")))),*]
+    };
+}
+
+/// The same lists for the DLLs that are only made when something loads them,
+/// named by file without `.dll`. Their names follow the first [`ANON_ORDINALS`]
+/// ordinals, which stay nameless: a documented name says nothing about its
+/// ordinal, and an import by ordinal must not be given one.
+const LOADED_EXPORTS: &[(&str, &str)] = export_lists!(
+    "activeds",
+    "cabinet",
+    "comctl32",
+    "comdlg32",
+    "crypt32",
+    "dbghelp",
+    "dwmapi",
+    "gdi32",
+    "imagehlp",
+    "imm32",
+    "iphlpapi",
+    "mpr",
+    "msi",
+    "msimg32",
+    "netapi32",
+    "ole32",
+    "oleacc",
+    "oleaut32",
+    "oledlg",
+    "powrprof",
+    "psapi",
+    "rpcrt4",
+    "secur32",
+    "setupapi",
+    "shell32",
+    "shlwapi",
+    "userenv",
+    "uxtheme",
+    "version",
+    "virtdisk",
+    "winhttp",
+    "wininet",
+    "winmm",
+    "winspool.drv",
+    "wintrust",
+    "wldap32",
+    "ws2_32",
+    "wsock32",
+    "wtsapi32"
+);
+
+/// The list of a module made on load, if there is one.
+fn loaded_export_list(name: &str) -> Option<&'static str> {
+    let stem = name.strip_suffix(".dll").unwrap_or(name);
+    LOADED_EXPORTS
+        .iter()
+        .find(|(m, _)| *m == stem)
+        .map(|(_, list)| *list)
+}
+
 /// Handle values with fixed meanings on Windows.
 const INVALID_HANDLE: u32 = 0xffff_ffff;
 /// First handle handed out for the program's own file, and the mapping handle
@@ -116,22 +179,37 @@ const MAPPING_HANDLE_BASE: u32 = 0x0000_0800;
 /// The path the emulator reports for the program, and the only one that opens.
 const SAMPLE_PATH: &str = "C:\\sample.exe";
 const PROCESS_HEAP: u32 = 0x0052_0000;
+const PROCESS_ID: u32 = 0x0abc;
+const THREAD_ID: u32 = 0x0def;
 
 /// TLS indices a process has: `TLS_MINIMUM_AVAILABLE` (64) plus the 1024
 /// expansion slots. `TlsSetValue`/`TlsGetValue` reject anything past it.
 const TLS_SLOTS: usize = 1088;
 const TLS_OUT_OF_INDEXES: u32 = 0xffff_ffff;
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOACCESS: u32 = 998;
 const ERROR_TOO_MANY_OPEN_FILES: u32 = 4;
 
 /// Handles to the sample open at once. A stub that opens itself without
 /// closing grew the table by an entry a call, as far as the tick budget let it.
 const MAX_OPEN_FILES: usize = 256;
 
-/// What a search of one entry of a table is charged, in bulk bytes (a tick per
-/// page of them): the driver bounds work, not calls, and these searches walk
-/// tables a stub grows.
-const SCAN_CHARGE: u64 = 256;
+/// How many bulk bytes the driver charges a tick for: a call that copies costs
+/// a sixteenth of the ticks of the `rep movsd` that copies as much.
+pub const BULK_BYTES_PER_TICK: u64 = 64;
+
+/// What a search of one entry of a table is charged, in bulk bytes: the driver
+/// bounds work, not calls, and these searches walk tables a stub grows.
+const SCAN_CHARGE: u64 = BULK_BYTES_PER_TICK / 16;
+
+/// What looking up one page, or reading four characters of a string, is
+/// charged.
+const LOOKUP_CHARGE: u64 = BULK_BYTES_PER_TICK;
+
+/// Host memory of a trap made for an export no module advertises, beside its
+/// name: the two table entries.
+const TRAP_BYTES: usize = 192;
 
 /// A synthetic loaded module.
 #[derive(Debug, Clone)]
@@ -183,7 +261,9 @@ enum Api {
     GetVersionEx,
     GetTickCount,
     QueryPerformanceCounter,
+    QueryPerformanceFrequency,
     IsDebuggerPresent,
+    CheckRemoteDebuggerPresent,
     GetLastError,
     SetLastError,
     GetCurrentProcess,
@@ -208,6 +288,8 @@ enum Api {
     WriteFile,
     SetFilePointer,
     GetFileSize,
+    GetFileSizeEx,
+    IsBadPtr,
     GetFileAttributesEx {
         wide: bool,
     },
@@ -232,6 +314,14 @@ enum Api {
     LstrCmpi {
         wide: bool,
     },
+    /// `lstrcpyn(dst, src, n)`: at most `n - 1` characters and a terminator.
+    LstrCpyN {
+        wide: bool,
+    },
+    /// `strcmp`: cdecl, and case counts.
+    CrtStrcmp,
+    /// `memcmp`: cdecl.
+    CrtMemcmp,
     Memcpy,
     Memset,
     RtlMoveMemory,
@@ -239,12 +329,16 @@ enum Api {
     NtProtect,
     NtAllocate,
     NtQueryInformationProcess,
-    /// `malloc`/`calloc`: cdecl, size in the first argument.
+    /// `malloc`: cdecl, size in the first argument.
     CrtMalloc,
+    /// `calloc(count, size)`: cdecl.
+    CrtCalloc,
     /// `strncpy(dst, src, n)`: cdecl.
     CrtStrncpy,
     /// `CharNext`: advance a string pointer by one character.
-    CharNext,
+    CharNext {
+        wide: bool,
+    },
     /// The CRT's `__p__*` accessors, which return a *pointer to* a variable the
     /// caller dereferences at once. Returning zero (the obvious stand-in for a
     /// function nobody implemented) is therefore a null dereference one
@@ -259,6 +353,10 @@ enum Api {
     },
     /// Returns a fixed value and cleans `argc` arguments off the stack.
     Const(u32),
+    /// `GetFullPathName`, with `C:\` as the current directory.
+    GetFullPathName {
+        wide: bool,
+    },
 }
 
 struct ApiSpec {
@@ -271,8 +369,8 @@ struct ApiSpec {
 }
 
 /// The exports the emulator implements. A stub that asks for something outside
-/// this table still gets a resolvable address; calling it stops the run with
-/// the name recorded, which is how the table grows.
+/// this table still gets a resolvable address; calling it returns 0 and records
+/// the name ([`Env::missing_apis`]), which is how the table grows.
 const APIS: &[ApiSpec] = &[
     k("LoadLibraryA", 1, Api::LoadLibrary { wide: false }),
     k("LoadLibraryW", 1, Api::LoadLibrary { wide: true }),
@@ -298,6 +396,8 @@ const APIS: &[ApiSpec] = &[
         2,
         Api::Const(APPMODEL_ERROR_NO_PACKAGE),
     ),
+    k("GetFullPathNameA", 4, Api::GetFullPathName { wide: false }),
+    k("GetFullPathNameW", 4, Api::GetFullPathName { wide: true }),
     k(
         "GetModuleFileNameA",
         3,
@@ -332,15 +432,23 @@ const APIS: &[ApiSpec] = &[
     k("GetVersionExW", 1, Api::GetVersionEx),
     k("GetTickCount", 0, Api::GetTickCount),
     k("QueryPerformanceCounter", 1, Api::QueryPerformanceCounter),
-    k("QueryPerformanceFrequency", 1, Api::QueryPerformanceCounter),
+    k(
+        "QueryPerformanceFrequency",
+        1,
+        Api::QueryPerformanceFrequency,
+    ),
     k("IsDebuggerPresent", 0, Api::IsDebuggerPresent),
-    k("CheckRemoteDebuggerPresent", 2, Api::Const(0)),
+    k(
+        "CheckRemoteDebuggerPresent",
+        2,
+        Api::CheckRemoteDebuggerPresent,
+    ),
     k("GetLastError", 0, Api::GetLastError),
     k("SetLastError", 1, Api::SetLastError),
     k("GetCurrentProcess", 0, Api::GetCurrentProcess),
     k("GetCurrentThread", 0, Api::GetCurrentThread),
     k("GetCurrentProcessId", 0, Api::GetCurrentProcessId),
-    k("GetCurrentThreadId", 0, Api::GetCurrentProcessId),
+    k("GetCurrentThreadId", 0, Api::Const(THREAD_ID)),
     k("GetCommandLineA", 0, Api::GetCommandLine { wide: false }),
     k("GetCommandLineW", 0, Api::GetCommandLine { wide: true }),
     k("GetStartupInfoA", 1, Api::GetStartupInfo),
@@ -527,13 +635,13 @@ const APIS: &[ApiSpec] = &[
     c("exit", Api::ExitProcess),
     c("_exit", Api::ExitProcess),
     c("malloc", Api::CrtMalloc),
-    c("calloc", Api::CrtMalloc),
+    c("calloc", Api::CrtCalloc),
     c("free", Api::Const(0)),
     c("strlen", Api::LstrLen { wide: false }),
     c("strncpy", Api::CrtStrncpy),
-    c("strcmp", Api::LstrCmpi { wide: false }),
+    c("strcmp", Api::CrtStrcmp),
     c("memmove", Api::Memcpy),
-    c("memcmp", Api::Const(0)),
+    c("memcmp", Api::CrtMemcmp),
     c("strcpy", Api::LstrCpy { wide: false }),
     c("strcat", Api::LstrCat { wide: false }),
     c("_stricmp", Api::LstrCmpi { wide: false }),
@@ -549,8 +657,8 @@ const APIS: &[ApiSpec] = &[
     k("GetLongPathNameA", 3, Api::Const(0)),
     k("GetLongPathNameW", 3, Api::Const(0)),
     k("GetShortPathNameA", 3, Api::Const(0)),
-    k("lstrcpynA", 3, Api::CrtStrncpy),
-    k("lstrcpynW", 3, Api::Const(0)),
+    k("lstrcpynA", 3, Api::LstrCpyN { wide: false }),
+    k("lstrcpynW", 3, Api::LstrCpyN { wide: true }),
     k("GetThreadLocale", 0, Api::Const(0x0409)),
     k("GetUserDefaultLangID", 0, Api::Const(0x0409)),
     k("GetUserDefaultUILanguage", 0, Api::Const(0x0409)),
@@ -559,8 +667,9 @@ const APIS: &[ApiSpec] = &[
     k("IsValidCodePage", 1, Api::Const(1)),
     k("EnumSystemLocalesA", 2, Api::Const(1)),
     k("VerSetConditionMask", 4, Api::Const(0)),
-    k("VerifyVersionInfoA", 3, Api::Const(1)),
-    k("VerifyVersionInfoW", 3, Api::Const(1)),
+    // Three parameters, the last of them 64 bits.
+    k("VerifyVersionInfoA", 4, Api::Const(1)),
+    k("VerifyVersionInfoW", 4, Api::Const(1)),
     k("FindFirstFileA", 2, Api::Const(0xffff_ffff)),
     k("FindFirstFileW", 2, Api::Const(0xffff_ffff)),
     k("FindNextFileA", 2, Api::Const(0)),
@@ -620,10 +729,10 @@ const APIS: &[ApiSpec] = &[
     k("UnmapViewOfFile", 1, Api::Const(1)),
     k("SetFilePointer", 4, Api::SetFilePointer),
     k("GetFileSize", 2, Api::GetFileSize),
-    k("GetFileSizeEx", 2, Api::GetFileSize),
+    k("GetFileSizeEx", 2, Api::GetFileSizeEx),
     k("DeleteFileA", 1, Api::Const(1)),
-    k("IsBadReadPtr", 2, Api::Const(0)),
-    k("IsBadWritePtr", 2, Api::Const(0)),
+    k("IsBadReadPtr", 2, Api::IsBadPtr),
+    k("IsBadWritePtr", 2, Api::IsBadPtr),
     k("GlobalMemoryStatus", 1, Api::Const(0)),
     k("ExitThread", 1, Api::ExitProcess),
     k("FreeConsole", 0, Api::Const(1)),
@@ -651,8 +760,8 @@ const APIS: &[ApiSpec] = &[
     u("SetTimer", 4, Api::Const(1)),
     u("KillTimer", 2, Api::Const(1)),
     u("CharUpperBuffA", 2, Api::Const(0)),
-    u("CharNextA", 1, Api::CharNext),
-    u("CharNextW", 1, Api::CharNext),
+    u("CharNextA", 1, Api::CharNext { wide: false }),
+    u("CharNextW", 1, Api::CharNext { wide: true }),
     u("wsprintfA", 0, Api::Const(0)),
     ApiSpec {
         module: "advapi32.dll",
@@ -798,10 +907,9 @@ pub enum ApiEffect {
     /// all there will be.
     Exit,
     /// An export with no implementation was called. Execution continues from
-    /// the return address with `eax = 0` and the arguments left in place, but
-    /// the call is recorded: the stack is now wrong by whatever a `stdcall`
-    /// callee would have removed, so anything the run produces afterwards is
-    /// held to the stricter acceptance test.
+    /// the return address with `eax = 0` and the arguments left in place: the
+    /// stack is now wrong by whatever a `stdcall` callee would have removed.
+    /// The driver ends a run that makes too many of these calls.
     Unimplemented,
 }
 
@@ -824,6 +932,11 @@ pub struct Env<'a> {
     /// Scratch cell handed back by the CRT's `__p__*` accessors.
     crt_cell: u32,
     traps: FxHashMap<u32, Trap>,
+    /// The lowest trap of each name, by module name and export name. The names
+    /// come from the file, hence the keyed hasher of the standard map.
+    by_name: HashMap<String, HashMap<String, u32>>,
+    /// Instruction budget of the run, which binding the imports stops at.
+    pub max_ticks: u64,
     /// Base address of the emulated program image (what `GetModuleHandle(NULL)`
     /// returns).
     pub image_base: u32,
@@ -873,6 +986,8 @@ impl<'a> Env<'a> {
             next_handle: FILE_HANDLE_BASE,
             crt_cell: ENV_BASE + 0x100,
             traps: FxHashMap::default(),
+            by_name: HashMap::new(),
+            max_ticks: u64::MAX,
             image_base,
             image_size,
             heap_next: HEAP_BASE,
@@ -1005,7 +1120,7 @@ impl<'a> Env<'a> {
         if name_ptr == 0 {
             return Ok(self.image_base);
         }
-        let name = read_str(mem, name_ptr, wide)?;
+        let name = self.name(mem, name_ptr, wide)?;
         Ok(match self.find_module_by_name(&name).map(|m| m.base) {
             Some(b) => b,
             // A system DLL a real process has loaded (or would have
@@ -1016,15 +1131,58 @@ impl<'a> Env<'a> {
             // *not* on this list still reports absent: naming an
             // unknown DLL is how a stub probes for a sandbox, and
             // the honest answer there is that it is not there.
-            None if is_system_dll(&name) => {
-                let base = self.next_module_base(mem);
-                match self.create_module(mem, &name, base) {
-                    Ok(()) => base,
-                    Err(_) => 0,
-                }
-            }
+            None if is_system_dll(&name) => self.load_module(mem, &name),
             None => 0,
         })
+    }
+
+    /// Load a library that is not loaded yet and return its base, 0 when there
+    /// is no room for it.
+    fn load_module(&mut self, mem: &mut Mem, name: &str) -> u32 {
+        match self.next_module_base(mem) {
+            Some(base) if self.create_module(mem, name, base).is_ok() => base,
+            _ => 0,
+        }
+    }
+
+    /// A name an export was given: a library, a function or a path. Charged by
+    /// length.
+    fn name(&mut self, mem: &mut Mem, addr: u32, wide: bool) -> Result<String, Stop> {
+        let name = read_str(mem, addr, wide)?;
+        self.bulk_bytes += LOOKUP_CHARGE + name.len() as u64 * LOOKUP_CHARGE / 4;
+        Ok(name)
+    }
+
+    /// The bytes of a NUL-terminated string, however long, without the
+    /// terminator. Charged by length, when it ends in a fault too.
+    fn string(&mut self, mem: &mut Mem, addr: u32, wide: bool) -> Result<Vec<u8>, Stop> {
+        let mut out = Vec::new();
+        let read = loop {
+            let at = addr.wrapping_add(out.len() as u32);
+            let c = if wide {
+                mem.read_u16(at)
+            } else {
+                mem.read_u8(at).map(u16::from)
+            };
+            match c {
+                Ok(0) => break Ok(()),
+                Ok(c) if wide => out.extend_from_slice(&c.to_le_bytes()),
+                Ok(c) => out.push(c as u8),
+                Err(f) => break Err(Stop::Fault(f)),
+            }
+        };
+        self.bulk_bytes += LOOKUP_CHARGE + out.len() as u64 * LOOKUP_CHARGE / 4;
+        read.map(|()| out)
+    }
+
+    fn add_trap(&mut self, addr: u32, trap: Trap) {
+        self.by_name
+            .entry(trap.module.clone())
+            .or_default()
+            .entry(trap.name.clone())
+            .and_modify(|lowest| *lowest = addr.min(*lowest))
+            .or_insert(addr);
+        self.traps.insert(addr, trap);
     }
 
     /// The library and the export that the address `addr` stands for, if it is
@@ -1075,7 +1233,11 @@ impl<'a> Env<'a> {
             used += entry_cost(ename);
         }
 
-        if let Some((_, list)) = EXTRA_EXPORTS.iter().find(|(m, _)| *m == name) {
+        let preloaded = EXTRA_EXPORTS.iter().find(|(m, _)| *m == name);
+        let list = preloaded
+            .map(|(_, list)| *list)
+            .or_else(|| loaded_export_list(name));
+        if let Some(list) = list {
             let known: std::collections::HashSet<&str> =
                 implemented.iter().map(|(n, ..)| *n).collect();
             for ename in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -1122,13 +1284,17 @@ impl<'a> Env<'a> {
         // answer an import by ordinal, which a stub resolves by indexing the
         // export table itself: past `NumberOfFunctions` it takes a fallback
         // that does not exist on Windows. Such a module gets nameless slots
-        // after its named exports, up to `ANON_ORDINALS` functions.
-        let anon = if EXTRA_EXPORTS.iter().any(|(m, _)| *m == name) {
-            0
+        // after its named exports, up to `ANON_ORDINALS` functions. With a
+        // list of names for a module made on load, the nameless ordinals come
+        // first instead (see `LOADED_EXPORTS`).
+        let (before, after) = if EXTRA_EXPORTS.iter().any(|(m, _)| *m == name) {
+            (0, 0)
+        } else if loaded_export_list(&name).is_some() {
+            (ANON_ORDINALS, 0)
         } else {
-            ANON_ORDINALS.saturating_sub(n)
+            (0, ANON_ORDINALS.saturating_sub(n))
         };
-        let total = n + anon;
+        let total = before + n + after;
         let funcs_rva = ed_rva + 40;
         let names_rva = funcs_rva + total * 4;
         let ords_rva = names_rva + n * 4;
@@ -1150,15 +1316,15 @@ impl<'a> Env<'a> {
         let mut str_rva = strings_rva;
         for (i, (ename, api, argc)) in exports.iter().enumerate() {
             let i = i as u32;
-            mem.write_u32(base + funcs_rva + i * 4, trap - base)
+            mem.write_u32(base + funcs_rva + (before + i) * 4, trap - base)
                 .map_err(Stop::Fault)?;
             mem.write_u32(base + names_rva + i * 4, str_rva)
                 .map_err(Stop::Fault)?;
-            mem.write_u16(base + ords_rva + i * 2, i as u16)
+            mem.write_u16(base + ords_rva + i * 2, (before + i) as u16)
                 .map_err(Stop::Fault)?;
             write_c_str(mem, base + str_rva, ename)?;
             str_rva += ename.len() as u32 + 1;
-            self.traps.insert(
+            self.add_trap(
                 trap,
                 Trap {
                     api: *api,
@@ -1169,10 +1335,11 @@ impl<'a> Env<'a> {
             );
             trap += TRAP_STRIDE;
         }
-        for i in n..total {
+        // The slots with no name: each a trap called `#ordinal`.
+        for i in (0..before).chain(before + n..total) {
             mem.write_u32(base + funcs_rva + i * 4, trap - base)
                 .map_err(Stop::Fault)?;
-            self.traps.insert(
+            self.add_trap(
                 trap,
                 Trap {
                     api: None,
@@ -1252,9 +1419,9 @@ impl<'a> Env<'a> {
             .map_err(Stop::Fault)?; // NtTib.StackLimit [obs]
         mem.write_u32(TEB_BASE + 0x18, TEB_BASE)
             .map_err(Stop::Fault)?; // NtTib.Self [obs]
-        mem.write_u32(TEB_BASE + 0x20, 0x0000_0abc)
+        mem.write_u32(TEB_BASE + 0x20, PROCESS_ID)
             .map_err(Stop::Fault)?; // ClientId.UniqueProcess: ClientId at 0x20 [dbg], member order [obs]
-        mem.write_u32(TEB_BASE + 0x24, 0x0000_0def)
+        mem.write_u32(TEB_BASE + 0x24, THREAD_ID)
             .map_err(Stop::Fault)?; // ClientId.UniqueThread [obs]
         mem.write_u32(TEB_BASE + 0x30, PEB_BASE)
             .map_err(Stop::Fault)?; // ProcessEnvironmentBlock [dbg]
@@ -1378,25 +1545,28 @@ impl<'a> Env<'a> {
         if size == 0 || size > 512 << 20 {
             return 0;
         }
-        let rounded = (size + PAGE_SIZE as u32 - 1) & !(PAGE_SIZE as u32 - 1);
+        // From the page `addr` is in to the one its last byte is in.
+        let into = addr & (PAGE_SIZE as u32 - 1);
+        let rounded = (into + size).next_multiple_of(PAGE_SIZE as u32);
         let base = if addr != 0 {
-            addr & !(PAGE_SIZE as u32 - 1)
+            self.bulk_bytes += pages_charge(rounded);
+            addr - into
         } else {
             // An image may be based inside the allocator's range (0x01000000
             // is a common base); Windows never hands out memory that is
-            // already mapped, so step over it. Each page looked at is charged
-            // like a page copied: a stub that maps pages in the way would
-            // otherwise make every call search the whole range for free.
+            // already mapped, so step over it. Each page looked at is charged:
+            // a stub that maps pages in the way would otherwise make every
+            // call search the whole range for free.
             let mut b = self.heap_next;
             loop {
                 if b.saturating_add(rounded) >= HEAP_LIMIT {
                     return 0;
                 }
                 let Some(hit) = mem.first_mapped(b, rounded) else {
-                    self.bulk_bytes += u64::from(rounded);
+                    self.bulk_bytes += pages_charge(rounded);
                     break;
                 };
-                self.bulk_bytes += u64::from(hit.saturating_sub(b)) + PAGE_SIZE as u64;
+                self.bulk_bytes += pages_charge(hit.saturating_sub(b)) + LOOKUP_CHARGE;
                 b = (hit + PAGE_SIZE as u32).next_multiple_of(ALLOC_GRANULARITY);
             }
             self.heap_next = b + rounded + PAGE_SIZE as u32; // guard page
@@ -1405,17 +1575,102 @@ impl<'a> Env<'a> {
         if mem.map(base, rounded).is_err() {
             return 0;
         }
-        self.allocations.push((base, rounded));
+        // A stub reserves a region and commits it in the same place, any
+        // number of times: one entry for each address.
+        self.bulk_bytes += self.allocations.len() as u64 * SCAN_CHARGE;
+        match self.allocations.iter_mut().find(|(b, _)| *b == base) {
+            Some((_, size)) => *size = rounded.max(*size),
+            None => self.allocations.push((base, rounded)),
+        }
         base
+    }
+
+    /// What `page` is in: the base of the image, module or allocation, the size
+    /// of the run of alike pages from `page` to its end, and whether it is an
+    /// image. A page in none of them is a region of its own.
+    fn region_at(&mut self, mem: &Mem, page: u32) -> (u32, u32, bool) {
+        self.bulk_bytes += (self.modules.len() + self.allocations.len()) as u64 * SCAN_CHARGE;
+        let holds = |&(base, size): &(u32, u32)| page >= base && page - base < size;
+        let image = std::iter::once((self.image_base, self.image_size))
+            .chain(self.modules.iter().map(|m| (m.base, m.size)))
+            .find(holds);
+        let Some((base, size)) = image.or_else(|| self.allocations.iter().copied().find(holds))
+        else {
+            return (page, PAGE_SIZE as u32, false);
+        };
+        let left = size - (page - base);
+        let read_only = mem.is_read_only(page);
+        let mut region = PAGE_SIZE as u32;
+        while region < left {
+            let Some(next) = page.checked_add(region) else {
+                break;
+            };
+            if !mem.is_mapped(next, 1) || mem.is_read_only(next) != read_only {
+                break;
+            }
+            region += PAGE_SIZE as u32;
+        }
+        self.bulk_bytes += pages_charge(region);
+        (base, region, image.is_some())
+    }
+
+    /// Set the write protection of the pages of a range, and return what
+    /// Windows calls the protection the first of them had.
+    fn protect(&mut self, mem: &mut Mem, addr: u32, size: u32, new: u32) -> u32 {
+        self.bulk_bytes += pages_charge(size);
+        // Only write protection is modelled. The previous protection is
+        // "everything", except on a read-only page, so that a stub that saves
+        // and restores it puts back what it found.
+        let was = if mem.is_read_only(addr) { 0x02 } else { 0x40 };
+        // PAGE_READWRITE, WRITECOPY, EXECUTE_READWRITE, EXECUTE_WRITECOPY.
+        let writable = new & 0xcc != 0;
+        mem.set_read_only(addr, size, !writable);
+        was
+    }
+
+    /// Whether `addr` is the entry point of an EXE laid out at the start of an
+    /// allocation, entered from `from` outside it. A copy of the running file's
+    /// own headers is the stub moving itself, not another program.
+    pub fn is_placed_program_entry(&mut self, mem: &mut Mem, from: u32, addr: u32) -> bool {
+        const IMAGE_FILE_DLL: u16 = 0x2000;
+        self.bulk_bytes += self.allocations.len() as u64 * SCAN_CHARGE;
+        let holds = |&&(base, size): &&(u32, u32)| addr >= base && addr - base < size;
+        let Some(&(base, size)) = self.allocations.iter().find(holds) else {
+            return false;
+        };
+        if size < 0x200 || (from >= base && from - base < size) || mem.snapshot(base, 2) != *b"MZ" {
+            return false;
+        }
+        let pe = mem.read_u32(base.wrapping_add(0x3c)).unwrap_or(u32::MAX);
+        // Signature, COFF header and the optional header up to the entry point.
+        if pe > size.min(0x1000) - 44 {
+            return false;
+        }
+        let at = base.wrapping_add(pe);
+        let entry = mem.read_u32(at.wrapping_add(40)).unwrap_or(0);
+        if mem.snapshot(at, 4) != *b"PE\0\0"
+            || mem.read_u16(at.wrapping_add(22)).unwrap_or(IMAGE_FILE_DLL) & IMAGE_FILE_DLL != 0
+            || mem.read_u16(at.wrapping_add(24)).ok() != Some(0x10b)
+            || entry == 0
+            || base.wrapping_add(entry) != addr
+        {
+            return false;
+        }
+        let headers = (pe as usize + 0x78).min(self.file.len());
+        mem.snapshot(base, headers) != self.file[..headers]
     }
 
     /// Bytes moved by block-copy APIs since the last call, and reset.
     ///
-    /// The driver turns this into ticks so the budget bounds WORK rather than
-    /// call count. Without it a stub reaches the same total copying in one
-    /// `memcpy` per tick that a `rep movsb` would be charged the full price for.
+    /// The driver turns this into ticks ([`BULK_BYTES_PER_TICK`]) so the budget
+    /// bounds work rather than call count.
     pub fn take_bulk_bytes(&mut self) -> u64 {
         std::mem::take(&mut self.bulk_bytes)
+    }
+
+    /// The bytes of arguments the export at trap `addr` removes from the stack.
+    pub fn argument_bytes(&self, addr: u32) -> u32 {
+        self.traps.get(&addr).map_or(0, |t| u32::from(t.argc) * 4)
     }
 
     /// Service the call at a trap address. The instruction pointer is at the
@@ -1453,16 +1708,10 @@ impl<'a> Env<'a> {
             Api::Const(v) => v,
             Api::LoadLibrary { wide } => {
                 let p = arg(cpu, mem, 0)?;
-                let name = read_str(mem, p, wide)?;
+                let name = self.name(mem, p, wide)?;
                 match self.find_module_by_name(&name).map(|m| m.base) {
                     Some(b) => b,
-                    None => {
-                        let base = self.next_module_base(mem);
-                        match self.create_module(mem, &name, base) {
-                            Ok(()) => base,
-                            Err(_) => 0,
-                        }
-                    }
+                    None => self.load_module(mem, &name),
                 }
             }
             Api::GetProcAddress => {
@@ -1501,6 +1750,43 @@ impl<'a> Env<'a> {
                 let path = "C:\\sample.exe";
                 write_str(mem, buf, path, wide, cap)?
             }
+            Api::GetFullPathName { wide } => {
+                let name = arg(cpu, mem, 0)?;
+                let cap = arg(cpu, mem, 1)?;
+                let buf = arg(cpu, mem, 2)?;
+                let part = arg(cpu, mem, 3)?;
+                let name = self.name(mem, name, wide)?;
+                let unc = name.starts_with("\\\\");
+                let full = match name {
+                    n if n.is_empty() || unc || n.get(1..2) == Some(":") => n,
+                    n if n.starts_with(['\\', '/']) => format!("C:{n}"),
+                    n => format!("C:\\{n}"),
+                };
+                let len = full.chars().count() as u32;
+                if len == 0 {
+                    0
+                } else if len >= cap {
+                    // The size needed, with the terminator.
+                    len + 1
+                } else {
+                    write_str(mem, buf, &full, wide, cap)?;
+                    if part != 0 {
+                        let step = if wide { 2 } else { 1 };
+                        let file = full
+                            .chars()
+                            .rev()
+                            .take_while(|&c| c != '\\' && c != '/')
+                            .count() as u32;
+                        let at = if file == 0 {
+                            0
+                        } else {
+                            buf.wrapping_add((len - file) * step)
+                        };
+                        mem.write_u32(part, at).map_err(Stop::Fault)?;
+                    }
+                    len
+                }
+            }
             Api::VirtualAlloc { ex } => {
                 let first = u32::from(ex);
                 let addr = arg(cpu, mem, first)?;
@@ -1514,46 +1800,47 @@ impl<'a> Env<'a> {
                 let size = arg(cpu, mem, first + 1)?;
                 let new = arg(cpu, mem, first + 2)?;
                 let old = arg(cpu, mem, first + 3)?;
-                // Only write protection is modelled. The previous protection
-                // is "everything", except on a read-only page, so that a stub
-                // that saves and restores it puts back what it found.
-                let was = if mem.is_read_only(addr) { 0x02 } else { 0x40 };
-                if old != 0 {
+                // Without a place for the old protection the call fails.
+                if old == 0 {
+                    self.last_error = ERROR_NOACCESS;
+                    0
+                } else {
+                    let was = self.protect(mem, addr, size, new);
                     mem.write_u32(old, was).map_err(Stop::Fault)?;
+                    1
                 }
-                // PAGE_READWRITE, WRITECOPY, EXECUTE_READWRITE, EXECUTE_WRITECOPY.
-                let writable = new & 0xcc != 0;
-                mem.set_read_only(addr, size, !writable);
-                1
             }
             Api::VirtualQuery => {
                 let addr = arg(cpu, mem, 0)?;
                 let mbi = arg(cpu, mem, 1)?;
                 let page = addr & !(PAGE_SIZE as u32 - 1);
                 let committed = mem.is_mapped(page, 1);
+                let (base, region, image) = self.region_at(mem, page);
                 // The guest's pointer: its fields can lie past 4 GiB, where
                 // the wrapped address faults.
                 let f = |off: u32| mbi.wrapping_add(off);
                 mem.write_u32(mbi, page).map_err(Stop::Fault)?; // BaseAddress
-                mem.write_u32(f(4), page).map_err(Stop::Fault)?; // AllocationBase
+                mem.write_u32(f(4), base).map_err(Stop::Fault)?; // AllocationBase
                 mem.write_u32(f(8), 0x40).map_err(Stop::Fault)?; // AllocationProtect
-                mem.write_u32(f(12), PAGE_SIZE as u32)
-                    .map_err(Stop::Fault)?; // RegionSize
+                mem.write_u32(f(12), region).map_err(Stop::Fault)?; // RegionSize
                 mem.write_u32(f(16), if committed { 0x1000 } else { 0x10000 })
                     .map_err(Stop::Fault)?; // State
                 mem.write_u32(f(20), 0x40).map_err(Stop::Fault)?; // Protect
-                mem.write_u32(f(24), 0x20000).map_err(Stop::Fault)?; // Type
+                // MEM_IMAGE or MEM_PRIVATE.
+                mem.write_u32(f(24), if image { 0x100_0000 } else { 0x2_0000 })
+                    .map_err(Stop::Fault)?; // Type
                 28
             }
             Api::HeapCreate => PROCESS_HEAP,
             Api::GetProcessHeap => PROCESS_HEAP,
+            // The heap functions give a block for a size of 0 too.
             Api::HeapAlloc => {
-                let size = arg(cpu, mem, 2)?;
+                let size = arg(cpu, mem, 2)?.max(1);
                 self.alloc(mem, 0, size)
             }
             Api::HeapReAlloc => {
                 let old = arg(cpu, mem, 2)?;
-                let size = arg(cpu, mem, 3)?;
+                let size = arg(cpu, mem, 3)?.max(1);
                 let new = self.alloc(mem, 0, size);
                 if new != 0 && old != 0 {
                     self.bulk_bytes += (self.allocations.len() as u64).saturating_mul(SCAN_CHARGE);
@@ -1564,6 +1851,7 @@ impl<'a> Env<'a> {
                         .map(|&(_, s)| s.min(size))
                         .unwrap_or(0);
                     if keep > 0 {
+                        self.bulk_bytes += u64::from(keep);
                         let bytes = mem.snapshot(old, keep as usize);
                         mem.write_bytes(new, &bytes).map_err(Stop::Fault)?;
                     }
@@ -1572,12 +1860,19 @@ impl<'a> Env<'a> {
             }
             Api::HeapFree => 1,
             Api::LocalAlloc | Api::GlobalAlloc => {
-                let size = arg(cpu, mem, 1)?;
+                let size = arg(cpu, mem, 1)?.max(1);
                 self.alloc(mem, 0, size)
             }
             Api::CrtMalloc => {
-                let size = arg(cpu, mem, 0)?;
+                let size = arg(cpu, mem, 0)?.max(1);
                 self.alloc(mem, 0, size)
+            }
+            Api::CrtCalloc => {
+                let (count, size) = (arg(cpu, mem, 0)?, arg(cpu, mem, 1)?);
+                match count.checked_mul(size) {
+                    Some(bytes) => self.alloc(mem, 0, bytes.max(1)),
+                    None => 0,
+                }
             }
             Api::GetLocaleInfo { wide } => {
                 let buf = arg(cpu, mem, 2)?;
@@ -1601,23 +1896,44 @@ impl<'a> Env<'a> {
                 }
                 cell
             }
-            Api::CharNext => {
+            Api::CharNext { wide } => {
                 let p = arg(cpu, mem, 0)?;
                 // Past the terminator is still the terminator, which is what
                 // the real one does at the end of a string.
-                if mem.read_u8(p).map_err(Stop::Fault)? == 0 {
-                    p
+                let at_end = if wide {
+                    mem.read_u16(p).map_err(Stop::Fault)? == 0
                 } else {
-                    p.wrapping_add(1)
+                    mem.read_u8(p).map_err(Stop::Fault)? == 0
+                };
+                match (at_end, wide) {
+                    (true, _) => p,
+                    (false, true) => p.wrapping_add(2),
+                    (false, false) => p.wrapping_add(1),
                 }
             }
             Api::CrtStrncpy => {
                 let dst = arg(cpu, mem, 0)?;
                 let src = arg(cpu, mem, 1)?;
-                let n = arg(cpu, mem, 2)?.min(1 << 20);
-                let bytes = mem.snapshot(src, n as usize);
+                let n = arg(cpu, mem, 2)?.min(64 << 20);
+                self.bulk_bytes += u64::from(n);
+                let mut bytes = mem.snapshot(src, n as usize);
+                // Zeros up to `n`, and no terminator when there is no room.
                 let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                mem.write_bytes(dst, &bytes[..cut]).map_err(Stop::Fault)?;
+                bytes[cut..].fill(0);
+                mem.write_bytes(dst, &bytes).map_err(Stop::Fault)?;
+                dst
+            }
+            Api::LstrCpyN { wide } => {
+                let dst = arg(cpu, mem, 0)?;
+                let src = arg(cpu, mem, 1)?;
+                let n = arg(cpu, mem, 2)? as usize;
+                if n > 0 {
+                    let width = if wide { 2 } else { 1 };
+                    let mut s = self.string(mem, src, wide)?;
+                    s.truncate((n - 1).saturating_mul(width));
+                    s.resize(s.len() + width, 0);
+                    mem.write_bytes(dst, &s).map_err(Stop::Fault)?;
+                }
                 dst
             }
             Api::MemFree => 0,
@@ -1647,6 +1963,17 @@ impl<'a> Env<'a> {
                     .map_err(Stop::Fault)?;
                 1
             }
+            Api::QueryPerformanceFrequency => {
+                let p = arg(cpu, mem, 0)?;
+                let hz = 3_579_545u64; // the ACPI timer's
+                mem.write_whole(p, &hz.to_le_bytes()).map_err(Stop::Fault)?;
+                1
+            }
+            Api::CheckRemoteDebuggerPresent => {
+                let present = arg(cpu, mem, 1)?;
+                mem.write_u32(present, 0).map_err(Stop::Fault)?;
+                1
+            }
             Api::IsDebuggerPresent => 0,
             Api::GetLastError => self.last_error,
             Api::SetLastError => {
@@ -1655,7 +1982,7 @@ impl<'a> Env<'a> {
             }
             Api::GetCurrentProcess => INVALID_HANDLE,
             Api::GetCurrentThread => 0xffff_fffe,
-            Api::GetCurrentProcessId => 0x0abc,
+            Api::GetCurrentProcessId => PROCESS_ID,
             Api::GetCommandLine { wide } => {
                 if wide {
                     let n = write_str(mem, ENV_BASE + 0x80, "\"C:\\sample.exe\"", true, 0x40)?;
@@ -1680,8 +2007,12 @@ impl<'a> Env<'a> {
                 mem.write_u32(f(4), PAGE_SIZE as u32).map_err(Stop::Fault)?; // dwPageSize
                 mem.write_u32(f(8), 0x0001_0000).map_err(Stop::Fault)?; // lpMinimumApplicationAddress
                 mem.write_u32(f(12), 0x7ffe_0000).map_err(Stop::Fault)?; // lpMaximumApplicationAddress
+                mem.write_u32(f(16), 1).map_err(Stop::Fault)?; // dwActiveProcessorMask
                 mem.write_u32(f(20), 1).map_err(Stop::Fault)?; // dwNumberOfProcessors
-                mem.write_u32(f(32), 0x1000).map_err(Stop::Fault)?; // dwAllocationGranularity
+                mem.write_u32(f(24), 586).map_err(Stop::Fault)?; // dwProcessorType
+                mem.write_u32(f(28), ALLOC_GRANULARITY)
+                    .map_err(Stop::Fault)?; // dwAllocationGranularity
+                mem.write_u32(f(32), 6).map_err(Stop::Fault)?; // wProcessorLevel, wProcessorRevision
                 0
             }
             Api::GetSystemTimeAsFileTime => {
@@ -1737,7 +2068,10 @@ impl<'a> Env<'a> {
                     0
                 }
             }
-            Api::Sleep => 0,
+            Api::Sleep => {
+                self.tick = self.tick.wrapping_add(arg(cpu, mem, 0)?);
+                0
+            }
             Api::CloseHandle => {
                 let h = arg(cpu, mem, 0)?;
                 self.open_files.remove(&h);
@@ -1745,7 +2079,7 @@ impl<'a> Env<'a> {
             }
             Api::CreateFile { wide } => {
                 let p = arg(cpu, mem, 0)?;
-                let path = read_str(mem, p, wide)?;
+                let path = self.name(mem, p, wide)?;
                 if self.is_own_path(&path) {
                     if self.open_files.len() >= MAX_OPEN_FILES {
                         self.last_error = ERROR_TOO_MANY_OPEN_FILES;
@@ -1809,24 +2143,46 @@ impl<'a> Env<'a> {
                 let dist = arg(cpu, mem, 1)? as i32;
                 let method = arg(cpu, mem, 3)?;
                 let len = self.file.len() as i64;
-                let cur = self.open_files.get(&h).copied().unwrap_or(0) as i64;
-                let base = match method {
-                    1 => cur, // FILE_CURRENT
-                    2 => len, // FILE_END
-                    _ => 0,   // FILE_BEGIN
-                };
-                let pos = (base + dist as i64).clamp(0, len) as u32;
-                if self.open_files.contains_key(&h) {
-                    self.open_files.insert(h, pos);
+                match self.open_files.get_mut(&h) {
+                    Some(at) => {
+                        let base = match method {
+                            1 => i64::from(*at), // FILE_CURRENT
+                            2 => len,            // FILE_END
+                            _ => 0,              // FILE_BEGIN
+                        };
+                        *at = (base + dist as i64).clamp(0, len) as u32;
+                        *at
+                    }
+                    None => {
+                        self.last_error = ERROR_INVALID_HANDLE;
+                        INVALID_HANDLE // INVALID_SET_FILE_POINTER
+                    }
                 }
-                pos
             }
-            Api::GetFileSize => {
-                let high = arg(cpu, mem, 1)?;
-                if high != 0 {
-                    mem.write_u32(high, 0).map_err(Stop::Fault)?;
+            Api::GetFileSize | Api::GetFileSizeEx => {
+                let ex = api == Api::GetFileSizeEx;
+                let h = arg(cpu, mem, 0)?;
+                let out = arg(cpu, mem, 1)?;
+                if !self.open_files.contains_key(&h) {
+                    self.last_error = ERROR_INVALID_HANDLE;
+                    // FALSE, or INVALID_FILE_SIZE.
+                    if ex { 0 } else { INVALID_HANDLE }
+                } else if ex {
+                    // The whole size goes to the second argument.
+                    mem.write_whole(out, &(self.file.len() as u64).to_le_bytes())
+                        .map_err(Stop::Fault)?;
+                    1
+                } else {
+                    if out != 0 {
+                        mem.write_u32(out, 0).map_err(Stop::Fault)?;
+                    }
+                    self.file.len() as u32
                 }
-                self.file.len() as u32
+            }
+            Api::IsBadPtr => {
+                let (p, size) = (arg(cpu, mem, 0)?, arg(cpu, mem, 1)?);
+                self.bulk_bytes += pages_charge(size);
+                u32::from(size != 0 && !mem.is_mapped(p, size))
             }
             Api::GetFileAttributesEx { wide } => {
                 // The program's own file exists and reports a size; every other
@@ -1834,7 +2190,7 @@ impl<'a> Env<'a> {
                 // before unpacking (Alienyze does) needs the success answer, not
                 // the "file not found" that stops it.
                 let p = arg(cpu, mem, 0)?;
-                let path = read_str(mem, p, wide)?;
+                let path = self.name(mem, p, wide)?;
                 let out = arg(cpu, mem, 2)?;
                 if self.is_own_path(&path) && out != 0 {
                     // WIN32_FILE_ATTRIBUTE_DATA: attributes, three FILETIMEs,
@@ -1860,24 +2216,24 @@ impl<'a> Env<'a> {
             }
             Api::MapViewOfFile => {
                 let h = arg(cpu, mem, 0)?;
-                if h != MAPPING_HANDLE_BASE {
-                    0
-                } else {
-                    // Map the whole file, which is what a stub that maps itself
-                    // wants; the size argument is a maximum, and 0 means "all".
-                    let want = arg(cpu, mem, 4)?;
-                    let len = if want == 0 {
-                        self.file.len() as u32
-                    } else {
-                        (want as usize).min(self.file.len()) as u32
-                    };
-                    let base = self.alloc(mem, 0, len.max(1));
-                    if base != 0 {
-                        self.bulk_bytes += u64::from(len);
-                        let bytes = self.file[..len as usize].to_vec();
-                        mem.write_bytes(base, &bytes).map_err(Stop::Fault)?;
+                let (high, low) = (arg(cpu, mem, 2)?, arg(cpu, mem, 3)?);
+                let file = self.file;
+                match file.get(low as usize..) {
+                    Some(from) if h == MAPPING_HANDLE_BASE && high == 0 => {
+                        // The size is a maximum, and 0 is the rest of the file.
+                        let want = arg(cpu, mem, 4)?;
+                        let part = match want {
+                            0 => from,
+                            _ => &from[..from.len().min(want as usize)],
+                        };
+                        let base = self.alloc(mem, 0, (part.len() as u32).max(1));
+                        if base != 0 {
+                            self.bulk_bytes += part.len() as u64;
+                            mem.write_bytes(base, part).map_err(Stop::Fault)?;
+                        }
+                        base
                     }
-                    base
+                    _ => 0,
                 }
             }
             Api::GetStdHandle => 0x0000_0007,
@@ -1902,33 +2258,40 @@ impl<'a> Env<'a> {
             Api::EncodePointer => arg(cpu, mem, 0)? ^ POINTER_COOKIE,
             Api::LstrLen { wide } => {
                 let p = arg(cpu, mem, 0)?;
-                read_str(mem, p, wide)?.chars().count() as u32
+                let bytes = self.string(mem, p, wide)?.len() as u32;
+                if wide { bytes / 2 } else { bytes }
             }
-            Api::LstrCpy { wide } => {
+            Api::LstrCpy { wide } | Api::LstrCat { wide } => {
                 let dst = arg(cpu, mem, 0)?;
                 let src = arg(cpu, mem, 1)?;
-                let s = read_str(mem, src, wide)?;
-                write_str(mem, dst, &s, wide, u32::MAX)?;
-                dst
-            }
-            Api::LstrCat { wide } => {
-                let dst = arg(cpu, mem, 0)?;
-                let src = arg(cpu, mem, 1)?;
-                let a = read_str(mem, dst, wide)?;
-                let b = read_str(mem, src, wide)?;
-                let joined = format!("{a}{b}");
-                write_str(mem, dst, &joined, wide, u32::MAX)?;
+                let mut at = dst;
+                if matches!(api, Api::LstrCat { .. }) {
+                    at = at.wrapping_add(self.string(mem, dst, wide)?.len() as u32);
+                }
+                let mut s = self.string(mem, src, wide)?;
+                s.extend_from_slice(if wide { &[0, 0] } else { &[0] });
+                mem.write_bytes(at, &s).map_err(Stop::Fault)?;
                 dst
             }
             Api::LstrCmpi { wide } => {
                 let (pa, pb) = (arg(cpu, mem, 0)?, arg(cpu, mem, 1)?);
-                let a = read_str(mem, pa, wide)?.to_ascii_lowercase();
-                let b = read_str(mem, pb, wide)?.to_ascii_lowercase();
-                match a.cmp(&b) {
-                    std::cmp::Ordering::Less => (-1i32) as u32,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                }
+                let mut a = self.name(mem, pa, wide)?;
+                let mut b = self.name(mem, pb, wide)?;
+                a.make_ascii_lowercase();
+                b.make_ascii_lowercase();
+                a.cmp(&b) as i32 as u32
+            }
+            Api::CrtStrcmp => {
+                let (pa, pb) = (arg(cpu, mem, 0)?, arg(cpu, mem, 1)?);
+                let a = self.string(mem, pa, false)?;
+                a.cmp(&self.string(mem, pb, false)?) as i32 as u32
+            }
+            Api::CrtMemcmp => {
+                let (pa, pb) = (arg(cpu, mem, 0)?, arg(cpu, mem, 1)?);
+                let n = arg(cpu, mem, 2)?.min(64 << 20);
+                self.bulk_bytes += 2 * u64::from(n);
+                let a = mem.snapshot(pa, n as usize);
+                a.cmp(&mem.snapshot(pb, n as usize)) as i32 as u32
             }
             Api::Memcpy | Api::RtlMoveMemory => {
                 let dst = arg(cpu, mem, 0)?;
@@ -1956,7 +2319,19 @@ impl<'a> Env<'a> {
                 mem.write_bytes(dst, &bytes).map_err(Stop::Fault)?;
                 0
             }
-            Api::NtProtect => 0, // STATUS_SUCCESS
+            Api::NtProtect => {
+                // NtProtectVirtualMemory(ProcessHandle, *BaseAddress,
+                // *RegionSize, NewProtect, *OldProtect)
+                let base_ptr = arg(cpu, mem, 1)?;
+                let size_ptr = arg(cpu, mem, 2)?;
+                let new = arg(cpu, mem, 3)?;
+                let old = arg(cpu, mem, 4)?;
+                let addr = mem.read_u32(base_ptr).map_err(Stop::Fault)?;
+                let size = mem.read_u32(size_ptr).map_err(Stop::Fault)?;
+                let was = self.protect(mem, addr, size, new);
+                mem.write_u32(old, was).map_err(Stop::Fault)?;
+                0 // STATUS_SUCCESS
+            }
             Api::NtAllocate => {
                 // NtAllocateVirtualMemory(ProcessHandle, *BaseAddress, ZeroBits,
                 // *RegionSize, AllocationType, Protect)
@@ -1969,16 +2344,29 @@ impl<'a> Env<'a> {
                     0xc000_0017u32 // STATUS_NO_MEMORY
                 } else {
                     mem.write_u32(base_ptr, got).map_err(Stop::Fault)?;
+                    // The size comes back in whole pages.
+                    let pages = (want % PAGE_SIZE as u32 + size).next_multiple_of(PAGE_SIZE as u32);
+                    mem.write_u32(size_ptr, pages).map_err(Stop::Fault)?;
                     0
                 }
             }
             Api::NtQueryInformationProcess => {
-                // Anti-debug queries (ProcessDebugPort and friends): a zeroed
-                // buffer is the "not being debugged" answer.
+                let class = arg(cpu, mem, 1)?;
                 let buf = arg(cpu, mem, 2)?;
-                let len = arg(cpu, mem, 3)?.min(64);
-                let zero = vec![0u8; len as usize];
-                mem.write_bytes(buf, &zero).map_err(Stop::Fault)?;
+                let len = arg(cpu, mem, 3)?.min(64) as usize;
+                let mut info = [0u8; 64];
+                match class {
+                    // ProcessBasicInformation: PebBaseAddress, UniqueProcessId.
+                    0 => {
+                        info[4..8].copy_from_slice(&PEB_BASE.to_le_bytes());
+                        info[16..20].copy_from_slice(&PROCESS_ID.to_le_bytes());
+                    }
+                    // ProcessDebugFlags, which is 1 without a debugger.
+                    0x1f => info[0] = 1,
+                    // The debug port and the others: 0 is "none".
+                    _ => {}
+                }
+                mem.write_bytes(buf, &info[..len]).map_err(Stop::Fault)?;
                 0
             }
         };
@@ -2020,7 +2408,8 @@ impl<'a> Env<'a> {
     ///
     /// Returns how many slots were bound. A malformed import directory binds
     /// what it can and stops: the file still runs on Windows up to the point
-    /// where its imports are wrong, and so does the emulation.
+    /// where its imports are wrong, and so does the emulation. The work counts
+    /// as bulk bytes, and stops where the budget of the run does.
     pub fn bind_imports(
         &mut self,
         mem: &mut Mem,
@@ -2046,20 +2435,17 @@ impl<'a> Env<'a> {
             if name_rva == 0 && first_thunk == 0 {
                 break; // the terminating all-zero descriptor
             }
-            let dll = match read_str(mem, base.wrapping_add(name_rva), false) {
+            let dll = match self.name(mem, base.wrapping_add(name_rva), false) {
                 Ok(n) if !n.is_empty() => n,
                 _ => continue,
             };
             let module_base = match self.find_module_by_name(&dll).map(|m| m.base) {
                 Some(b) => b,
-                None => {
-                    let b = self.next_module_base(mem);
-                    if self.create_module(mem, &dll, b).is_err() {
-                        continue;
-                    }
-                    b
-                }
+                None => self.load_module(mem, &dll),
             };
+            if module_base == 0 {
+                continue;
+            }
             // The name table is preferred, but a file whose `OriginalFirstThunk`
             // is zero (or which was bound) keeps the names in the IAT itself.
             let names_at = if orig_thunk != 0 {
@@ -2071,6 +2457,9 @@ impl<'a> Env<'a> {
                 continue;
             }
             for t in 0..MAX_THUNKS {
+                if self.bulk_bytes / BULK_BYTES_PER_TICK >= self.max_ticks || mem.at_capacity() {
+                    return Ok(bound);
+                }
                 let name_slot = base.wrapping_add(names_at).wrapping_add(t * 4);
                 let iat_slot = base.wrapping_add(first_thunk).wrapping_add(t * 4);
                 if !mem.is_mapped(name_slot, 4) || !mem.is_mapped(iat_slot, 4) {
@@ -2084,12 +2473,12 @@ impl<'a> Env<'a> {
                     format!("#{}", v & 0xffff)
                 } else {
                     // IMAGE_IMPORT_BY_NAME: a hint word, then the name.
-                    match read_str(mem, base.wrapping_add(v).wrapping_add(2), false) {
+                    match self.name(mem, base.wrapping_add(v).wrapping_add(2), false) {
                         Ok(n) if !n.is_empty() => n,
                         _ => break,
                     }
                 };
-                let addr = self.export_addr(module_base, &name);
+                let addr = self.export_addr(mem, module_base, &name);
                 mem.write_u32(iat_slot, addr).map_err(Stop::Fault)?;
                 bound += 1;
             }
@@ -2105,43 +2494,34 @@ impl<'a> Env<'a> {
         let name = if p < 0x1_0000 {
             format!("#{p}") // by ordinal
         } else {
-            read_str(mem, p, false)?
+            self.name(mem, p, false)?
         };
-        Ok(self.export_addr(hmod, &name))
+        Ok(self.export_addr(mem, hmod, &name))
     }
 
     /// Address of `name` in the module loaded at `module_base`, allocating a
-    /// fresh trap for an export the emulator has no implementation for.
-    fn export_addr(&mut self, hmod: u32, name: &str) -> u32 {
+    /// fresh trap for an export the module does not advertise. 0 when there is
+    /// no room for one.
+    fn export_addr(&mut self, mem: &mut Mem, hmod: u32, name: &str) -> u32 {
+        self.bulk_bytes += LOOKUP_CHARGE + self.modules.len() as u64 * SCAN_CHARGE;
         let Some(module_name) = self.find_module(hmod).map(|m| m.name.clone()) else {
             return 0;
         };
-        self.bulk_bytes += (self.traps.len() as u64).saturating_mul(SCAN_CHARGE);
-        // The lowest matching trap, not the first one iteration happens to
-        // reach. More than one can match (a module created twice under two
-        // spellings of its name, or an alias resolved after the export table
-        // was built), and `traps` is a hash map, whose order varies from run to
-        // run. Picking arbitrarily makes the *unpacked image* differ between
-        // runs, because the address lands in the import table the stub
-        // rebuilds; a scanner whose output is not reproducible cannot be
-        // differentially tested, and its hash-based signatures do not match
-        // twice. Lowest also means the module's own export table wins over a
-        // trap allocated later for an unknown name.
-        if let Some(addr) = self
-            .traps
-            .iter()
-            .filter(|(_, t)| t.module == module_name && t.name == name)
-            .map(|(&a, _)| a)
-            .min()
-        {
+        // The lowest trap of the name when there is more than one: the address
+        // lands in the import table the stub rebuilds, so it has to be the same
+        // on every run, and the module's own export table comes before a trap
+        // made later.
+        if let Some(&addr) = self.by_name.get(&module_name).and_then(|m| m.get(name)) {
             return addr;
         }
         let Some(m) = self.modules.iter_mut().find(|m| m.base == hmod) else {
             return 0;
         };
-        if m.trap_next >= m.base + m.size {
+        // The return sentinels follow the traps.
+        if m.trap_next >= m.base + RETURN_OFFSET || !mem.hold(TRAP_BYTES + 2 * name.len()) {
             return 0;
         }
+        self.bulk_bytes += APIS.len() as u64 * SCAN_CHARGE;
         let addr = m.trap_next;
         m.trap_next += TRAP_STRIDE;
         // The export was not one this module advertises, but the *name* may
@@ -2151,7 +2531,7 @@ impl<'a> Env<'a> {
         // calls working instead of stopping the run on an export whose
         // behaviour is known.
         let spec = APIS.iter().find(|s| s.name == name);
-        self.traps.insert(
+        self.add_trap(
             addr,
             Trap {
                 api: spec.map(|s| s.api),
@@ -2185,7 +2565,7 @@ impl<'a> Env<'a> {
         p == SAMPLE_PATH.to_ascii_lowercase() || base == "sample.exe"
     }
 
-    fn next_module_base(&self, mem: &Mem) -> u32 {
+    fn next_module_base(&mut self, mem: &Mem) -> Option<u32> {
         // Below the preloaded system DLLs, growing down, so a newly "loaded"
         // module never lands on one that is already mapped. Memory the stub
         // mapped there itself is stepped over: laying a module on it fails,
@@ -2195,13 +2575,21 @@ impl<'a> Env<'a> {
             .iter()
             .map(|m| m.base)
             .min()
-            .unwrap_or(0x7000_0000)
-            .saturating_sub(MODULE_SIZE);
-        while at > 0 && mem.any_mapped(at, MODULE_SIZE) {
-            at = at.saturating_sub(MODULE_SIZE);
+            .unwrap_or(0x7000_0000);
+        loop {
+            // Nothing is loaded at address 0.
+            at = at.checked_sub(MODULE_SIZE).filter(|&at| at != 0)?;
+            self.bulk_bytes += pages_charge(MODULE_SIZE);
+            if !mem.any_mapped(at, MODULE_SIZE) {
+                return Some(at);
+            }
         }
-        at
     }
+}
+
+/// What looking at every page of `len` bytes is charged.
+fn pages_charge(len: u32) -> u64 {
+    u64::from(len.div_ceil(PAGE_SIZE as u32)) * LOOKUP_CHARGE
 }
 
 fn map(mem: &mut Mem, addr: u32, len: u32) -> Result<(), Stop> {
@@ -2300,8 +2688,7 @@ fn write_c_str(mem: &mut Mem, addr: u32, s: &str) -> Result<(), Stop> {
     mem.write_bytes(addr, &b).map_err(Stop::Fault)
 }
 
-/// Read a NUL-terminated string, ANSI or UTF-16. Bounded so a pointer into
-/// uninitialised memory cannot produce an unbounded read.
+/// Read a NUL-terminated name, ANSI or UTF-16, cut at 1024 characters.
 fn read_str(mem: &mut Mem, addr: u32, wide: bool) -> Result<String, Stop> {
     const MAX: u32 = 1024;
     let mut out = String::new();
@@ -2573,7 +2960,7 @@ mod tests {
     #[test]
     fn an_export_resolves_to_the_same_address_whatever_the_map_order() {
         let resolve = |ascending: bool| -> u32 {
-            let (_mem, mut env) = env();
+            let (mut mem, mut env) = env();
             let hmod = env
                 .modules
                 .iter()
@@ -2581,7 +2968,7 @@ mod tests {
                 .map(|m| m.base)
                 .expect("kernel32 is preloaded");
             let dup = |env: &mut Env, addr: u32| {
-                env.traps.insert(
+                env.add_trap(
                     addr,
                     Trap {
                         api: None,
@@ -2599,7 +2986,7 @@ mod tests {
                 dup(&mut env, hi);
                 dup(&mut env, lo);
             }
-            let got = env.export_addr(hmod, "AmbiguousExport");
+            let got = env.export_addr(&mut mem, hmod, "AmbiguousExport");
             assert_eq!(got, lo, "resolved to the higher of two equal candidates");
             got
         };
@@ -2734,6 +3121,32 @@ mod tests {
         );
     }
 
+    /// A stub that resolves imports by hashing names walks the export table of
+    /// a DLL made on load. The names it finds there must not move the DLL's
+    /// ordinals, which the documentation says nothing about.
+    #[test]
+    fn a_loaded_dll_names_its_exports_after_the_nameless_ordinals() {
+        let (mut mem, mut env) = env();
+        let base = env.load_module(&mut mem, "GDI32.dll");
+        let dir = base + 0x1000;
+        let field = |mem: &mut Mem, at: u32| mem.read_u32(at).unwrap();
+        let names = field(&mut mem, dir + 24);
+        let funcs = base + field(&mut mem, dir + 28);
+        let strings = base + field(&mut mem, dir + 32);
+        let ords = base + field(&mut mem, dir + 36);
+        let found = (0..names).find(|i| {
+            let name = base + mem.read_u32(strings + i * 4).unwrap();
+            read_str(&mut mem, name, false).unwrap() == "CreateFontIndirectA"
+        });
+        let i = found.expect("a documented export of gdi32");
+        let ordinal = u32::from(mem.read_u16(ords + i * 2).unwrap());
+        assert!(ordinal >= ANON_ORDINALS);
+        let target = base + field(&mut mem, funcs + ordinal * 4);
+        assert_eq!(env.export_at(target).unwrap().1, "CreateFontIndirectA");
+        let first = base + field(&mut mem, funcs);
+        assert_eq!(env.export_at(first).unwrap().1, "#1");
+    }
+
     /// Call a stdcall kernel32 export with `args` and return EAX.
     fn call_k32(env: &mut Env, mem: &mut Mem, name: &str, args: &[u32]) -> u32 {
         let mut cpu = Cpu::new();
@@ -2747,13 +3160,60 @@ mod tests {
         cpu.regs[EAX]
     }
 
+    #[test]
+    fn get_full_path_name_qualifies_the_name_and_points_at_the_file() {
+        let (mut mem, mut env) = env();
+        let (name, buf, part) = (0x0040_0100, 0x0040_0200, 0x0040_0300);
+        mem.map(0x0040_0000, 0x1000).unwrap();
+        write_c_str(&mut mem, name, "sample.exe").unwrap();
+        let full = "C:\\sample.exe";
+        let n = call_k32(
+            &mut env,
+            &mut mem,
+            "GetFullPathNameA",
+            &[name, 260, buf, part],
+        );
+        assert_eq!(n as usize, full.len());
+        assert_eq!(read_str(&mut mem, buf, false).unwrap(), full);
+        assert_eq!(mem.read_u32(part).unwrap(), buf + 3);
+        // Too small a buffer: the size needed.
+        let n = call_k32(&mut env, &mut mem, "GetFullPathNameA", &[name, 4, buf, 0]);
+        assert_eq!(n as usize, full.len() + 1);
+    }
+
+    /// `VirtualQuery` answers for the allocation an address is in, and for the
+    /// pages from there on that have the same protection.
+    #[test]
+    fn virtual_query_describes_the_whole_allocation() {
+        let (mut mem, mut env) = env();
+        let out = 0x0040_0100;
+        let at = call_k32(
+            &mut env,
+            &mut mem,
+            "VirtualAlloc",
+            &[0, 0x5000, 0x1000, 0x40],
+        );
+        // The last page is read-only.
+        mem.set_read_only(at + 0x4000, 0x1000, true);
+        let mut query = |addr: u32| {
+            let n = call_k32(&mut env, &mut mem, "VirtualQuery", &[addr, out, 28]);
+            assert_eq!(n, 28);
+            [0, 4, 12, 24].map(|f| mem.read_u32(out + f).unwrap())
+        };
+        assert_eq!(query(at + 0x1234), [at + 0x1000, at, 0x3000, 0x2_0000]);
+        assert_eq!(query(at + 0x4000), [at + 0x4000, at, 0x1000, 0x2_0000]);
+        // The program itself, of which one page is mapped here.
+        let image = 0x0040_0000;
+        assert_eq!(query(image + 4), [image, image, 0x1000, 0x100_0000]);
+    }
+
     /// A module is placed below the others; memory the stub mapped on that
     /// spot is stepped over. Laid on it, the load failed, and failed again at
     /// the same address for every library the stub asked for after.
     #[test]
     fn a_library_is_loaded_past_memory_the_stub_mapped_where_it_would_go() {
         let (mut mem, mut env) = env();
-        let blocked = env.next_module_base(&mem);
+        let blocked = env.next_module_base(&mem).unwrap();
         mem.map(blocked, 0x1000).unwrap();
         let name = 0x0050_0000u32;
         mem.map(name, 0x1000).unwrap();
@@ -2787,23 +3247,294 @@ mod tests {
         assert_ne!(open(&mut env, &mut mem), INVALID_HANDLE);
     }
 
-    /// `GetProcAddress` searches every trap, so with many of them a call is
-    /// charged for the search; one tick each let a stub spend the budget on
-    /// searches of a table it had grown.
+    /// A `GetProcAddress` call is charged for the length of the name it reads.
     #[test]
-    fn resolving_an_export_is_charged_for_the_search() {
+    fn resolving_an_export_is_charged_for_its_name() {
         let (mut mem, mut env) = env();
         let name = 0x0050_0000u32;
         mem.map(name, 0x1000).unwrap();
-        mem.write_bytes(name, b"VirtualAlloc\0").unwrap();
+        mem.write_bytes(name, &[b'A'; 1000]).unwrap();
         let k32 = env.find_module_by_name("kernel32.dll").unwrap().base;
         assert_eq!(env.take_bulk_bytes(), 0);
         let addr = call_k32(&mut env, &mut mem, "GetProcAddress", &[k32, name]);
         assert_ne!(addr, 0);
-        let charged = env.take_bulk_bytes();
-        // Hundreds of traps: a tick or more, where a lookup is one.
-        assert!(env.traps.len() > 100);
-        assert!(charged >= PAGE_SIZE as u64, "charged {charged}");
+        let charged = env.take_bulk_bytes() / BULK_BYTES_PER_TICK;
+        assert!(charged >= 250, "charged {charged}");
+    }
+
+    /// Exports made up by the file take from the page cap, and the return
+    /// sentinels after the traps stay what they are.
+    #[test]
+    fn exports_the_file_makes_up_are_counted_and_stop_before_the_sentinels() {
+        let (_, env) = env();
+        let mut mem = Mem::new(4096);
+        let k32 = env.kernel32_base();
+        let mut env = env;
+        let last = (0..0x3000).fold(0, |last, i| {
+            last.max(env.export_addr(&mut mem, k32, &format!("Made up {i}")))
+        });
+        assert_eq!(last, env.process_return() - TRAP_STRIDE);
+        assert!(!env.is_trap(env.seh_return()));
+
+        let mut mem = Mem::new(1);
+        let user32 = env.find_module_by_name("user32.dll").unwrap().base;
+        let made = (0..1000)
+            .filter(|i| env.export_addr(&mut mem, user32, &format!("Made up {i}")) != 0)
+            .count();
+        assert!((10..100).contains(&made), "{made}");
+        assert!(mem.out_of_pages());
+    }
+
+    /// An import directory whose descriptors share a table of thunks is work
+    /// done before the first instruction: it stops at the budget.
+    #[test]
+    fn binding_imports_stops_at_the_budget() {
+        let (mut mem, mut env) = env();
+        let base = 0x0050_0000u32;
+        mem.map(base, 0x3000).unwrap();
+        mem.write_bytes(base + 0x800, b"kernel32.dll\0").unwrap();
+        let dir = 0x10;
+        for i in 0..50 {
+            mem.write_u32(base + dir + i * 20, 0x1000).unwrap();
+            mem.write_u32(base + dir + i * 20 + 12, 0x800).unwrap();
+            mem.write_u32(base + dir + i * 20 + 16, 0x2000).unwrap();
+        }
+        for t in 0..0x3ff {
+            mem.write_u32(base + 0x1000 + t * 4, 0x8000_0001).unwrap();
+        }
+        let bound = env.bind_imports(&mut mem, base, dir, 50 * 20).unwrap();
+        assert_eq!(bound, 50 * 0x3ff);
+        env.take_bulk_bytes();
+        env.max_ticks = 500;
+        let bound = env.bind_imports(&mut mem, base, dir, 50 * 20).unwrap();
+        assert!((1..=500).contains(&bound), "{bound}");
+    }
+
+    /// Call a cdecl msvcrt export with `args` and return EAX.
+    fn call_crt(env: &mut Env, mem: &mut Mem, name: &str, args: &[u32]) -> u32 {
+        let mut cpu = Cpu::new();
+        cpu.regs[ESP] = INITIAL_ESP;
+        for &a in args.iter().rev() {
+            cpu.push32(mem, a).unwrap();
+        }
+        cpu.push32(mem, 0xdead_0000).unwrap();
+        cpu.eip = trap_for(env, "msvcrt.dll", name);
+        assert_eq!(env.call(&mut cpu, mem).unwrap(), ApiEffect::Continue);
+        cpu.regs[EAX]
+    }
+
+    #[test]
+    fn the_string_calls_copy_whole_strings() {
+        let (mut mem, mut env) = env();
+        let (a, b) = (0x0050_0000u32, 0x0060_0000u32);
+        mem.map(a, 0x4000).unwrap();
+        mem.map(b, 0x4000).unwrap();
+        // Longer than a name is read, with bytes above 0x7f.
+        mem.write_bytes(a, &[0xe9; 5000]).unwrap();
+        assert_eq!(call_k32(&mut env, &mut mem, "lstrlenA", &[a]), 5000);
+        assert_eq!(call_k32(&mut env, &mut mem, "lstrcpyA", &[b, a]), b);
+        assert_eq!(call_k32(&mut env, &mut mem, "lstrcatA", &[b, a]), b);
+        assert_eq!(
+            mem.snapshot(b, 10_001),
+            [&[0xe9; 10_000][..], &[0]].concat()
+        );
+
+        // `strncpy` fills up to n and does not terminate at n; `lstrcpyn`
+        // always terminates.
+        mem.write_bytes(a, b"abcdef\0").unwrap();
+        mem.write_bytes(b, &[0xff; 16]).unwrap();
+        call_crt(&mut env, &mut mem, "strncpy", &[b, a, 10]);
+        assert_eq!(mem.snapshot(b, 11), b"abcdef\0\0\0\0\xff");
+        mem.write_bytes(b, &[0xff; 16]).unwrap();
+        call_k32(&mut env, &mut mem, "lstrcpynA", &[b, a, 4]);
+        assert_eq!(mem.snapshot(b, 5), b"abc\0\xff");
+
+        mem.write_bytes(b, b"ABCDEF\0").unwrap();
+        assert_ne!(call_crt(&mut env, &mut mem, "strcmp", &[a, b]), 0);
+        assert_eq!(call_crt(&mut env, &mut mem, "_stricmp", &[a, b]), 0);
+        assert_ne!(call_crt(&mut env, &mut mem, "memcmp", &[a, b, 6]), 0);
+        assert_eq!(call_crt(&mut env, &mut mem, "memcmp", &[a, a, 6]), 0);
+    }
+
+    #[test]
+    fn char_next_steps_over_two_bytes_of_a_wide_string() {
+        let (mut mem, mut env) = env();
+        let p = 0x0040_0100;
+        mem.write_bytes(p, b"a\0\0\0").unwrap();
+        let mut next = |name: &str, p: u32| {
+            let mut cpu = Cpu::new();
+            cpu.regs[ESP] = INITIAL_ESP;
+            cpu.push32(&mut mem, p).unwrap();
+            cpu.push32(&mut mem, 0xdead_0000).unwrap();
+            cpu.eip = trap_for(&env, "user32.dll", name);
+            env.call(&mut cpu, &mut mem).unwrap();
+            cpu.regs[EAX]
+        };
+        assert_eq!(next("CharNextW", p), p + 2);
+        assert_eq!(next("CharNextW", p + 2), p + 2);
+        assert_eq!(next("CharNextA", p), p + 1);
+    }
+
+    #[test]
+    fn calloc_multiplies_its_arguments_and_a_block_of_nothing_is_one() {
+        let (mut mem, mut env) = env();
+        let p = call_crt(&mut env, &mut mem, "calloc", &[0x10, 0x1000]);
+        assert!(mem.is_mapped(p, 0x1_0000));
+        assert_eq!(call_crt(&mut env, &mut mem, "calloc", &[1 << 31, 2]), 0);
+        assert_ne!(call_crt(&mut env, &mut mem, "malloc", &[0]), 0);
+        assert_ne!(
+            call_k32(&mut env, &mut mem, "HeapAlloc", &[PROCESS_HEAP, 0, 0]),
+            0
+        );
+    }
+
+    /// `VerifyVersionInfo` removes four words: its last parameter is 64 bits.
+    #[test]
+    fn verify_version_info_leaves_the_stack_balanced() {
+        let (mut mem, mut env) = env();
+        let mut cpu = Cpu::new();
+        cpu.regs[ESP] = INITIAL_ESP - 20;
+        cpu.eip = trap_for(&env, "kernel32.dll", "VerifyVersionInfoW");
+        env.call(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.regs[ESP], INITIAL_ESP);
+    }
+
+    #[test]
+    fn the_file_calls_answer_for_the_handle_and_the_offset_they_are_given() {
+        let mut mem = Mem::new(4096);
+        let file: Vec<u8> = (0..0x3000u32).map(|i| (i >> 8) as u8).collect();
+        let mut env = Env::new(&mut mem, 0x0040_0000, 0x1_0000, &file).unwrap();
+        let out = 0x0050_0000u32;
+        mem.map(out, 0x1000).unwrap();
+        mem.write_bytes(out, b"C:\\sample.exe\0").unwrap();
+        let h = call_k32(&mut env, &mut mem, "CreateFileA", &[out, 0, 0, 0, 3, 0, 0]);
+
+        mem.write_bytes(out, &[0xff; 9]).unwrap();
+        assert_eq!(call_k32(&mut env, &mut mem, "GetFileSizeEx", &[h, out]), 1);
+        assert_eq!(mem.snapshot(out, 9), b"\0\x30\0\0\0\0\0\0\xff");
+        assert_eq!(call_k32(&mut env, &mut mem, "GetFileSize", &[h, 0]), 0x3000);
+        for (name, args) in [
+            ("GetFileSize", &[INVALID_HANDLE, 0][..]),
+            ("SetFilePointer", &[INVALID_HANDLE, 0, 0, 0]),
+        ] {
+            assert_eq!(call_k32(&mut env, &mut mem, name, args), u32::MAX);
+        }
+
+        let map = call_k32(
+            &mut env,
+            &mut mem,
+            "CreateFileMappingA",
+            &[h, 0, 2, 0, 0, 0],
+        );
+        let view = call_k32(&mut env, &mut mem, "MapViewOfFile", &[map, 4, 0, 0x1000, 0]);
+        assert_eq!(mem.snapshot(view, 0x2000), file[0x1000..]);
+        let past = [map, 4, 0, 0x4000, 0];
+        assert_eq!(call_k32(&mut env, &mut mem, "MapViewOfFile", &past), 0);
+    }
+
+    #[test]
+    fn the_system_calls_fill_the_fields_windows_does() {
+        let (mut mem, mut env) = env();
+        let p = 0x0040_0100;
+        call_k32(&mut env, &mut mem, "GetSystemInfo", &[p]);
+        assert_eq!(mem.read_u32(p + 16), Ok(1), "dwActiveProcessorMask");
+        assert_eq!(
+            mem.read_u32(p + 28),
+            Ok(0x1_0000),
+            "dwAllocationGranularity"
+        );
+
+        let teb = |mem: &mut Mem, at| mem.read_u32(TEB_BASE + at).unwrap();
+        let (process, thread) = (teb(&mut mem, 0x20), teb(&mut mem, 0x24));
+        let tid = call_k32(&mut env, &mut mem, "GetCurrentThreadId", &[]);
+        assert_eq!(tid, thread);
+
+        // ProcessBasicInformation.
+        let mut cpu = Cpu::new();
+        cpu.regs[ESP] = INITIAL_ESP;
+        for a in [0, 24, p, 0, u32::MAX, 0xdead_0000] {
+            cpu.push32(&mut mem, a).unwrap();
+        }
+        cpu.eip = trap_for(&env, "ntdll.dll", "NtQueryInformationProcess");
+        env.call(&mut cpu, &mut mem).unwrap();
+        assert_eq!(mem.read_u32(p + 4), Ok(PEB_BASE));
+        assert_eq!(mem.read_u32(p + 16), Ok(process));
+
+        mem.write_u32(p, 7).unwrap();
+        let args = [u32::MAX, p];
+        let ok = call_k32(&mut env, &mut mem, "CheckRemoteDebuggerPresent", &args);
+        assert_eq!((ok, mem.read_u32(p)), (1, Ok(0)));
+
+        let mut hz = || {
+            call_k32(&mut env, &mut mem, "QueryPerformanceFrequency", &[p]);
+            mem.read_u32(p).unwrap()
+        };
+        assert_eq!(hz(), hz());
+
+        let before = call_k32(&mut env, &mut mem, "GetTickCount", &[]);
+        call_k32(&mut env, &mut mem, "Sleep", &[5000]);
+        let after = call_k32(&mut env, &mut mem, "GetTickCount", &[]);
+        assert!(after - before >= 5000);
+
+        let bad = |env: &mut Env, mem: &mut Mem, p| call_k32(env, mem, "IsBadReadPtr", &[p, 4]);
+        assert_eq!(bad(&mut env, &mut mem, p), 0);
+        assert_eq!(bad(&mut env, &mut mem, 0x0900_0000), 1);
+    }
+
+    /// The native call unlocks pages as `VirtualProtect` does, which without a
+    /// place for the old protection fails.
+    #[test]
+    fn nt_protect_virtual_memory_sets_the_protection() {
+        let (mut mem, mut env) = env();
+        let (page, vars) = (0x0040_0000, 0x0050_0000u32);
+        mem.map(vars, 0x1000).unwrap();
+        mem.set_read_only(page, 0x1000, true);
+        let args = [page, 0x1000, 0x40, 0];
+        assert_eq!(call_k32(&mut env, &mut mem, "VirtualProtect", &args), 0);
+        assert!(mem.is_read_only(page));
+
+        mem.write_u32(vars, page).unwrap();
+        mem.write_u32(vars + 4, 0x1000).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.regs[ESP] = INITIAL_ESP;
+        for a in [vars + 8, 0x40, vars + 4, vars, u32::MAX, 0xdead_0000] {
+            cpu.push32(&mut mem, a).unwrap();
+        }
+        cpu.eip = trap_for(&env, "ntdll.dll", "NtProtectVirtualMemory");
+        env.call(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.regs[EAX], 0);
+        assert!(!mem.is_read_only(page));
+        assert_eq!(mem.read_u32(vars + 8), Ok(0x02));
+    }
+
+    /// Committing the same region again and again adds nothing to the list of
+    /// allocations, and is charged for the pages it looks at.
+    #[test]
+    fn an_allocation_at_the_same_address_is_listed_once() {
+        let (mut mem, mut env) = env();
+        // The last byte is in the next page.
+        let args = [0x0200_0ff0, 0x20, 0x1000, 4];
+        for _ in 0..3 {
+            let got = call_k32(&mut env, &mut mem, "VirtualAlloc", &args);
+            assert_eq!(got, 0x0200_0000);
+        }
+        assert_eq!(env.allocations, [(0x0200_0000, 0x2000)]);
+        assert!(env.take_bulk_bytes() >= 3 * pages_charge(0x2000));
+    }
+
+    /// With no room below the modules, a library does not load; it was laid at
+    /// address 0.
+    #[test]
+    fn a_library_with_no_room_does_not_load_at_address_zero() {
+        let (mut mem, mut env) = env();
+        for m in &mut env.modules {
+            m.base = MODULE_SIZE;
+        }
+        let name = 0x0040_0100;
+        mem.write_bytes(name, b"some-library.dll\0").unwrap();
+        let base = call_k32(&mut env, &mut mem, "LoadLibraryA", &[name]);
+        assert_eq!(base, 0);
+        assert!(!mem.is_mapped(0, 1));
     }
 
     /// TLS state is bounded by the index range, whatever indices a guest
@@ -2961,8 +3692,8 @@ mod tests {
             0
         );
         let charged = env.take_bulk_bytes();
-        assert!(charged >= u64::from(2 * size), "charged {charged:#x}");
-        assert!(charged <= u64::from(4 * size), "charged {charged:#x}");
+        assert!(charged >= pages_charge(2 * size), "charged {charged:#x}");
+        assert!(charged <= pages_charge(4 * size), "charged {charged:#x}");
         // A failed search does not move where the next allocation goes.
         assert_eq!(
             call_k32(&mut env, &mut mem, "VirtualAlloc", &[0, 0x1000, 0x1000, 4]),

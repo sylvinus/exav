@@ -658,6 +658,9 @@ pub(crate) struct EvalCtx<'a> {
     /// `math` or `hash` call that reads the object costs one more step for
     /// each [`READ_STEP_BYTES`] it reads (a result already kept costs none).
     pub steps: &'a Cell<u64>,
+    /// Set when a step was refused: what the rule being evaluated then comes
+    /// to decides nothing, as `not` makes a true of an undefined.
+    pub cut: &'a Cell<bool>,
 }
 
 /// Bytes of the object a `math` or `hash` call reads for one step of the budget.
@@ -671,12 +674,11 @@ impl EvalCtx<'_> {
     }
 
     /// Spend one step. Returns `false` once the scan's budget is gone, which the
-    /// evaluator turns into *undefined* — the same value any other unanswerable
-    /// sub-expression yields, so it propagates through every operator without a
-    /// special case.
+    /// evaluator turns into *undefined*, and sets [`Self::cut`].
     fn charge_step(&self) -> bool {
         let left = self.steps.get();
         if left == 0 {
+            self.cut.set(true);
             return false;
         }
         self.steps.set(left - 1);
@@ -1195,7 +1197,12 @@ fn eval_of(
             ((total as f64) * p / 100.0).ceil() as i64
         }
     };
-    Some(Value::Bool(satisfied >= required))
+    // As in yara-x, `0 of` means `none of`.
+    Some(Value::Bool(if required == 0 {
+        satisfied == 0
+    } else {
+        satisfied >= required
+    }))
 }
 
 fn pattern_present(id: usize, anchor: &Option<Anchor>, ctx: &EvalCtx) -> Option<bool> {
@@ -1268,6 +1275,7 @@ where
         // a boolean, so the loop itself has to stop as well: `n` comes from the
         // rule and can be hundreds of millions.
         if ctx.steps.get() == 0 {
+            ctx.cut.set(true);
             return None;
         }
         #[cfg(test)]

@@ -79,7 +79,6 @@ impl Default for Options {
 }
 
 pub fn doc(paras: &[Para], opt: &Options) -> Vec<u8> {
-    const TEXT_AT: usize = 0x400;
     let mut text = vec![];
     let mut starts = vec![];
     for p in paras {
@@ -95,9 +94,12 @@ pub fn doc(paras: &[Para], opt: &Options) -> Vec<u8> {
     text.extend_from_slice(&opt.header);
     text.extend_from_slice(&atn);
     let total = text.len();
-    // WordDocument: FIB, text, character FKP, paragraph FKP.
+    // WordDocument: FIB, text, character FKP, paragraph FKP. A text too long
+    // for the room before the FKPs comes after them.
     let mut wd = vec![0u8; 0x1000];
-    wd[TEXT_AT..TEXT_AT + total].copy_from_slice(&text);
+    let text_at = if total <= 0x400 { 0x400 } else { wd.len() };
+    wd.resize(wd.len().max(text_at + total), 0);
+    wd[text_at..text_at + total].copy_from_slice(&text);
     // The character FKP is page 4 (0x800), the paragraph FKP page 5 (0xA00).
     let chpx_pn = (0x800 / 512) as u32;
     let papx_pn = (0xA00 / 512) as u32;
@@ -128,7 +130,7 @@ pub fn doc(paras: &[Para], opt: &Options) -> Vec<u8> {
     let crun = props.len();
     let page = 0x800;
     for (i, e) in edges.iter().enumerate() {
-        put32(&mut wd, page + 4 * i, (TEXT_AT + e) as u32);
+        put32(&mut wd, page + 4 * i, (text_at + e) as u32);
     }
     let mut tail = page + 4 * (crun + 1) + crun;
     for (i, g) in props.iter().enumerate() {
@@ -149,9 +151,9 @@ pub fn doc(paras: &[Para], opt: &Options) -> Vec<u8> {
     let page = 0xA00;
     let cpara = paras.len();
     for (i, s) in starts.iter().enumerate() {
-        put32(&mut wd, page + 4 * i, (TEXT_AT + s) as u32);
+        put32(&mut wd, page + 4 * i, (text_at + s) as u32);
     }
-    put32(&mut wd, page + 4 * cpara, (TEXT_AT + n) as u32);
+    put32(&mut wd, page + 4 * cpara, (text_at + n) as u32);
     let mut tail = page + 4 * (cpara + 1) + 13 * cpara;
     for (i, p) in paras.iter().enumerate() {
         if tail % 2 == 1 {
@@ -183,7 +185,7 @@ pub fn doc(paras: &[Para], opt: &Options) -> Vec<u8> {
         plc.extend_from_slice(&cp.to_le_bytes());
     }
     plc.extend_from_slice(&[0, 0]);
-    plc.extend_from_slice(&(((TEXT_AT as u32) * 2) | 0x4000_0000).to_le_bytes());
+    plc.extend_from_slice(&(((text_at as u32) * 2) | 0x4000_0000).to_le_bytes());
     plc.extend_from_slice(&[0, 0]);
     let mut clx = vec![2u8];
     clx.extend_from_slice(&(plc.len() as u32).to_le_bytes());
@@ -191,7 +193,7 @@ pub fn doc(paras: &[Para], opt: &Options) -> Vec<u8> {
     let clx_at = place(&clx, &mut tbl);
     let bte = |fkp_pn: u32| {
         let mut v = vec![];
-        for fc in [TEXT_AT as u32, (TEXT_AT + n) as u32] {
+        for fc in [text_at as u32, (text_at + n) as u32] {
             v.extend_from_slice(&fc.to_le_bytes());
         }
         v.extend_from_slice(&fkp_pn.to_le_bytes());
@@ -318,7 +320,7 @@ pub struct Six {
 /// modifiers in Word 6's form (one-byte opcodes).
 pub fn doc6(paras: &[Para], six: &Six) -> Vec<u8> {
     let (header, flags, extra) = (six.header.as_deref(), six.flags, &six.extra);
-    const TEXT_AT: usize = 0x400;
+    let text_at: usize = 0x400;
     let mut text = vec![];
     let mut starts = vec![];
     for p in paras {
@@ -330,7 +332,7 @@ pub fn doc6(paras: &[Para], six: &Six) -> Vec<u8> {
         text.extend_from_slice(h);
     }
     let mut wd = vec![0u8; 0x1000];
-    wd[TEXT_AT..TEXT_AT + text.len()].copy_from_slice(&text);
+    wd[text_at..text_at + text.len()].copy_from_slice(&text);
     for (at, bytes) in extra {
         wd[*at..*at + bytes.len()].copy_from_slice(bytes);
     }
@@ -359,7 +361,7 @@ pub fn doc6(paras: &[Para], six: &Six) -> Vec<u8> {
     let page = 0x800;
     let crun = props.len();
     for (i, e) in edges.iter().enumerate() {
-        put32(&mut wd, page + 4 * i, (TEXT_AT + e) as u32);
+        put32(&mut wd, page + 4 * i, (text_at + e) as u32);
     }
     let mut tail = page + 4 * (crun + 1) + crun;
     for (i, g) in props.iter().enumerate() {
@@ -378,9 +380,9 @@ pub fn doc6(paras: &[Para], six: &Six) -> Vec<u8> {
     let page = 0xA00;
     let cpara = paras.len();
     for (i, s) in starts.iter().enumerate() {
-        put32(&mut wd, page + 4 * i, (TEXT_AT + s) as u32);
+        put32(&mut wd, page + 4 * i, (text_at + s) as u32);
     }
-    put32(&mut wd, page + 4 * cpara, (TEXT_AT + n) as u32);
+    put32(&mut wd, page + 4 * cpara, (text_at + n) as u32);
     let mut tail = page + 4 * (cpara + 1) + 7 * cpara;
     for (i, p) in paras.iter().enumerate() {
         tail += tail % 2;
@@ -409,7 +411,7 @@ pub fn doc6(paras: &[Para], six: &Six) -> Vec<u8> {
     };
     let bte = |pn: u16| {
         let mut v = vec![];
-        for fc in [TEXT_AT as u32, (TEXT_AT + n) as u32] {
+        for fc in [text_at as u32, (text_at + n) as u32] {
             v.extend_from_slice(&fc.to_le_bytes());
         }
         v.extend_from_slice(&pn.to_le_bytes());
@@ -469,8 +471,8 @@ pub fn doc6(paras: &[Para], six: &Six) -> Vec<u8> {
     put16(&mut wd, 0, 0xA5DC);
     put16(&mut wd, 2, 101);
     put16(&mut wd, 10, flags);
-    put32(&mut wd, 24, TEXT_AT as u32);
-    put32(&mut wd, 28, (TEXT_AT + text.len()) as u32);
+    put32(&mut wd, 24, text_at as u32);
+    put32(&mut wd, 28, (text_at + text.len()) as u32);
     put32(&mut wd, 52, n as u32);
     for (pos, v) in [
         (96, stsh_at),

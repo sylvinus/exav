@@ -61,6 +61,8 @@ wild cad_dxf dxf
 wild cad_dwg dwg
 wild drawing dxf dwg
 wild ifc ifc stl
+wild step stp step
+wild invoice xml
 wild mesh obj ply gltf glb
 wild markdown md markdown
 wild containers zip rar 7z tar gz bz2 xz cab arj lha lzh iso cpio ar deb rpm pdf eml msg

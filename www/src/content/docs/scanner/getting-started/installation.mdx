@@ -14,27 +14,32 @@ libraries. The prefork worker pool, the per-job limits (`--max-scan-secs`,
 
 Each release on [GitHub](https://github.com/sylvinus/exav/releases) carries
 binaries for `{x86_64,aarch64}-unknown-linux-musl` (static, any distro),
-`{x86_64,aarch64}-apple-darwin` and `x86_64-pc-windows-msvc`, and the WASI
+`aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, and the WASI
 module `exav-wasm-<tag>-wasm32-wasip1.wasm` (see the
 [WASM sandbox guide](/scanner/guides/wasm-sandbox/)). Each archive has a `.sha256`
 checksum beside it. For example, on 64-bit Linux:
 
 ```sh
-tag=v0.0.4 target=x86_64-unknown-linux-musl
+tag=v0.0.5 target=x86_64-unknown-linux-musl
 curl -fsSLO https://github.com/sylvinus/exav/releases/download/$tag/exav-$tag-$target.tar.gz
 tar xzf exav-$tag-$target.tar.gz
 sudo install -m755 exav /usr/local/bin/exav
 exav --version
 ```
 
-The binaries are the default build, without HTTP support. To fetch signatures
-with `--auto-update` or scan URLs, build with `--features http` (below).
+The binaries are built with every [feature](/scanner/reference/feature-flags/)
+(`full`), as the Docker image is. They can fetch signatures, scan URLs, read the
+text of PDFs and older Office files, and draw thumbnails. What is off by default
+stays off until you turn it on: `--qr`, `--thumbnail` and `--auto-update`, for
+example.
 
 Every archive carries the `LICENSE` and the `NOTICE` of what the binary links.
 The same releases carry the other tools in archives of their own, installed as
 their pages say: [exav-unpack](/unpack/cli/),
-[exav-grep](/subprojects/exav-grep/), [exav-pe-emu](/subprojects/exav-pe-emu/#cli)
-and [exav-imagehash](/subprojects/exav-imagehash/).
+[exav-grep](/subprojects/exav-grep/), [exav-qr](/subprojects/exav-qr/),
+[exav-pe-emu](/subprojects/exav-pe-emu/#cli),
+[exav-imagehash](/subprojects/exav-imagehash/) and
+[exav-render](/subprojects/exav-render/#pdf-pages).
 
 ## From crates.io
 
@@ -42,26 +47,31 @@ Building needs Rust 1.95 or newer (`rustc --version`; `rustup update` to
 upgrade).
 
 ```sh
-cargo install exav
+cargo install exav --locked
 ```
+
+`--locked` builds with the library versions the release was tested with.
 
 That installs the `exav` binary with the default pure-Rust build, which handles
-every supported archive format. For a build with
-[HTTP support](/scanner/reference/feature-flags/#adding-http-support) (URL scanning and
-signature updates over HTTP(S)):
+every supported archive format and is smaller than the prebuilt one. For a build
+with everything the prebuilt binary has:
 
 ```sh
-cargo install exav --features http
+cargo install exav --features full --locked
 ```
 
+`--features http` adds only
+[HTTP support](/scanner/reference/feature-flags/#adding-http-support): URL
+scanning and signature updates over HTTP(S).
+
 The build uses the release profile of the published binaries: overflow checks,
-fat LTO and one codegen unit, for a longer build that needs about 3 GiB of
-memory at its peak. On a smaller machine, `--profile fast-build` keeps the
+fat LTO (thin on macOS for those) and one codegen unit, for a longer build that
+needs about 3 GiB of memory at its peak, and more than 8 GiB with `full`. On a smaller machine, `--profile fast-build` keeps the
 overflow checks and builds faster with less memory, for larger and slower
 binaries:
 
 ```sh
-cargo install exav --profile fast-build
+cargo install exav --profile fast-build --locked
 ```
 
 See [Feature flags](/scanner/reference/feature-flags/) for all build options.

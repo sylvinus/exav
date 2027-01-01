@@ -116,10 +116,12 @@ A daemon can also keep its signatures current itself, fetching from a mirror
 with `--auto-update` (a `--features http` build); see
 [Signatures](/scanner/guides/signatures/#built-in-updater---auto-update).
 
-The protocol travels in the address: `--listen icap://0.0.0.0:1344` serves ICAP,
-and naming both protocols serves both from one process. ClamAV's own `clamdscan`
-works too, given a `clamd.conf` whose `LocalSocket` or `TCPSocket` points at the
-daemon. See the [daemon guide](/scanner/guides/daemon/).
+The protocol travels in the address: `--listen icap://0.0.0.0:1344` serves
+[ICAP](/scanner/guides/icap/), `--listen http://127.0.0.1:8080` serves
+[HTTP](/scanner/guides/http/), and several can be named for one daemon. ClamAV's
+own `clamdscan` works too, given a `clamd.conf` whose `LocalSocket` or
+`TCPSocket` points at the daemon. See the
+[daemon guide](/scanner/guides/daemon/).
 
 ## Next
 

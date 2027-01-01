@@ -547,6 +547,47 @@ fn a_complete_set_is_rejoined_and_scanned() {
     }
 }
 
+/// Read where they lie, the parts need no room to be held in, and a set with a
+/// part missing is refused all the same.
+#[test]
+fn a_set_read_where_it_lies_is_not_held_in_memory() {
+    let mut parts = split_set("whole", 3);
+    let mut opts = ScanOptions::default();
+    opts.limits.max_buffer_bytes = 100;
+    assert!(parts.iter().map(|(_, d)| d.len()).sum::<usize>() > 100);
+    let in_place = |parts: &[(String, Vec<u8>)]| {
+        let names: Vec<String> = parts.iter().map(|(n, _)| n.clone()).collect();
+        exav_core::analyze_volume_sets_seekable(&Scanner::builtin(), &names, &opts, |want| {
+            parts
+                .iter()
+                .find(|(n, _)| n == want)
+                .map(|(_, d)| std::io::Cursor::new(d.clone()))
+                .ok_or_else(|| std::io::Error::other("no such file"))
+        })
+    };
+    let whole = in_place(&parts);
+    assert_eq!(whole.len(), 3);
+    for e in &whole {
+        assert!(
+            matches!(e.report.verdict, Verdict::Infected { .. }),
+            "{}: {:?}",
+            e.name,
+            e.report.verdict
+        );
+    }
+    parts.remove(1);
+    let holed = in_place(&parts);
+    assert_eq!(holed.len(), 2);
+    for e in &holed {
+        assert!(
+            matches!(e.report.verdict, Verdict::Unscannable { .. }),
+            "{}: {:?}",
+            e.name,
+            e.report.verdict
+        );
+    }
+}
+
 /// A set whose member matches two signatures is listed with both by the
 /// `_all` entry point, and with the first by the other. Each part holds half of
 /// each marker, so only the rejoin finds them.

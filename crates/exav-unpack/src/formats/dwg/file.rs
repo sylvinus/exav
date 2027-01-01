@@ -5,8 +5,9 @@
 //! of them compressed. The objects are where the object map points.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
-use super::bits::{BitError, Bits};
+use super::bits::{BitError, BitResult, Bits};
 use super::object::{HeaderStreams, Object, Text, split_strings};
 use super::{Error, Version};
 use super::{r2004, r2007};
@@ -245,7 +246,16 @@ pub struct Dwg<'a> {
     /// read.
     vba_encrypted: bool,
     problems: Problems,
+    /// The bytes of the objects read so far, each time one was.
+    read: Cell<u64>,
+    /// What `read` may come to past [`PASSES`] times the objects.
+    max_reread: u64,
 }
+
+/// How many times a reader may go over the objects of a drawing at no charge:
+/// more than it does for a sound one, whose objects do not overlap and are
+/// read again only where another names them.
+const PASSES: u64 = 8;
 
 impl<'a> Dwg<'a> {
     /// Read the file header, the classes and the object map, with at most
@@ -256,7 +266,9 @@ impl<'a> Dwg<'a> {
 
     /// [`Dwg::open`], with at most `max_bytes` decompressed from the
     /// sections of an R2004 to R2018 file, all together. The decompressed
-    /// sections stay in memory while the `Dwg` lives.
+    /// sections stay in memory while the `Dwg` lives. In a file of any
+    /// release, it is also what the objects may be read again for
+    /// ([`Dwg::is_spent`]).
     pub fn open_with(data: &'a [u8], max_bytes: u64) -> Result<Dwg<'a>, Error> {
         let version =
             Version::from_magic(data).ok_or_else(|| match super::pre_r13_version(data) {
@@ -281,6 +293,8 @@ impl<'a> Dwg<'a> {
             vba: None,
             vba_encrypted: false,
             problems: Problems::default(),
+            read: Cell::new(0),
+            max_reread: max_bytes,
         };
         if version <= Version::R2000 {
             dwg.locators = locators(data).ok_or(Error::NotDwg)?;
@@ -529,6 +543,23 @@ impl<'a> Dwg<'a> {
     /// The object at an offset in [`Dwg::objects`].
     pub fn object_at(&self, offset: usize) -> Result<Object<'_>, BitError> {
         Object::read(self, offset)
+    }
+
+    /// Counts an object of `size` bytes about to be read.
+    pub(super) fn charge(&self, size: usize) -> BitResult<()> {
+        self.read.set(self.read.get().saturating_add(size as u64));
+        if self.is_spent() {
+            return Err(BitError::Spent);
+        }
+        Ok(())
+    }
+
+    /// Whether the objects were read more than the limits allow: the ones
+    /// asked for since were not read. Objects may overlap, and any number of
+    /// them name the same one.
+    pub fn is_spent(&self) -> bool {
+        let free = (self.objects.len() as u64).saturating_mul(PASSES);
+        self.read.get() > free.saturating_add(self.max_reread)
     }
 
     /// The type of the object at an offset, without reading the rest.

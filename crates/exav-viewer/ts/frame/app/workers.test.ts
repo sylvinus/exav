@@ -2,39 +2,7 @@ import vm from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
-import { allowedHtml, workerBoot } from "./workers.js";
-
-describe("the frame's default Trusted Types policy", () => {
-  it("lets through the markup the engines write", () => {
-    // The Office engine's validation arrow (its template, filled) and its clears.
-    expect(allowedHtml('<svg width="12" height="12" viewBox="0 0 10 6" aria-hidden="true"><path d="M0 0 L10 0 L5 6 Z" fill="#333"/></svg>')).toBe(true);
-    expect(allowedHtml("")).toBe(true);
-  });
-
-  it("refuses anything that can run code, load something, or carry text", () => {
-    for (const html of [
-      "<b>x</b>",
-      "x",
-      '<img src="x" onerror="alert(1)">',
-      "<svg><script>alert(1)</script></svg>",
-      '<svg onload="alert(1)"></svg>',
-      '<svg><path d="M0 0" onclick="x"/></svg>',
-      '<svg><a href="javascript:alert(1)"><path d="M0 0"/></a></svg>',
-      '<svg><use href="https://x.test/#a"/></svg>',
-      '<svg><image href="https://x.test/a.png"/></svg>',
-      "<svg><foreignObject><iframe></iframe></foreignObject></svg>",
-      '<svg><path style="background:url(https://x.test/)"/></svg>',
-      '<svg><path d="&lt;script&gt;"/></svg>',
-      "<svg><style>*{}</style></svg>",
-      "<svg><path></svg>",
-      "</svg>",
-      '<svg viewBox="0 0 1 1">text</svg>',
-      "<svg/><!-- -->",
-    ]) {
-      expect(allowedHtml(html), html).toBe(false);
-    }
-  });
-});
+import { workerBoot } from "./workers.js";
 
 describe("a worker's blob", () => {
   it("is a classic script that sets the script's URL and imports only it", () => {
@@ -43,6 +11,22 @@ describe("a worker's blob", () => {
     vm.runInNewContext(workerBoot("https://frame.test/cad.worker.js"), { self, importScripts: self.importScripts });
     expect(self.EXAV_SCRIPT).toBe("https://frame.test/cad.worker.js");
     expect(calls).toEqual(["https://frame.test/cad.worker.js"]);
+  });
+
+  it("says in the console which engine is not served, and gives every answer back", async () => {
+    const said: string[] = [];
+    const answer = (ok: boolean, type: string) => ({ ok, status: ok ? 200 : 404, headers: { get: () => type } });
+    const answers: Record<string, unknown> = {
+      "https://f.test/a_bg.wasm": answer(true, "application/wasm"),
+      "https://f.test/b_bg.wasm": answer(false, "text/plain"),
+      "https://f.test/c_bg.wasm": answer(true, "text/html; charset=utf-8"),
+      "https://f.test/file.pdf": answer(false, "text/html"),
+    };
+    const self: { fetch: (u: unknown) => Promise<unknown> } = { fetch: async (u) => answers[String(u)] };
+    vm.runInNewContext(workerBoot("https://f.test/w.js"), { self, importScripts: () => {}, console: { error: (m: string) => said.push(m) } });
+    for (const [url, response] of Object.entries(answers)) expect(await self.fetch(new URL(url))).toBe(response);
+    expect(said.map((m) => /\S+_bg\.wasm/.exec(m)?.[0])).toEqual(["https://f.test/b_bg.wasm", "https://f.test/c_bg.wasm"]);
+    expect(said[0]).toContain("exav-viewer-assets --frame");
   });
 
   it("quotes the URL as data, whatever it holds", () => {

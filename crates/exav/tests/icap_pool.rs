@@ -8,7 +8,7 @@
 //! then gets a `503`, which a proxy never takes for clean.
 //!
 //! The tests that need a scan to be held, or a decoder to abort, run with
-//! `--features testing-faults` (a scan whose request target names
+//! `--features _testing-faults` (a scan whose request target names
 //! `__exav_hold_<secs>__` is held that long) and skip themselves without it.
 
 #![cfg(target_os = "linux")]
@@ -37,7 +37,7 @@ fn eicar() -> &'static [u8] {
 }
 
 /// A scan whose request target holds it for `secs` seconds, in a build with
-/// `testing-faults`.
+/// `_testing-faults`.
 fn hold(secs: u64) -> String {
     format!("/__exav_hold_{secs}__/x")
 }
@@ -46,8 +46,8 @@ fn hold(secs: u64) -> String {
 /// no way to ask for either.
 macro_rules! needs_faults {
     () => {
-        if !cfg!(feature = "testing-faults") {
-            eprintln!("skipped: needs --features testing-faults");
+        if !cfg!(feature = "_testing-faults") {
+            eprintln!("skipped: needs --features _testing-faults");
             return;
         }
     };
@@ -437,6 +437,23 @@ fn reqmod(target: &str, body: &[u8], allow_204: bool) -> Vec<u8> {
     out
 }
 
+/// A request not yet answered when the server stops gets a `503`.
+#[test]
+fn a_stop_answers_503_to_the_requests_that_wait() {
+    let s = Server::start(
+        &["icap://127.0.0.1:0"],
+        &["--workers", "1", "--shutdown-wait-secs", "0"],
+    );
+    let mut c = s.conn();
+    clean(&mut c);
+    // A request whose body has not all arrived.
+    let request = reqmod("/held", &[b'a'; 4096], true);
+    c.send(&request[..request.len() - 100]);
+    std::thread::sleep(Duration::from_millis(500));
+    signal(s.child.borrow().id(), libc::SIGTERM);
+    assert_eq!(c.recv().code, 503);
+}
+
 /// A clean request answered `204`.
 fn clean(c: &mut Conn) {
     c.send(&reqmod("/ok", b"clean", true));
@@ -603,9 +620,8 @@ fn a_scan_past_max_scan_secs_is_a_limit() {
 }
 
 /// The time an object takes to arrive is the client's, and is bounded by
-/// `?request-secs=`: it is not part of the scan's `--max-scan-secs`. A clamd
-/// stream sent as slowly is counted, as the flag says, which is what makes
-/// the ICAP answer a result and not a clock that never ran.
+/// `?request-secs=`: it is not part of the scan's `--max-scan-secs`, on ICAP
+/// or on clamd.
 #[test]
 fn a_slow_upload_is_scanned_and_not_counted_against_max_scan_secs() {
     let s = Server::start(
@@ -640,8 +656,64 @@ fn a_slow_upload_is_scanned_and_not_counted_against_max_scan_secs() {
     let _ = clamd.write_all(&0u32.to_be_bytes());
     let mut out = Vec::new();
     let _ = clamd.read_to_end(&mut out);
-    let said = String::from_utf8_lossy(&out);
-    assert!(said.contains("LIMITS-EXCEEDED"), "{said:?}");
+    assert_eq!(String::from_utf8_lossy(&out), "stream: OK\0");
+}
+
+// ──────────────────────── connections take no worker ────────────────────────
+
+/// Two workers, and as many idle sessions and half-sent uploads as would have
+/// held them twice over: a `PING`, a scan and an ICAP request are still
+/// answered, and the uploads are scanned when they end.
+#[test]
+fn idle_sessions_and_half_sent_uploads_take_no_worker() {
+    let s = Server::start(&BOTH, &["--workers", "2"]);
+    let open = || {
+        let c = TcpStream::connect(("127.0.0.1", s.clamd())).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        c
+    };
+    let read_to_nul = |c: &mut TcpStream| {
+        let mut out = Vec::new();
+        while out.last() != Some(&0) {
+            let mut byte = [0u8; 1];
+            c.read_exact(&mut byte).unwrap();
+            out.push(byte[0]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let _sessions: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut c = open();
+            c.write_all(b"zIDSESSION\0zPING\0").unwrap();
+            assert_eq!(read_to_nul(&mut c), "1: PONG\0");
+            c
+        })
+        .collect();
+    let mut uploads: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut c = open();
+            c.write_all(b"zINSTREAM\0").unwrap();
+            c.write_all(&4u32.to_be_bytes()).unwrap();
+            c.write_all(b"ab").unwrap();
+            c
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut c = open();
+    c.write_all(b"zPING\0").unwrap();
+    assert_eq!(read_to_nul(&mut c), "PONG\0");
+    let mut c = open();
+    c.write_all(b"zINSTREAM\0\0\0\0\x05clean\0\0\0\0").unwrap();
+    assert_eq!(read_to_nul(&mut c), "stream: OK\0");
+    let mut icap = s.conn();
+    icap.send(&reqmod("/ok", b"clean", true));
+    assert_eq!(icap.recv().code, 204);
+
+    for c in &mut uploads {
+        c.write_all(b"cd\0\0\0\0").unwrap();
+        assert_eq!(read_to_nul(c), "stream: OK\0");
+    }
 }
 
 // ─────────────────────── every worker busy: wait, then 503 ───────────────────────
@@ -865,7 +937,7 @@ fn the_job_verb_is_served_on_the_private_socket_only() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     let s = Server::start(&BOTH, &["--workers", "1"]);
-    let job = b"zEXJOB {\"v\":1,\"size\":5,\"body\":\"stream\"}\0";
+    let job = b"zEXJOB {\"v\":1,\"size\":5}\0";
 
     // A clamd client cannot hand a worker a job.
     let mut c = TcpStream::connect(("127.0.0.1", s.clamd())).unwrap();
@@ -902,11 +974,24 @@ fn the_job_verb_is_served_on_the_private_socket_only() {
         ask(b"zSCAN /etc/hostname\0"),
         "UNKNOWN COMMAND SCAN ERROR\0"
     );
-    let mut with_body = job.to_vec();
-    with_body.extend_from_slice(&5u32.to_be_bytes());
-    with_body.extend_from_slice(b"hello");
-    with_body.extend_from_slice(&0u32.to_be_bytes());
-    assert_eq!(ask(&with_body), "STARTED\0{\"status\":\"OK\",\"v\":1}\0");
+    // The body goes once the worker has said it started: a tag byte for
+    // "bytes", their length, the bytes.
+    let mut u = UnixStream::connect(&socket).unwrap();
+    u.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    u.write_all(job).unwrap();
+    let mut started = [0u8; 8];
+    u.read_exact(&mut started).unwrap();
+    assert_eq!(&started, b"STARTED\0");
+    let mut body = vec![0u8];
+    body.extend_from_slice(&5u64.to_be_bytes());
+    body.extend_from_slice(b"hello");
+    u.write_all(&body).unwrap();
+    let mut out = Vec::new();
+    let _ = u.read_to_end(&mut out);
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "{\"status\":\"OK\",\"v\":1}\0"
+    );
 }
 
 /// A pool killed outright leaves its private directory, and the next one
@@ -1145,7 +1230,7 @@ fn a_reload_closes_the_idle_connections_and_answers_the_request_in_progress() {
     let mut idle = s.conn();
     clean(&mut idle);
     let mut busy = s.conn();
-    let held = cfg!(feature = "testing-faults");
+    let held = cfg!(feature = "_testing-faults");
     if held {
         let idle_fds = s.idle_fds();
         busy.send(&reqmod(&hold(3), b"body", true));

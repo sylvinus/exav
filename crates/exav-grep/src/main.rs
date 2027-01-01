@@ -15,6 +15,7 @@
 
 mod cli;
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -82,8 +83,9 @@ struct Cli {
     quiet_unreadable: bool,
 
     /// Search the text a reader sees rather than the bytes, for the files that
-    /// have one: Markdown, HTML, Office and OpenDocument XML parts, PDF and
-    /// drawings (DXF, DWG). Entities are decoded and each link is followed by
+    /// have one: Markdown, HTML, Office and OpenDocument XML parts, drawings
+    /// (DXF, DWG), and PDF in a build with the `text-pdf` feature (without it,
+    /// only its links). Entities are decoded and each link is followed by
     /// where it goes; matches are reported under `file.md!text`, with the
     /// text's line numbers.
     #[cfg(feature = "text")]
@@ -92,8 +94,9 @@ struct Cli {
 
     /// Search the payloads of the QR codes in images as well as their bytes,
     /// one to a line, under `image.png!qr`. A build with the `text-pdf`
-    /// feature also reads the codes the pages of a PDF draw, under
-    /// `file.pdf!qr`.
+    /// feature also reads the codes the pages of a PDF, and DWG and DXF
+    /// drawings, draw, under `file.pdf!qr`, and one with the `office-draw`
+    /// feature those that the pages, sheets and slides of Office files draw.
     #[cfg(feature = "qr")]
     #[arg(long)]
     qr: bool,
@@ -145,7 +148,9 @@ fn main() -> ExitCode {
     let mut searcher = Searcher::new(matcher, opts);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    // The members with a match, in order, and the same to look one up in.
     let mut seen_paths: Vec<Vec<u8>> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
     // Set when a result could not be written. Kept apart from a scan error so
     // the summary below is still attempted, but it reaches the exit code the
     // same way: output that did not arrive is not a clean run.
@@ -168,7 +173,8 @@ fn main() -> ExitCode {
                     Event::Match { path, .. } | Event::BinaryMatch { path }
                         if cli.files_with_matches || cli.count =>
                     {
-                        if !seen_paths.iter().any(|s| s == path) {
+                        if !seen.contains(path) {
+                            seen.insert(path.clone());
                             seen_paths.push(path.clone());
                         }
                         return true;

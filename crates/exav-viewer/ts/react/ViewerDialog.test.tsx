@@ -1,7 +1,9 @@
-import { act, useState } from "react";
+import { act, StrictMode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it } from "vitest";
 
+import { loadLanguage } from "../core/messages.js";
+import { writable } from "../core/store.js";
 import type { FormatPlugin } from "../core/types.js";
 import { ViewerProvider } from "./context.js";
 import { ViewerDialog, type ViewerDialogItem } from "./ViewerDialog.js";
@@ -162,6 +164,26 @@ it("arrows dialog: a key with the browser's modifier is not taken", async () => 
   expect(changes).toEqual([]);
 });
 
+it("leaves an arrow to a page wider than the view, until its edge", async () => {
+  await act(async () => root.render(<Stack locale="en" />));
+  const page = document.createElement("div");
+  page.style.overflowX = "auto";
+  Object.defineProperties(page, { clientWidth: { value: 100 }, scrollWidth: { value: 300 } });
+  document.querySelector("dialog.exav-viewer-dialog")!.append(page);
+  await press(page, "ArrowRight");
+  expect(changes).toEqual([]);
+  page.scrollLeft = 200;
+  await press(page, "ArrowRight");
+  expect(changes).toEqual([1]);
+});
+
+it.each(["shiftKey", "altKey", "ctrlKey", "metaKey"])("leaves an arrow with %s to the browser", async (modifier) => {
+  await act(async () => root.render(<Stack locale="en" />));
+  await press(window, "ArrowRight", { [modifier]: true });
+  await press(window, "ArrowLeft", { [modifier]: true });
+  expect(changes).toEqual([]);
+});
+
 it("leaves the arrow keys to a text box, where they move the caret", async () => {
   await act(async () => root.render(<Stack locale="en" />));
   const box = document.createElement("input");
@@ -185,6 +207,31 @@ it("closes on Escape, which the browser sends to the dialog as cancel", async ()
   expect(document.querySelector("dialog.exav-viewer-dialog")).toBeNull();
 });
 
+it("closes the dialog before it leaves the page, which is what gives the focus back, and opens it once under StrictMode", async () => {
+  const calls: string[] = [];
+  const { showModal, close } = HTMLDialogElement.prototype;
+  HTMLDialogElement.prototype.showModal = function () {
+    calls.push(`show ${this.isConnected}`);
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    calls.push(`close ${this.isConnected}`);
+    this.open = false;
+  };
+  try {
+    await act(async () => root.render(<StrictMode><Stack locale="en" /></StrictMode>));
+    expect(calls.at(-1)).toBe("show true");
+    expect(document.querySelector<HTMLDialogElement>("dialog.exav-viewer-dialog")!.open).toBe(true);
+    calls.length = 0;
+    await key("ArrowRight");
+    expect(calls).toEqual([]);
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click());
+    expect(calls).toEqual(["close true"]);
+  } finally {
+    Object.assign(HTMLDialogElement.prototype, { showModal, close });
+  }
+});
+
 it("closes on an Escape a sandboxed frame hands back, and on no other made-up one", async () => {
   await act(async () => root.render(<Stack locale="en" />));
   await key("Escape");
@@ -196,9 +243,96 @@ it("closes on an Escape a sandboxed frame hands back, and on no other made-up on
 });
 
 it("speaks the provider's language", async () => {
-  await act(async () => root.render(<Stack locale="fr" />));
+  await act(async () => {
+    root.render(<Stack locale="fr" />);
+    await loadLanguage("fr");
+  });
   const close = document.querySelector<HTMLButtonElement>('button[aria-label="Fermer"]');
   expect(close).not.toBeNull();
   await act(async () => close!.click());
   expect(changes).toEqual([null]);
+});
+
+/** Stands for a drawing's or a model's plugin: a panel of figures. */
+const modelPlugin: FormatPlugin = {
+  ...plugin,
+  id: "stl",
+  match: { extensions: [".stl"] },
+  load: async () => ({
+    mount(_host, c) {
+      const info = writable({ triangles: 12 });
+      c.controllers({ info });
+      c.status({ phase: "ready" });
+      return { controllers: { info }, destroy: () => {} };
+    },
+  }),
+};
+
+/** Stands for the PDF plugin: a side panel of two sections, open on a wide screen. */
+const pdfPlugin: FormatPlugin = {
+  ...plugin,
+  id: "pdf",
+  match: { extensions: [".pdf"] },
+  load: async () => ({
+    mount(_host, c) {
+      const outline = { ...writable([1, 2].map((page) => ({ title: `S${page}`, page, depth: 0, offset: null }))), goTo() {} };
+      c.controllers({ outline });
+      c.status({ phase: "ready" });
+      return { controllers: { outline }, destroy: () => {} };
+    },
+  }),
+};
+
+const pdfs: ViewerDialogItem[] = ["a", "b", "c"].map((id) => ({ id, name: `${id}.pdf`, title: id.toUpperCase(), source: { bytes: new Uint8Array([1]) } }));
+
+it("a PDF's side panel, folded by hand, stays folded for the next files until the dialog is closed", async () => {
+  let go: (index: number | null) => void = () => {};
+  function Pdfs() {
+    const [index, setIndex] = useState<number | null>(0);
+    go = setIndex;
+    return (
+      <ViewerProvider plugins={[pdfPlugin]}>
+        <ViewerDialog items={pdfs} index={index} onIndexChange={setIndex} />
+      </ViewerProvider>
+    );
+  }
+  const toggle = () => document.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+  const open = () => toggle().getAttribute("aria-expanded");
+  await act(async () => root.render(<Pdfs />));
+  expect(open()).toBe("true");
+  await act(async () => toggle().click());
+  await act(async () => go(1));
+  expect(title()).toBe("B");
+  expect(open()).toBe("false");
+  // Opened again holds too.
+  await act(async () => toggle().click());
+  await act(async () => go(2));
+  expect(open()).toBe("true");
+  await act(async () => toggle().click());
+  await act(async () => go(null));
+  await act(async () => go(0));
+  expect(open()).toBe("true");
+});
+
+it("a panel folded for a PDF stays folded for a model, and one opened for a model opens the PDF's", async () => {
+  let go: (index: number | null) => void = () => {};
+  const mixed: ViewerDialogItem[] = ["a.pdf", "b.stl"].map((name) => ({ id: name, name, title: name, source: { bytes: new Uint8Array([1]) } }));
+  function Mixed() {
+    const [index, setIndex] = useState<number | null>(0);
+    go = setIndex;
+    return (
+      <ViewerProvider plugins={[pdfPlugin, modelPlugin]}>
+        <ViewerDialog items={mixed} index={index} onIndexChange={setIndex} />
+      </ViewerProvider>
+    );
+  }
+  const toggle = () => document.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+  const open = () => toggle().getAttribute("aria-expanded");
+  await act(async () => root.render(<Mixed />));
+  await act(async () => toggle().click());
+  await act(async () => go(1));
+  expect(open()).toBe("false");
+  await act(async () => toggle().click());
+  await act(async () => go(0));
+  expect(open()).toBe("true");
 });

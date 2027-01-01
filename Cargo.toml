@@ -1,23 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/exav", "crates/exav-core", "crates/exav-grep", "crates/exav-unpack", "crates/exav-pe-emu", "crates/exav-x86", "crates/exav-update", "crates/exav-imagehash", "crates/exav-render", "crates/exav-qr"]
+members = ["crates/exav", "crates/exav-core", "crates/exav-grep", "crates/exav-unpack", "crates/exav-pe-emu", "crates/exav-x86", "crates/exav-update", "crates/exav-imagehash", "crates/exav-render", "crates/exav-render-shared", "crates/exav-render-pdf", "crates/exav-render-cad", "crates/exav-qr", "crates/exav-render-docx", "crates/exav-render-ooxml", "crates/exav-render-pptx", "crates/exav-render-xlsx"]
 exclude = ["fuzz", "crates/exav-unpack-wasm", "crates/exav-viewer"]
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sylvinus/exav"
 homepage = "https://exav.org"
 # Checked by `make msrv` rather than asserted: a floor nothing verifies drifts.
 #
-# The number is set by dependencies, not by this code: exav-unpack's LHA reader
-# delharc 0.8 declares 1.95 (if-let guards), `sevenz-rust2` 0.25 1.93,
-# exav-render's image decoders hayro-jpeg2000 0.5, hayro-jbig2 0.4 and
-# hayro-ccitt 0.5 1.92, and `yara-x-parser` 1.91, so cargo refuses to build them
+# The number is set by dependencies, not by this code: `delharc` 0.8, the LHA
+# oracle of exav-unpack's tests, declares 1.95 (if-let guards),
+# `sevenz-rust2` 0.25 1.93, and exav-render's image decoders hayro-jpeg2000 0.6,
+# hayro-jbig2 0.5 and hayro-ccitt 0.6 1.92, so cargo refuses to build them
 # on anything older. exav's own source needs only 1.88 (`slice::as_chunks`,
-# `is_multiple_of`, and the let-chains the `zip` dependency uses). Worth
-# rechecking when those dependencies move; lowering it means confirming with
+# `is_multiple_of`, let-chains). Worth rechecking when those dependencies move; lowering it means confirming with
 # `make msrv`, not editing this line.
 rust-version = "1.95"
 # crates.io discovery. keywords: max 5, <=20 chars each. categories must be from
@@ -47,12 +46,21 @@ overflow-checks = true
 lto = true
 codegen-units = 1
 
+# The JPEG decoder of TIFF strips, at the version libclamav links: its inverse
+# DCT wraps on large coefficients, and with overflow checks it panics on a file
+# ClamAV hashes.
+[profile.release.package."zune-jpeg@0.4.21"]
+overflow-checks = false
+
 # `cargo install exav --profile fast-build`: the overflow checks kept, a shorter
 # build with less memory, for larger and slower binaries.
 [profile.fast-build]
 inherits = "release"
 lto = false
 codegen-units = 16
+
+[profile.fast-build.package."zune-jpeg@0.4.21"]
+overflow-checks = false
 
 # Tests keep full debug info and debug assertions; only codegen changes.
 #
@@ -64,7 +72,7 @@ codegen-units = 16
 #
 # Set in BOTH places on purpose. `[profile.test]` covers the workspace's own
 # crates; `package."*"` covers everything that is not a workspace member. Drop
-# the second stanza and the ~400 third-party crates fall back to the `dev`
+# the second stanza and the third-party crates fall back to the `dev`
 # profile's opt-level 0, which is where the slow test runs came from, since the
 # codecs doing the actual decompression all live in those crates.
 [profile.test]
@@ -72,4 +80,17 @@ opt-level = 1
 
 [profile.test.package."*"]
 opt-level = 1
+
+[profile.test.package."zune-jpeg@0.4.21"]
+opt-level = 1
+overflow-checks = false
+
+# The mail parser asserts that it found the part a delimiter closes, which it
+# does not for some mails. exav reads those with its own reader.
+[profile.test.package.mail-parser]
+opt-level = 1
+debug-assertions = false
+
+[profile.dev.package.mail-parser]
+debug-assertions = false
 

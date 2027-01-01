@@ -101,16 +101,16 @@ pub fn derive<'a>(src: &'a dyn ByteSource, kind: DeriveKind, limits: &Limits) ->
             }
             _ => Derived::none(),
         },
-        DeriveKind::AlsoReadsAs(first) => match crate::also_reads_as(src, first) {
-            Some(other) => Derived {
-                children: vec![DerivedChild {
+        DeriveKind::AlsoReadsAs(first) => Derived {
+            children: crate::also_reads_as(src, first)
+                .into_iter()
+                .map(|other| DerivedChild {
                     origin: Origin::Second(SecondReading::AlsoReadsAs(other)),
                     name: None,
                     body: DerivedBody::ReadAs(other),
-                }],
-                capped: false,
-            },
-            None => Derived::none(),
+                })
+                .collect(),
+            capped: false,
         },
         #[cfg(feature = "base64scan")]
         DeriveKind::Base64Runs => from_found(
@@ -405,11 +405,11 @@ mod tests {
     #[cfg(feature = "base64scan")]
     #[test]
     fn markup_assets_are_children_named_and_numbered_from_one() {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&[0x5a; 200]);
+        let png = |byte| [&b"\x89PNG\r\n\x1a\n"[..], &[byte; 200]].concat();
         let page = format!(
-            "<img src=\"data:image/png;base64,{0}\"><img src=\"data:image/png;base64,{0}\">",
-            b64(&png)
+            "<img src=\"data:image/png;base64,{}\"><img src=\"data:image/png;base64,{}\">",
+            b64(&png(0x5a)),
+            b64(&png(0x5b))
         );
         let page = page.as_bytes();
         let found = derive(&page, DeriveKind::MarkupAssets, &limits());
@@ -423,7 +423,7 @@ mod tests {
                 child.name().unwrap().raw,
                 format!("embedded-asset-{}", i + 1)
             );
-            assert_eq!(bytes_of(child), png);
+            assert_eq!(bytes_of(child), png([0x5a, 0x5b][i]));
         }
         // The same text has no executable run to decode.
         assert!(

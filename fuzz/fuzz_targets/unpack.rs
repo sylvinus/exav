@@ -11,6 +11,7 @@
 //! Seeds: `scripts/fuzz-seeds.sh` (the `containers` directory, every test
 //! fixture of at most 64 KiB), so the mutator starts inside each parser instead
 //! of rediscovering magic bytes.
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::extreme;
 use exav_unpack::{Budget, Format, Limits, extract};
 use libfuzzer_sys::fuzz_target;
@@ -40,7 +41,12 @@ fn tight_limits() -> Limits {
     l
 }
 
+/// Each format's decoder under limits of 128 and 256 KiB, and the dictionaries
+/// of a 7z folder, which may be four times 64 MiB whatever the limits.
+const HELD: usize = 288 << 20;
+
 fuzz_target!(|data: &[u8]| {
+    exav_fuzz_support::panics::contained_panics();
     // `Format::ALL`, not a list of our own: a hand-kept copy here fell behind
     // the enum and left 26 formats unfuzzed. Each parser's error paths are
     // reached directly, without the mutator synthesising valid magic bytes.
@@ -51,6 +57,8 @@ fuzz_target!(|data: &[u8]| {
             tight_limits(),
             vec!["infected".to_string(), "hunter2".to_string()],
         );
-        let _ = extract(fmt, &data, &mut budget);
+        bounded(HELD, || {
+            let _ = extract(fmt, &data, &mut budget);
+        });
     }
 });

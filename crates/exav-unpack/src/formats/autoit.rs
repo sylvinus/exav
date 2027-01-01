@@ -252,7 +252,21 @@ fn records(body: &Body, v: &Version, budget: &mut Budget, visit: Sink) -> crate:
         let (content, complete) = if rec.compressed == 1 {
             match decompress(&content, cap as usize) {
                 Some(v) => v,
-                None => continue,
+                None if content.is_empty() => continue,
+                None => {
+                    budget.count_entry()?;
+                    let e = Entry::unsupported(
+                        "autoit-record".to_string(),
+                        content.len() as u64,
+                        false,
+                        "AutoIt record in a compression exav does not read: not examined",
+                    )
+                    .of_kind(crate::tree::ReasonKind::Unsupported);
+                    if let Some(r) = visit(e, budget) {
+                        return Ok(Some(r));
+                    }
+                    continue;
+                }
             }
         } else {
             (content, true)
@@ -361,7 +375,7 @@ struct Record {
 
 /// The header of the record at `*pos`, advancing `pos` to its content. `None`
 /// where the records end: a tag that is not `FILE`, a field the object ends
-/// before, a content longer than what is left.
+/// before. A content longer than what is left is what is left.
 fn record(body: &Body, pos: &mut usize, v: &Version) -> Option<Record> {
     let mut tag = body.get(*pos, 4)?.to_vec();
     xor(&mut tag, v.file_tag, v.cipher);
@@ -379,13 +393,10 @@ fn record(body: &Body, pos: &mut usize, v: &Version) -> Option<Record> {
     *pos += 1;
     let len = (body.le32(*pos)? ^ v.size) as usize;
     *pos += 12 + 16;
-    if (len as i32) < 0 || len > body.left(*pos) {
-        return None;
-    }
     Some(Record {
         subtype,
         compressed,
-        len,
+        len: len.min(body.left(*pos)),
     })
 }
 
@@ -953,6 +964,31 @@ mod tests {
         );
     }
 
+    /// A record that the file ends inside is read as far as it goes, and one in
+    /// a compression with another magic is said.
+    #[test]
+    fn a_cut_record_is_read_and_an_unknown_compression_is_said() {
+        let script = b"; AutoIt\nMsgBox(0, \"x\", \"MALWARETEST\")\n";
+        let read = |blob: &[u8]| {
+            let mut budget = Budget::new(Limits::default());
+            extract(Format::Autoit, &blob, &mut budget).unwrap()
+        };
+        let mut blob = build_ea05_stored(b">>>AUTOIT SCRIPT<<<", script);
+        blob.truncate(blob.len() - 3);
+        let got = read(&blob);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, script[..script.len() - 3]);
+
+        let mut blob = build_ea05_stored(b">>>AUTOIT SCRIPT<<<", b"JB01 and the rest");
+        // The compression flag, before two sizes, a checksum and two times.
+        let flag = blob.len() - 17 - 29;
+        assert_eq!(blob[flag], 0);
+        blob[flag] = 1;
+        let got = read(&blob);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].unsupported.is_some());
+    }
+
     #[test]
     fn lzss_literal_roundtrip() {
         let plain = b"MALWARETEST-lzss-literal-stream";
@@ -1187,10 +1223,9 @@ mod tests {
             Some((at, blob.len() as u64)),
             "marker after the GUID"
         );
-        // Cut inside the last record: the records before it.
-        let first = ea06_blob(&[(">>>AUTOIT SCRIPT<<<", ea06_all_literal(&unhex(TOKENS)))]);
+        // Cut inside the last record: what is left of it is read.
         let cut = &blob[..blob.len() - 5];
-        assert_eq!(extent(&cut), Some((0, first.len() as u64)));
+        assert_eq!(extent(&cut), Some((0, cut.len() as u64)));
         // No marker, no script.
         assert_eq!(extent(&stub), None);
     }
@@ -1224,7 +1259,7 @@ mod tests {
         bits.resize(bits.len().div_ceil(8) * 8 + 8, 0);
         let mut out = b"EA06".to_vec();
         out.extend_from_slice(&(plain.len() as u32).to_be_bytes());
-        let packed = bits.as_slice().chunks(8);
+        let packed = bits[..].chunks(8);
         out.extend(packed.map(|c| c.iter().fold(0u8, |a, &b| a << 1 | b)));
         out
     }

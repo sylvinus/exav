@@ -16,6 +16,11 @@ const wasm = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..",
 let ready: Promise<unknown> | null = null;
 const started = () => (ready ??= init({ module_or_path: fs.readFileSync(wasm) }));
 
+/** Of `zip-engine.ts`; there is none to start here. */
+export const zipWorker = (): Worker => {
+  throw new Error("no workers in the tests");
+};
+
 /** What exav's detection says of the start of a file of `size` bytes. */
 export async function sniffInWorker(head: Uint8Array, size: number): Promise<string> {
   await started();

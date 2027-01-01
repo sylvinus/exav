@@ -7,7 +7,7 @@ use std::io::{Cursor, Read};
 /// Header parsing and encryption code vendored from
 /// [unarc-rs](https://github.com/mkrueger/unarc-rs) (MIT OR Apache-2.0,
 /// copyright Mike Krüger). Methods 1-3 are LHA `-lh6-`-compatible (decoded
-/// via `delharc`), method 4 is ARJ's own "fastest" codec, method 0 is stored;
+/// by `lzh`), method 4 is ARJ's own "fastest" codec, method 0 is stored;
 /// members are CRC-32 verified only when checksum verification is enabled (off by default).
 pub(crate) fn extract_arj(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
     use crate::formats::arj_parse::arj_archive::ArjArchive;
@@ -30,9 +30,17 @@ pub(crate) fn extract_arj(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
     // otherwise would report an archive as walked when nothing was enumerated.
     let mut arc = ArjArchive::new(data.to_vec(), budget.should_verify_checksums())
         .ok_or_else(|| LimitHit::corrupt("arj: invalid header or CRC".to_string()))?;
-    // Candidate passwords for garbled (encrypted) members. ARJ's GOST/garble
-    // decryptors are wired to the same pool as every other archive.
-    arc.set_passwords(&budget.passwords);
+    // Candidate passwords for garbled (encrypted) members: the pool, then the
+    // ones tried on ZIP and RAR.
+    #[allow(unused_mut)]
+    let mut passwords = budget.passwords.to_vec();
+    #[cfg(feature = "decrypt")]
+    passwords.extend(
+        super::DEFAULT_ARCHIVE_PASSWORDS
+            .iter()
+            .map(|p| p.to_string()),
+    );
+    arc.set_passwords(passwords, budget.kdf.clone());
 
     while let Some(header) = arc.get_next_entry() {
         budget.count_entry()?;
@@ -91,21 +99,32 @@ pub(crate) fn extract_arj(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
             continue;
         }
         let name = header.name.clone();
-        let buf = match arc.read(&header, budget.should_verify_checksums()) {
+        let before = arc.work;
+        let refused = budget.kdf.refusals();
+        let read = arc.read(&header, budget.should_verify_checksums());
+        // What was decoded and is no content is charged to the scan.
+        let content = read.as_ref().map_or(0, |b| b.len() as u64);
+        budget.charge_scan((arc.work - before).saturating_sub(content))?;
+        let buf = match read {
             Some(b) => b,
             // A garbled member we couldn't decrypt (no password worked / none
             // supplied) is surfaced as an encrypted member, never a silent skip,
             // and it must not abort the rest of the archive.
             None if header.is_garbled() => {
-                if let Some(r) = visit(
+                let size = header.original_size as u64;
+                let locked = if budget.kdf.refusals() > refused {
                     Entry::unsupported(
                         name,
-                        header.original_size as u64,
+                        size,
                         true,
-                        "encrypted ARJ member",
-                    ),
-                    budget,
-                ) {
+                        "encrypted ARJ member: not all passwords tried, the scan's bound on \
+                         key derivations (--max-kdf-rounds) was reached",
+                    )
+                    .of_kind(crate::tree::ReasonKind::KDF_BOUND)
+                } else {
+                    Entry::unsupported(name, size, true, "encrypted ARJ member")
+                };
+                if let Some(r) = visit(locked, budget) {
                     return Ok(Some(r));
                 }
                 continue;
@@ -184,6 +203,49 @@ mod tests {
         assert_eq!(entries[0].data, b"INNER-ARJ-PAYLOAD-12345");
     }
 
+    /// The fixture with its password, `secret`, changed to `infected`. Garbling
+    /// XORs byte `i` with the member's modifier plus byte `i` of the password,
+    /// so one keystream is swapped for the other. The 23 stored bytes of the
+    /// member are followed by the 4 of the end marker.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn a_common_password_is_tried_on_a_garbled_member() {
+        const MODIFIER: u8 = 0x55;
+        let mut data = include_bytes!("../../tests/fixtures/sample_garbled.arj").to_vec();
+        let end = data.len() - 4;
+        for (i, b) in data[end - 23..end].iter_mut().enumerate() {
+            *b ^=
+                MODIFIER.wrapping_add(b"secret"[i % 6]) ^ MODIFIER.wrapping_add(b"infected"[i % 8]);
+        }
+        let mut budget = Budget::new(Limits::default());
+        let entries = extract(Format::Arj, &data, &mut budget).unwrap();
+        assert_eq!(entries[0].data, b"INNER-ARJ-PAYLOAD-12345");
+    }
+
+    /// GOST key setups count in the bound on key derivations: the fixture read
+    /// as GOST40, which its main header's encryption version says.
+    #[test]
+    fn gost_key_setups_count_in_the_kdf_bound() {
+        let mut data = include_bytes!("../../tests/fixtures/sample_garbled.arj").to_vec();
+        // The main header's `encryption_version`.
+        data[32] = 2;
+        let locked = |max: u64| {
+            let limits = Limits {
+                max_kdf_rounds: max,
+                ..Limits::default()
+            };
+            let mut budget = Budget::with_passwords(limits, vec!["a".to_string()]);
+            let got = extract(Format::Arj, &data, &mut budget).unwrap();
+            (got[0].reason_kind, budget.kdf.spent())
+        };
+        let (kind, spent) = locked(1);
+        assert_eq!(kind, Some(crate::tree::ReasonKind::KDF_BOUND));
+        assert_eq!(spent, 0);
+        let (kind, spent) = locked(1 << 22);
+        assert_ne!(kind, Some(crate::tree::ReasonKind::KDF_BOUND));
+        assert!(spent >= crate::kdf::GOST40_COST);
+    }
+
     /// A garbled member with no/wrong password is surfaced as an encrypted member
     /// (never a silent skip) and must not abort the archive.
     #[test]
@@ -196,6 +258,31 @@ mod tests {
             entries[0].encrypted && entries[0].data.is_empty(),
             "wrong password must yield an encrypted (metadata-only) member"
         );
+    }
+
+    /// A member that decodes and then fails is charged for what it decoded, and
+    /// one a password does not open for each password tried.
+    #[test]
+    fn a_failed_member_is_charged_for_what_it_decoded() {
+        let run = |data: &[u8], passwords: &[&str]| {
+            let passwords = passwords.iter().map(|p| p.to_string()).collect();
+            let mut budget = Budget::with_passwords(Limits::default(), passwords);
+            let got = extract(Format::Arj, &data, &mut budget).unwrap();
+            assert_eq!(got.len(), 1);
+            (got[0].unsupported.is_some(), budget.scanned.get())
+        };
+        let garbled = include_bytes!("../../tests/fixtures/sample_garbled.arj");
+        let (_, one) = run(garbled, &["a"]);
+        assert!(one > 0);
+        assert!(run(garbled, &["a", "b", "c"]).1 > one);
+        // The content's size, in the header of the member after the main one,
+        // is one more than what its data gives.
+        let mut cut = include_bytes!("../../tests/fixtures/sample.arj").to_vec();
+        let at = cut.windows(4).rposition(|w| w == 23u32.to_le_bytes());
+        cut[at.unwrap()] += 1;
+        let (said, charged) = run(&cut, &[]);
+        assert!(said);
+        assert!(charged >= 23, "{charged}");
     }
 
     #[test]
@@ -255,7 +342,7 @@ mod tests {
         // stream whose first token is a match hits the empty-output case.
         for seed in 0u16..=u16::MAX {
             let bytes = seed.to_be_bytes();
-            let r = std::panic::catch_unwind(|| decode_fastest(&bytes, 64));
+            let r = std::panic::catch_unwind(|| decode_fastest(&bytes, 64, &mut Vec::new()));
             assert!(
                 r.is_ok(),
                 "decode_fastest panicked on the two-byte stream {bytes:02x?}"

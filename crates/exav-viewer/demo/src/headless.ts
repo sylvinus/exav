@@ -7,19 +7,22 @@
  * use. `window.headless` is for the browser tests.
  */
 import "./headless.css";
+import { FONT_OPTIONS } from "./font-options.js";
 
-import { builtinTranslate, errorKey, printPictures, type Controllers, type Session, type Status, type Store } from "@exav/viewer";
+import { builtinTranslate, errorKey, loadLanguage, printPictures, type Controllers, type Session, type Status, type Store } from "@exav/viewer";
 import { createSandboxedViewer } from "@exav/viewer/frame";
 
 declare const __DEMO_ORIGIN__: string;
 
 const BASE = import.meta.env.BASE_URL;
-const t = builtinTranslate(new URLSearchParams(location.search).get("lang") ?? navigator.language);
+const locale = new URLSearchParams(location.search).get("lang") ?? navigator.language;
+await loadLanguage(locale);
+const t = builtinTranslate(locale);
 
 const viewer = createSandboxedViewer({
   url: `${BASE}frame/index.html`,
   origins: { media: [__DEMO_ORIGIN__], connect: [__DEMO_ORIGIN__] },
-  options: { media: { controls: "none" } },
+  options: { pdf: FONT_OPTIONS, media: { controls: "none" } },
 });
 
 const $ = (id: string) => document.getElementById(id)!;

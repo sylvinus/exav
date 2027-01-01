@@ -92,39 +92,46 @@ fn underline_of(w: &str) -> Option<&'static str> {
 
 /// A destination written `\*\word`: whether it is one read here.
 pub(crate) fn star_destination(p: &mut Parser<'_>, w: &str, n: Option<i32>) -> bool {
+    match p.top().dest {
+        // Nothing of a group left out is read.
+        Dest::Skip | Dest::ShapeProp | Dest::PropName => return false,
+        // Of the two forms of a text, the Unicode one.
+        Dest::Upr if w != "ud" => return false,
+        _ => {}
+    }
     match w {
         "bkmkstart" => {
             p.buf.clear();
-            p.top().dest = Dest::Bookmark(true);
+            p.enter().dest = Dest::Bookmark(true);
             true
         }
         "bkmkend" => {
             p.buf.clear();
-            p.top().dest = Dest::Bookmark(false);
+            p.enter().dest = Dest::Bookmark(false);
             true
         }
         "fldinst" => {
-            p.top().dest = Dest::FldInst;
+            p.enter().dest = Dest::FldInst;
             true
         }
         "listtable" => {
-            p.top().dest = Dest::ListTable;
+            p.enter().dest = Dest::ListTable;
             true
         }
         "listoverridetable" => {
-            p.top().dest = Dest::ListOverrideTable;
+            p.enter().dest = Dest::ListOverrideTable;
             true
         }
         "shppict" => {
-            p.top().dest = Dest::Body;
+            p.enter().dest = Dest::Body;
             true
         }
         "shpinst" => {
-            p.top().dest = Dest::Body;
+            p.enter().dest = Dest::Body;
             true
         }
         "ud" => {
-            p.top().dest = Dest::Body;
+            p.enter().dest = Dest::Body;
             true
         }
         "cs" | "ts" => {
@@ -158,7 +165,7 @@ fn style_entry(p: &mut Parser<'_>, w: &str, n: Option<i32>) {
         ilvl: 0,
     });
     let i = p.styles.len() - 1;
-    p.top().dest = Dest::StyleEntry(i);
+    p.enter().dest = Dest::StyleEntry(i);
 }
 
 pub(crate) fn finish_level(p: &mut Parser<'_>, st: &St) {
@@ -187,20 +194,67 @@ impl Parser<'_> {
     /// One control word.
     pub(crate) fn word(&mut self, w: &str, n: Option<i32>, max: u64) -> Result<()> {
         let dest = self.top().dest.clone();
+        // What is left out is so whatever its groups hold, but for the
+        // picture of a shape.
+        match (&dest, w) {
+            (_, "bin") => {}
+            (Dest::ShapeProp, "sn") => {
+                self.buf.clear();
+                self.enter().dest = Dest::PropName;
+                return Ok(());
+            }
+            (Dest::ShapeProp, "pict") if self.buf.trim() == "pib" => {}
+            (Dest::Skip | Dest::Upr | Dest::ShapeProp | Dest::PropName, _) => return Ok(()),
+            (
+                _,
+                "pict" | "footnote" | "header" | "headerl" | "headerr" | "headerf" | "footer"
+                | "footerl" | "footerr" | "footerf",
+            ) if !dest.is_text() => {
+                self.enter().dest = Dest::Skip;
+                return Ok(());
+            }
+            _ => {}
+        }
         // Destinations first.
         match w {
+            "listtable" => {
+                self.enter().dest = Dest::ListTable;
+                return Ok(());
+            }
+            "listoverridetable" => {
+                self.enter().dest = Dest::ListOverrideTable;
+                return Ok(());
+            }
+            "ftnalt" => {
+                self.note_endnote = true;
+                return Ok(());
+            }
+            "shp" => {
+                let pictures = self.pictures;
+                self.top().shape.get_or_insert(pictures);
+                return Ok(());
+            }
+            // What a reader without shapes shows: the picture, if the shape
+            // gave none.
+            "shprslt" => {
+                let pictures = self.pictures;
+                if self.top().shape.is_some_and(|n| pictures > n) {
+                    self.enter().dest = Dest::Skip;
+                }
+                return Ok(());
+            }
             "fonttbl" => {
-                self.top().dest = Dest::FontTable;
+                self.enter().dest = Dest::FontTable;
                 return Ok(());
             }
             "colortbl" => {
-                self.top().dest = Dest::ColorTable;
+                self.enter().dest = Dest::ColorTable;
                 self.color_cur = [0; 3];
                 self.color_any = false;
                 return Ok(());
             }
             "stylesheet" => {
-                self.top().dest = Dest::StyleSheet;
+                self.enter().dest = Dest::StyleSheet;
                 return Ok(());
             }
             "info" | "private" | "xmlnstbl" | "rsidtbl" | "generator" | "revtbl" | "themedata"
@@ -213,32 +267,29 @@ impl Parser<'_> {
             | "footnotesep" | "txfieldtext" | "fchars" | "lchars" | "nesttableprops"
             | "nonesttables" | "keycode" | "stylesheetx" | "ffname" | "ffl" | "ffhelptext"
             | "ffstattext" | "ffentrymcr" | "ffexitmcr" => {
-                if w == "falt" || w == "ffname" {
-                    // Alternate names do not name the font.
-                }
-                self.top().dest = Dest::Skip;
+                self.enter().dest = Dest::Skip;
                 return Ok(());
             }
             "upr" => {
-                self.top().dest = Dest::Upr;
+                self.enter().dest = Dest::Upr;
                 return Ok(());
             }
             "pict" => {
-                self.top().dest = Dest::Pict;
+                self.enter().dest = Dest::Pict;
                 self.pict = Some(super::pict::Pict::default());
                 return Ok(());
             }
             "field" => {
-                self.top().dest = Dest::Field;
+                self.enter().dest = Dest::Field;
                 self.begin_field();
                 return Ok(());
             }
             "fldinst" => {
-                self.top().dest = Dest::FldInst;
+                self.enter().dest = Dest::FldInst;
                 return Ok(());
             }
             "fldrslt" => {
-                self.top().dest = Dest::FldRslt;
+                self.enter().dest = Dest::FldRslt;
                 if let Some(f) = self.fields.last_mut() {
                     f.in_result = true;
                 }
@@ -248,7 +299,7 @@ impl Parser<'_> {
                 self.flush_text();
                 self.note_endnote = false;
                 self.push_story();
-                self.top().dest = Dest::Note;
+                self.enter().dest = Dest::Note;
                 return Ok(());
             }
             "header" | "headerl" | "headerr" | "headerf" | "footer" | "footerl" | "footerr"
@@ -260,18 +311,23 @@ impl Parser<'_> {
                     _ => 0,
                 };
                 self.push_story();
-                self.top().dest = Dest::HeaderFooter(w.starts_with("header"), which);
+                self.enter().dest = Dest::HeaderFooter(w.starts_with("header"), which);
                 return Ok(());
             }
-            // Shapes: their properties are not read, their text and pictures
-            // flow with the text around them.
+            // Shapes: of their properties only the picture is read; it and
+            // their text flow with the text around them.
             "sp" => {
-                self.top().dest = Dest::Skip;
+                self.buf.clear();
+                self.enter().dest = if dest.is_text() {
+                    Dest::ShapeProp
+                } else {
+                    Dest::Skip
+                };
                 return Ok(());
             }
             "listlevel" => {
                 if matches!(dest, Dest::List(_)) {
-                    self.top().dest = Dest::ListLevel;
+                    self.enter().dest = Dest::ListLevel;
                     self.top().level_tmp = Some(Level::default());
                     // A level inherits nothing: its words start clean.
                     let st = self.top();
@@ -289,25 +345,25 @@ impl Parser<'_> {
                         simple: false,
                     });
                     let i = self.lists.len() - 1;
-                    self.top().dest = Dest::List(i);
+                    self.enter().dest = Dest::List(i);
                     return Ok(());
                 }
             }
             "listoverride" => {
                 if matches!(dest, Dest::ListOverrideTable) {
                     self.overrides.push((0, 0, vec![]));
-                    self.top().dest = Dest::ListOverride;
+                    self.enter().dest = Dest::ListOverride;
                     return Ok(());
                 }
             }
             "leveltext" => {
                 self.list_text.clear();
-                self.top().dest = Dest::LevelText;
+                self.enter().dest = Dest::LevelText;
                 return Ok(());
             }
             "levelnumbers" => {
                 self.list_numbers.clear();
-                self.top().dest = Dest::LevelNumbers;
+                self.enter().dest = Dest::LevelNumbers;
                 return Ok(());
             }
             _ => {}
@@ -422,19 +478,28 @@ impl Parser<'_> {
     }
 
     fn unicode(&mut self, n: Option<i32>) {
-        let v = n.unwrap_or(0);
-        let c = if v < 0 { v + 65536 } else { v } as u32;
+        let unit = |n: Option<i32>| {
+            let v = n.unwrap_or(0);
+            (if v < 0 { v + 65536 } else { v }) as u32
+        };
+        let mut c = unit(n);
         let uc = self.top().uc;
         self.lex.skip_fallback(uc);
+        if (0xD800..0xDC00).contains(&c) {
+            // The first half of a surrogate pair: the next word is the other.
+            let save = self.lex.p;
+            match self.lex.next_tok() {
+                Some(exav_unpack::rtf::Tok::Word("u", low))
+                    if (0xDC00..0xE000).contains(&unit(low)) =>
+                {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (unit(low) - 0xDC00);
+                    self.lex.skip_fallback(uc);
+                }
+                _ => self.lex.p = save,
+            }
+        }
         self.flush_text();
-        let ch = char::from_u32(c).unwrap_or('\u{FFFD}');
-        let ch = if (0xF020..=0xF0FF).contains(&c) {
-            // Symbol-font code points keep their private-use form.
-            ch
-        } else {
-            ch
-        };
-        let s = ch.to_string();
+        let s = char::from_u32(c).unwrap_or('\u{FFFD}').to_string();
         self.put_str_pub(&s);
     }
 
@@ -447,7 +512,7 @@ impl Parser<'_> {
                     name: String::new(),
                     cp: self.default_cp,
                 });
-                self.top().dest = Dest::FontEntry(id);
+                self.enter().dest = Dest::FontEntry(id);
             }
             "fcharset" => {
                 if let (Dest::FontEntry(id), Some(cp)) =
@@ -626,7 +691,10 @@ impl Parser<'_> {
             // ---- character ----
             "plain" => {
                 st.chp = RunProps::default();
+                st.revision = None;
             }
+            "revised" => st.revision = flag(n).then_some(false),
+            "deleted" => st.revision = flag(n).then_some(true),
             "b" => st.chp.bold = Some(flag(n)),
             "i" => st.chp.italic = Some(flag(n)),
             "ab" => st.chp.bold_cs = Some(flag(n)),
@@ -657,8 +725,8 @@ impl Parser<'_> {
             "super" => st.chp.vert_align = Some(VertAlign::Superscript),
             "sub" => st.chp.vert_align = Some(VertAlign::Subscript),
             "nosupersub" => st.chp.vert_align = Some(VertAlign::Baseline),
-            "up" => st.chp.position = Some(v),
-            "dn" => st.chp.position = Some(-v),
+            "up" => st.chp.position = Some(n.unwrap_or(6)),
+            "dn" => st.chp.position = Some(-n.unwrap_or(6)),
             "fs" => {
                 st.chp.size = Some(v.clamp(1, 3277) as u32);
                 st.chp.size_cs = st.chp.size;
@@ -901,7 +969,11 @@ impl Parser<'_> {
             "cellx" => {
                 self.row.cur.right = v;
                 let c = std::mem::take(&mut self.row.cur);
-                if self.row.cells.len() < 64 {
+                if self.b.item(self.row.cells.len(), "cells of a table row") {
+                    // Past the most Word writes, their memory counts.
+                    if self.row.cells.len() >= 64 {
+                        self.charge(size_of_val(&c));
+                    }
                     self.row.cells.push(c);
                 }
                 self.top().target = Target::None;
@@ -1101,6 +1173,12 @@ impl Parser<'_> {
                     "rquote" => "\u{2019}",
                     "ldblquote" => "\u{201C}",
                     "rdblquote" => "\u{201D}",
+                    "zwbo" => "\u{200B}",
+                    "zwnbo" => "\u{2060}",
+                    "zwj" => "\u{200D}",
+                    "zwnj" => "\u{200C}",
+                    "ltrmark" => "\u{200E}",
+                    "rtlmark" => "\u{200F}",
                     _ => "",
                 };
                 self.flush_text();
@@ -1227,7 +1305,12 @@ pub(crate) fn build_lists(p: &mut Parser<'_>) {
             let mut lv = d.level;
             // The text: the first element is its length; placeholders are
             // the level numbers listed in `numbers`.
-            let chars: Vec<u32> = d.text.into_iter().skip(1).collect();
+            // A `;` that is not of its length ends the group.
+            let len = d.text.first().map_or(0, |n| *n as usize);
+            let mut chars: Vec<u32> = d.text.into_iter().skip(1).collect();
+            if chars.len() > len && chars.last() == Some(&u32::from(b';')) {
+                chars.pop();
+            }
             if lv.fmt == "bullet" {
                 let c = chars.first().copied().unwrap_or(0x2022);
                 lv.text = bullet(c);
@@ -1263,7 +1346,10 @@ pub(crate) fn build_lists(p: &mut Parser<'_>) {
         by_id.entry(*id).or_insert(i as u32);
     }
     for (listid, ls, starts) in std::mem::take(&mut p.overrides) {
-        let abs = by_id.get(&listid).copied().unwrap_or(0);
+        // An override of a list the file does not have numbers nothing.
+        let Some(abs) = by_id.get(&listid).copied() else {
+            continue;
+        };
         p.doc.numbering.nums.push(Num {
             id: ls.max(0) as u32,
             abstract_id: abs,

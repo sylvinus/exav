@@ -16,7 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { baseName, MODULES as WASM_MODULES, SHIPPED } from "./wasm-modules.mjs";
+import { baseName, MODULES as WASM_MODULES } from "./wasm-modules.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PAGE = path.join(root, "..", "..", "www", "src", "content", "docs", "viewer", "integration.md");
@@ -25,8 +25,8 @@ const TOLERANCE = 0.05;
 const { BUILTIN_ORDER } = await import(path.join(root, "dist", "core", "formats.js"));
 const { frameSubset } = await import(path.join(root, "dist", "vite", "subset.js"));
 
-/** What each module opens (scripts/wasm-modules.mjs): every `wasm/*_bg.wasm` and the pdf.js fallbacks are here. */
-const MODULES = [...SHIPPED.map((m) => [`${baseName(m)}_bg.wasm`, m.opens]), ...WASM_MODULES.filter((m) => m.fallback).map((m) => [m.fallback.file, m.fallback.opens])];
+/** What each module opens (scripts/wasm-modules.mjs): every `wasm/*_bg.wasm` is here. */
+const MODULES = WASM_MODULES.map((m) => [`${baseName(m)}_bg.wasm`, m.opens]);
 
 /** What a frame published for `formats` alone holds: a row of the frame table. */
 const FRAMES = [
@@ -34,8 +34,11 @@ const FRAMES = [
   ["Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module", ["image"]],
   ["DWG, DXF", ["dwg"]],
   ["IFC", ["ifc"]],
+  ["STEP", ["step"]],
   ["STL, OBJ, PLY, glTF", ["stl"]],
   ["3MF", ["3mf"]],
+  ["Electronic invoices", ["invoice"]],
+  ["DICOM", ["dicom"]],
   ["Word", ["docx"]],
   ["Excel, CSV", ["xlsx"]],
   ["PowerPoint", ["pptx"]],
@@ -66,7 +69,7 @@ const n = (v) => v.toLocaleString("en-US");
 function wasmTable() {
   const dir = path.join(root, "wasm");
   const listed = new Set(MODULES.map(([f]) => f));
-  const built = fs.readdirSync(dir).filter((f) => f.endsWith("_bg.wasm") || f.endsWith("_nowasm_fallback.js"));
+  const built = fs.readdirSync(dir).filter((f) => f.endsWith("_bg.wasm"));
   const unknown = built.filter((f) => !listed.has(f));
   if (unknown.length) throw new Error(`scripts/size-tables.mjs does not say what ${unknown.join(", ")} opens`);
   const rows = MODULES.map(([file, opens]) => {
@@ -82,8 +85,8 @@ function wasmTable() {
 
 function frameTable() {
   const listing = JSON.parse(fs.readFileSync(path.join(root, "dist", "frame", "files.json"), "utf8"));
-  const app = path.join(root, "dist", "frame", "app");
-  const of = (formats) => sum([...frameSubset(listing, formats).files].map((f) => path.join(app, f)));
+  const at = (f) => path.join(root, listing.shared[f] ?? path.join("dist", "frame", "app", f));
+  const of = (formats) => sum([...frameSubset(listing, formats).files].map(at));
   const rows = [
     ["The frame itself, in every one", [], true],
     ...FRAMES.map(([label, formats]) => [label, formats, false]),
@@ -98,17 +101,15 @@ function frameTable() {
 
 /** The peer dependencies, and the formats each is needed for. Every key of package.json's `peerDependencies` must be here. */
 const PEERS = [
-  [["pdfjs-dist"], "PDF"],
-  [["@silurus/ooxml"], "Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF, Pages"],
-  [["three"], "IFC, STL, OBJ, PLY, glTF, 3MF"],
+  [["three"], "IFC, STEP, STL, OBJ, PLY, glTF, 3MF"],
   [["@exav/unpack-wasm"], "Archives"],
   [["react", "react-dom"], "The React components (`@exav/viewer/react`); the host's own React, not measured"],
 ];
 
 // What each peer puts in a frame, from files.json: its share of every file it
 // is bundled into (minified, as the frame's bundler gives it), and the files it
-// brings whole (workers, wasm, pdf.js's runtime assets). A direct-mode host's
-// bundler gives about the same, plus the runtime files the plugin copies.
+// brings whole (workers, wasm). A direct-mode host's bundler gives about the
+// same.
 function peerTable() {
   const listing = JSON.parse(fs.readFileSync(path.join(root, "dist", "frame", "files.json"), "utf8"));
   const app = path.join(root, "dist", "frame", "app");

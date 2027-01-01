@@ -1,6 +1,7 @@
 //! Entry points for the fuzz targets over what the daemon reads off the
-//! network: the clamd command loop and the ICAP request loop, over memory in
-//! place of a socket. Not an API; built only with the `fuzzing` feature.
+//! network: the clamd command loop, the ICAP request loop and one HTTP request,
+//! over memory in place of a socket. Not an API; built only with the `_fuzzing`
+//! feature.
 
 use exav_core::{ScanOptions, Scanner};
 use std::io::{self, Cursor, Read};
@@ -46,6 +47,13 @@ pub fn clamd(input: &[u8], db: &Scanner, opts: &ScanOptions) -> Vec<u8> {
         Reads::with_command(None),
     );
     out
+}
+
+/// One HTTP connection of the scan listener that sends `input`, and what it
+/// answers.
+#[cfg(feature = "http-listen")]
+pub fn http(input: &[u8], db: &Scanner, opts: &ScanOptions) -> Vec<u8> {
+    crate::daemon::http::fuzz_exchange(input, db, opts)
 }
 
 /// One ICAP connection that sends `input`, and what the server answers.

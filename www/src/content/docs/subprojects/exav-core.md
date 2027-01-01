@@ -16,12 +16,12 @@ matching, use [exav-unpack](/unpack/rust/).
 
 `exav`, the package `cargo install exav` installs, publishes no `[lib]`
 target, so there is no `use exav::…`. Its job is orchestration: flag parsing,
-output formatting, the daemon and ICAP listeners, the process-level limits.
+output formatting, the clamd, ICAP and HTTP listeners, the process-level limits.
 Everything that decides a verdict lives in `exav-core` and `exav-unpack`. To
 drive the CLI's behaviour from another program, run the binary or, better for
-a long-lived caller, talk to the daemon over the `clamd` protocol or to the
-[ICAP listener](/scanner/guides/icap/) instead of paying the database load per
-scan.
+a long-lived caller, talk to the daemon over the `clamd` protocol,
+[HTTP](/scanner/guides/http/) or [ICAP](/scanner/guides/icap/) instead of paying
+the database load per scan.
 
 ## What it owns
 
@@ -39,11 +39,11 @@ scan.
 - **The native [YARA engine](/scanner/guides/yara/)** and a step-capped
   [bytecode interpreter](/scanner/concepts/bytecode-sandbox/) for `.cbc` programs, both
   without runtime code generation.
-- **A text view of documents** (`visible-text`): a document's words as a
+- **A text view of documents** (`text`): a document's words as a
   reader sees them, with each link followed by where it goes, are matched
   beside its bytes, through [exav-render](/subprojects/exav-render/#text). A
   text cut short, a drawing past a limit, and an office document whose text
-  cannot be taken out (`visible-text-office`) mark the scan incomplete.
+  cannot be taken out (`text-office`) mark the scan incomplete.
 - **Content-based file typing**, PE parsing, fuzzy and similarity scoring, the
   prebuilt-`.exavdb` builder, and an HTTP range-reader backend (`http`
   feature) that scans a large remote file through the block cache instead of
@@ -63,7 +63,7 @@ a verdict rather than a killed process. Set it deliberately:
 use exav_core::ScanOptions;
 
 let mut opts = ScanOptions::default();
-opts.limits.max_extracted_bytes = 256 * 1024 * 1024; // held at once, in total
+opts.limits.max_extracted_bytes = 256 * 1024 * 1024; // members decoded whole, summed over the scan
 opts.limits.max_buffer_bytes = 64 * 1024 * 1024;     // one object held whole
 opts.limits.max_recursion = 8;
 opts.limits.max_pe_emulation_steps = 200_000_000;
@@ -76,9 +76,10 @@ Each field, with the CLI flag that sets it and its default, is in
 [Limits and tuning](/scanner/reference/limits/#the-in-core-budgets).
 
 An object over `limits.max_buffer_bytes` is scanned through a block cache. Its text
-views, and an archive member too large to hold, need somewhere to be written and
-read back: give the scan a [`Spill`](#somewhere-to-spill), or those are reported
-`LimitsExceeded` rather than scanned.
+views need somewhere to be written and read back: give the scan a
+[`Spill`](#somewhere-to-spill), or they are skipped and a scan that finds nothing
+is `LimitsExceeded`. A compressed archive member too large to hold is written
+there too; without a `Spill` it is decoded again for each read that goes back.
 
 Two failure modes stay outside any in-process budget, and you should decide what
 to do about them before you feed the library hostile input:
@@ -117,7 +118,8 @@ match report.verdict {
 an empty directory loads as the built-in baseline, which detects only the EICAR
 test file. The CLI refuses to run against it; a library caller has to check, as
 above. `loader::load` skips the PUA databases and `loader::load_with_pua` loads
-them; a `.exavdb` keeps the choice it was built with.
+them; a `.exavdb` keeps the choice it was built with. One database file may take
+2 GiB, or what `loader::load_with_limits` is given.
 
 `scan_path` opens a file and hands it to `scan_seekable`, the one scan every
 input goes through, which takes any `Read + Seek` and reads a large input
@@ -193,6 +195,10 @@ so that an incomplete scan is never reported as clean: a file exav could not
 read is a better hiding place than one it read and cleared. If you collapse
 them into a boolean, collapse them toward "suspicious", not away.
 
+A scan can be incomplete for several reasons: `report.also_partial` holds the
+others, one verdict for each category. Look at it before letting one category
+through.
+
 `Verdict` is `#[non_exhaustive]`, so match with a wildcard arm. See
 [Verdicts & exit codes](/scanner/reference/verdicts/) for how the CLI reports
 each one.
@@ -212,7 +218,7 @@ spill flags are not engine fields (see
 | `--detect pua` | PUA databases loaded, `PUA.*` kept | off |
 | `--dlp-credit-cards` / `--dlp-ssns` | `structured_cc_count` / `structured_ssn_count` | off |
 | `--passwords` / `--passwords-from` | `passwords` | none |
-| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `visible-text-pdf` adds) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
+| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `text-pdf` adds, and of the layouts of a DWG or DXF) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
 | `--partial-as …=found` | `alert_encrypted` / `alert_exceeds_max` | partial |
 | `--clamav-compat` | `restrict_extractors` + `unofficial_suffix` + `clamav_compat`, plus the limits and decoders listed under [ClamAV compatibility](/scanner/reference/cli/#clamav-compatibility) | off (full reach) |
 | none (always on) | `clamav_heuristics` (imphash + PDF obfuscation) | on |
@@ -229,14 +235,16 @@ names.
 
 | Feature | What it does |
 |---|---|
-| default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `visible-text`: the `exav` binary's defaults minus its `icap` |
-| `visible-text` | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of a document is matched as a text view |
-| `visible-text-pdf` | And PDF's, through hayro, an encrypted one included when it opens with the empty password (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
-| `visible-text-office` | And the legacy and flat office formats, through exav-render's office converters; not a default |
+| default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `text`: the `exav` binary's defaults minus its `icap`, `http-listen` and `qr` |
+| `text` | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of a document is matched as a text view |
+| `text-pdf` | And PDF's, through hayro, an encrypted one included when the empty password or one of the scan's opens it (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
+| `text-office` | And the legacy and flat office formats, through exav-render's office converters; not a default |
 | `qr` | The payloads of the [QR codes](/scanner/reference/formats/#qr-codes) in images, read by rqrr when `ScanOptions::qr_codes` asks; not a default |
+| `docx`, `xlsx`, `pptx` | The pages of documents, the sheets of workbooks and the slides of presentations, drawn by exav-render: with `qr`, the codes they draw are read too; not defaults |
+| `office-draw` | `docx`, `xlsx` and `pptx` |
 | `http` | The HTTP range-request reader (`dep:ureq` and `dep:rustls`, for its `ring` provider) |
 | `checksums` | Lets `ScanOptions::verify_checksums` make a container checksum mismatch an error |
-| `unstable-internals` | Makes the engine internals (`engine`, `bytecode`, `pe`, …) public, for tools; no stability promise |
+| `_unstable-internals` | Makes the engine internals (`engine`, `bytecode`, `pe`, …) public, for tools; no stability promise |
 | `wasi-bin` | The `exav-wasm` WASI command-line binary (see [WASM sandbox](/scanner/guides/wasm-sandbox/)) |
 
 The format features and `decrypt` are forwarded to `exav-unpack`: every name in
@@ -250,6 +258,6 @@ exav is `0.0.x`: any release may break any API. Cargo treats every `0.0.x` as
 incompatible with the last, so a dependency on one is pinned exactly whatever you
 write.
 
-Modules behind the `unstable-internals` feature (such as `engine`, `bytecode`,
+Modules behind the `_unstable-internals` feature (such as `engine`, `bytecode`,
 `patterns` and `pe`) exist so the tests and diagnostic examples can reach inside.
 They are not an API and will change without a note.

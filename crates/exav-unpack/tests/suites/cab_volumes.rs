@@ -529,6 +529,33 @@ fn what_does_not_fit_together_is_refused_not_joined_wrong() {
     assert!(join_cab_volumes(&[&one, &open]).is_err() || cab_links(&open).is_some());
 }
 
+/// Blocks are copied by the join: two folders on the same ones are more bytes
+/// than their cabinet has.
+#[test]
+fn folders_that_share_their_blocks_are_not_joined() {
+    let folder = || FolderSpec {
+        kind: 0,
+        blocks: vec![(1000, vec![0x55; 1000])],
+    };
+    let set = |index: u16| Set {
+        prev: (index == 1).then_some("one.cab"),
+        next: (index == 0).then_some("two.cab"),
+        id: 7,
+        index,
+    };
+    let one = build(&[], &[folder(), folder()], set(0));
+    let two = build(&[], &[folder()], set(1));
+    assert!(join_cab_volumes(&[&one, &two]).is_ok());
+    // The second folder record, after the header and the two names.
+    let records = 36 + b"two.cab\0disk\0".len();
+    let mut shared = one.clone();
+    let (first, second) = (records..records + 4, records + 8);
+    shared.copy_within(first, second);
+    assert_ne!(shared, one);
+    let why = join_cab_volumes(&[&shared[..shared.len() - 1008], &two]).unwrap_err();
+    assert!(why.contains("not a readable cabinet"), "{why}");
+}
+
 #[test]
 fn damaged_cabinets_of_a_set_are_errors_not_panics() {
     let (one, two, _, _) = two_part_set();

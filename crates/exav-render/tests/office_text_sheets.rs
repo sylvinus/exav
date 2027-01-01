@@ -624,6 +624,21 @@ fn workbook(biff8: bool, sheets: &[(&str, u8, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn comments_past_the_bound_are_said() {
+    let notes: Vec<u8> = (0..3).flat_map(|r| note(r, 0, &format!("n{r}"))).collect();
+    let wb = workbook(false, &[("S", 0, notes)]);
+    let all = of(&wb, Format::Xls);
+    assert!(all.text.contains("n2") && !all.truncated, "{all:?}");
+    let limits = Limits::default().with_max_items(2);
+    let t = text(&wb, Format::Xls, &limits, CAP).unwrap();
+    assert!(t.text.contains("n1") && !t.text.contains("n2"), "{t:?}");
+    let what = "comments of a sheet past the first 2";
+    assert!(t.truncated && t.cut.as_deref().unwrap().contains(what));
+    let c = convert(&wb, Format::Xls, &limits).unwrap();
+    assert!(c.warnings[0].contains(what), "{:?}", c.warnings);
+}
+
+#[test]
 fn biff5_features() {
     let mut open = vec![];
     open.extend(label(false, 0, 0, "Hello"));

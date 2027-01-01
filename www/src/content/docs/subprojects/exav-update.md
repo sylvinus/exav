@@ -7,7 +7,7 @@ description: The signature-fetching library behind exav's --auto-update, for a R
 in Rust. It is what `exav --auto-update` fetches with, and it ships no binary of
 its own: from the command line, use `exav --auto-update --sig-sources <URL>`,
 which needs an `exav` built with `http-update` (or `http`), as the container
-image is; the release binaries and a default `cargo install exav` are not (see
+image and the release binaries are; a plain `cargo install exav` is not (see
 [Feature flags](/scanner/reference/feature-flags/#adding-http-support)).
 
 ```bash
@@ -30,8 +30,10 @@ cargo add exav-update
   `sig_dest` / `url_basename` say where a URL will land.
 
 Credentials in the URL (`https://user:pass@host/…`, percent-encoded as needed)
-are sent as HTTP Basic auth. A redirect from HTTPS to HTTP is refused, and a
-body over 4 GiB is rejected.
+are sent as HTTP Basic auth. A redirect from HTTPS to HTTP is refused. A body
+over 4 GiB is rejected and a request is given up on after 300 seconds;
+`fetch_db_with_limits` and `fetch_signature_with_limits` take other bounds
+(`FetchLimits`).
 
 ```rust
 use exav_update::fetch_signature_if_changed;

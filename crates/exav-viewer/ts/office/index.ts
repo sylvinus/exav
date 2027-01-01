@@ -1,8 +1,7 @@
 /**
- * `@exav/viewer/office`: Word, Excel, PowerPoint and CSV on `@silurus/ooxml`
- * (a peer dependency, MIT), whose engines parse Open XML in WebAssembly and
- * paint a canvas. One engine per format, each its own import: opening a
- * spreadsheet does not download the presentation engine.
+ * `@exav/viewer/office`: Word, Excel, PowerPoint and CSV, laid out and drawn
+ * by the exav-render Office crates in WebAssembly. A module per format: opening a spreadsheet
+ * does not download the presentation engine.
  *
  * And the formats no browser engine reads (RTF, the 1997 Office formats,
  * OpenDocument, iWork, drawing and page layout formats), converted in the
@@ -18,43 +17,22 @@
  *
  * Pictures and viewport (`controllers.pictures`, `controllers.viewport`),
  * regions in fractions of a page from its top left: a Word page, a slide, or
- * a sheet, which is its used area at 100 % without the headers the engine
- * draws around the cells (a CSV has one sheet). Page numbers are the viewer's
- * (hidden slides and sheets count). Drawn again at the size asked from a
- * second copy of the document, opened by the first picture or, for a sheet,
- * the first read of its viewport (`export.ts`), one picture at a time; the paper is opaque, so a transparent background is
- * refused. A region that needs a Word page or slide drawn past about 16
- * million pixels is refused as too large: the engines draw whole pages only.
+ * a sheet, which is its used area at 100 % without the headers around the
+ * cells (a CSV has one sheet). Page numbers are the viewer's (hidden slides
+ * and sheets count).
  */
-import { DEFAULT_PACKAGE_LIMITS } from "../core/detect.js";
 import { MATCHERS } from "../core/formats.js";
-import type { Capability, FormatPlugin } from "../core/types.js";
-import { docsFirst, slidesFirst } from "./route.js";
+import type { BuiltinPlugin, Capability } from "../core/types.js";
+import type { OfficeViewOptions } from "./exav/options.js";
+import { docsFirst, shownAs, slidesFirst } from "./route.js";
 
-export interface OfficeOptions {
-  /** Must stay false under a CSP without fonts.googleapis.com. Default false. */
-  useGoogleFonts?: boolean;
-  /**
-   * Where the engines parse and paint: "main" (default) parses in a worker
-   * made from an inline module and paints on the page; "worker" does both in
-   * a worker started from a file, which is what the sandboxed frame can start.
-   */
-  mode?: "main" | "worker";
-  /**
-   * The most entries the ZIP of a document may list. Default 20000 (the
-   * engines' own is 4096, which a deck of about a thousand slides with
-   * pictures exceeds). The size a document may inflate to keeps its own
-   * limit.
-   */
-  maxArchiveEntries?: number;
-}
-
-/** The entry limit used when `OfficeOptions.maxArchiveEntries` is not given: the viewer's limit on a ZIP's members. */
-export const DEFAULT_MAX_ARCHIVE_ENTRIES = DEFAULT_PACKAGE_LIMITS.maxMembers;
+export type { OfficeLimits } from "./exav/options.js";
+/** For `docx()`, `xlsx()`, `pptx()` and `csv()`. */
+export type OfficeOptions = OfficeViewOptions;
 
 /** For the converted formats. */
 export interface ConversionOptions {
-  /** A conversion still running after this long is stopped. Default 120000. */
+  /** A conversion still running after this long is stopped. Default 120000 (ms); 0: no time limit. */
   timeoutMs?: number;
   /**
    * The memory a conversion may take, in bytes, at most 4 GiB; past it, it
@@ -79,8 +57,8 @@ export interface ConversionOptions {
    * "unsupported" of a Pages '09 file. A file the package's converter recognises and cannot
    * convert goes on to the external converter, and without one fails, its
    * error's cause a `SheetConversionError`, `SlideConversionError` or
-   * `DocConversionError` saying why; a file it does not recognise (an HTML
-   * table saved as .xls, say) goes to the external converter, or ends in a
+   * `DocConversionError` saying why; a file it does not recognise (a CSV
+   * saved as .xls, say) goes to the external converter, or ends in a
    * `NeedsConverterError` ("needs_converter") where there is none. A file
    * the external converter fails on goes on to the package's converter, where
    * there is one for the format. The other formats (CorelDRAW, Publisher and
@@ -125,24 +103,25 @@ export type ConvertedFormat =
   | "wpg";
 
 const CAPABILITIES: Record<Kind, readonly Capability[]> = {
-  docx: ["pages", "zoom", "pictures", "viewport"],
-  xlsx: ["zoom", "sheets", "pictures", "viewport"],
-  pptx: ["pages", "pictures", "viewport"],
-  csv: ["zoom", "pictures", "viewport"],
+  docx: ["pages", "zoom", "drag", "outline", "find", "pictures", "viewport", "highlights"],
+  xlsx: ["zoom", "sheets", "find", "pictures", "viewport"],
+  pptx: ["pages", "find", "pictures", "viewport", "highlights"],
+  csv: ["zoom", "find", "pictures", "viewport"],
 };
 
 /** What a converted file is shown with: the capabilities of `pdf()` and `xlsx()`. */
 const AS_PDF: readonly Capability[] = ["pages", "zoom", "drag", "outline", "pictures", "viewport"];
 
-const plugin = (kind: Kind, options: OfficeOptions): FormatPlugin<OfficeOptions> => ({
+const plugin = (kind: Kind, options: OfficeOptions): BuiltinPlugin<OfficeOptions> => ({
   id: kind,
   match: MATCHERS[kind],
-  capabilities: CAPABILITIES[kind],
+  capabilities: kind === "docx" && options.comments !== false ? [...CAPABILITIES.docx, "comments"] : CAPABILITIES[kind],
   options,
-  load: () => import("./renderer.js").then((m) => m.rendererFor(kind)),
+  load: () => import("./exav/renderer.js").then((m) => m.rendererFor(kind)),
+  prefetch: () => import("./exav/renderer.js").then((m) => m.prefetch(kind, options)),
 });
 
-const converted = (kind: ConvertedFormat, options: ConversionOptions): FormatPlugin<ConversionOptions> => ({
+const converted = (kind: ConvertedFormat, options: ConversionOptions): BuiltinPlugin<ConversionOptions> => ({
   id: kind,
   match: MATCHERS[kind],
   capabilities:
@@ -151,11 +130,12 @@ const converted = (kind: ConvertedFormat, options: ConversionOptions): FormatPlu
       : slidesFirst(kind, options)
         ? CAPABILITIES.pptx
         : docsFirst(kind, options)
-          ? CAPABILITIES.docx
+          ? [...CAPABILITIES.docx, "comments"]
           : AS_PDF,
   options,
   load: () => import("./convert.js").then((m) => m.rendererFor(kind)),
-  prefetch: (assetBase) => import("./convert.js").then((m) => m.prefetchUrls(kind, assetBase, options)),
+  prefetch: (assetBase) => import("./convert.js").then((m) => m.prefetch(kind, assetBase, options)),
+  shownAs: shownAs(kind, options),
 });
 
 export const docx = (options: OfficeOptions = {}) => plugin("docx", options);

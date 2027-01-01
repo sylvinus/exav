@@ -196,7 +196,7 @@ for i, delta in enumerate((0, 1, 8, 64)):
 put("authenticode", "doubled", signed + signed[-256:])
 
 # --- vdisk: [format: u8][image] (fuzz_targets/vdisk.rs; FORMATS: 4 NTFS, 5 FAT,
-# 6 partition table; 7 and more try every format). The filesystem fixtures are gzipped
+# 6 partition table; 10 and more try every format). The filesystem fixtures are gzipped
 # images of mostly zeros, so what a volume walk reads first is cut out: a FAT
 # image up to its last used byte, and the NTFS image up to the end of the
 # first run of `$MFT` (84 KiB, over the target's buffer limit, so it is walked

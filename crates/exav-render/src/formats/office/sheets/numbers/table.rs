@@ -26,7 +26,7 @@ use super::style::{self, CellProps, TextProps};
 use crate::formats::office::sheets::error::Result;
 use crate::formats::office::sheets::limits::Budget;
 use crate::formats::office::sheets::model::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Days from 1899-12-30, the 1900 date system's day 0, to 2001-01-01.
@@ -90,8 +90,12 @@ fn data_list<'a>(store: &'a Store, id: Option<u64>) -> HashMap<u32, Msg<'a>> {
         }
     };
     add(m);
-    for seg in m.references(4).take(1 << 16) {
-        if let Some((_, s)) = store.get(seg) {
+    // A segment named again would add nothing.
+    let mut seen = HashSet::new();
+    for seg in m.references(4) {
+        if seen.insert(seg)
+            && let Some((_, s)) = store.get(seg)
+        {
             add(s);
         }
     }
@@ -103,8 +107,12 @@ type Headers = HashMap<u32, (f32, bool, Option<u64>, Option<u64>)>;
 
 fn headers(store: &Store, buckets: impl Iterator<Item = u64>, max: u32) -> Headers {
     let mut out = HashMap::new();
-    for b in buckets.take(4096) {
-        let Some((_, m)) = store.get(b) else { continue };
+    let mut seen = HashSet::new();
+    for b in buckets {
+        // A bucket named again would add nothing.
+        let Some((_, m)) = store.get(b).filter(|_| seen.insert(b)) else {
+            continue;
+        };
         for h in m.msgs(2) {
             let Some(i) = h.uint(1).map(|i| i as u32).filter(|&i| i < max) else {
                 continue;
@@ -220,13 +228,8 @@ pub fn read_table(
 
     // Merges: from the merge owner's formulas, else the calculation
     // engine's, else the region map.
-    for pair in model
-        .msg(47)
-        .and_then(|m| m.msg(2))
-        .into_iter()
-        .flat_map(|s| s.msgs(3))
-        .take(1 << 16)
-    {
+    let pairs = model.msg(47).and_then(|m| m.msg(2)).into_iter();
+    for pair in budget.first(pairs.flat_map(|s| s.msgs(3)), "merged cells") {
         let Some(node) = pair
             .msg(2)
             .and_then(|f| f.msg(1))
@@ -253,7 +256,7 @@ pub fn read_table(
     if sheet.merges.is_empty()
         && let Some((_, m)) = ds.reference(13).and_then(|i| store.get(i))
     {
-        for cr in m.msgs(1).take(1 << 16) {
+        for cr in budget.first(m.msgs(1), "merged cells") {
             let packed = |f: u32| cr.msg(f).and_then(|x| x.uint(1)).map(|v| v as u32);
             let (Some(o), Some(s)) = (packed(1), packed(2)) else {
                 continue;
@@ -279,7 +282,7 @@ pub fn read_table(
     let tiles = ds.msg(3).unwrap_or_default();
     let tile_size = tiles.uint(2).filter(|&s| s > 0).unwrap_or(256);
     let mut result = Ok(());
-    'tiles: for t in tiles.msgs(1).take(1 << 16) {
+    'tiles: for t in budget.first(tiles.msgs(1), "blocks of rows of a table") {
         let (Some(tid), Some((_, tile))) = (t.uint(1), t.reference(2).and_then(|r| store.get(r)))
         else {
             continue;
@@ -511,7 +514,7 @@ pub(super) fn push_merge(
         || r2 >= d.rows
         || c2 >= d.cols
         || (r1 == r2 && c1 == c2)
-        || sheet.merges.len() >= 1 << 20
+        || !budget.item(sheet.merges.len(), "merged cells")
     {
         return;
     }
@@ -749,7 +752,12 @@ fn rich_text(
 /// length 2, stroke 3, order 4), over the table style's lines. A run of a
 /// higher order draws over a lower one. Each line is set on both cells it
 /// separates.
-fn strokes(store: &Store, model: Msg, d: &TableDims, budget: &mut Budget) -> Result<Borders> {
+pub(super) fn strokes(
+    store: &Store,
+    model: Msg,
+    d: &TableDims,
+    budget: &mut Budget,
+) -> Result<Borders> {
     let mut out: Borders = HashMap::new();
     // (order, side, line index, from, to, edge); side 0 top, 1 right,
     // 2 bottom, 3 left. The table style's lines come first, under all.
@@ -786,7 +794,7 @@ fn strokes(store: &Store, model: Msg, d: &TableDims, budget: &mut Budget) -> Res
     }
     runs.sort_by_key(|r| r.0);
     let horizontal = |side: usize| side == 0 || side == 2;
-    let mut set = |r: u32, c: u32, side: usize, e: &Edge, out: &mut Borders| -> Result<()> {
+    let set = |r: u32, c: u32, side: usize, e: &Edge, out: &mut Borders, budget: &mut Budget| {
         if r >= d.rows || c >= d.cols {
             return Ok(());
         }
@@ -798,7 +806,7 @@ fn strokes(store: &Store, model: Msg, d: &TableDims, budget: &mut Budget) -> Res
             }
         };
         slot[side] = Some(e.clone());
-        Ok(())
+        Result::Ok(())
     };
     for (_, side, idx, from, to, edge) in runs {
         let (from, to) = if horizontal(side) {
@@ -806,15 +814,19 @@ fn strokes(store: &Store, model: Msg, d: &TableDims, budget: &mut Budget) -> Res
         } else {
             (from, to.min(d.rows))
         };
+        // Runs may repeat over the same cells.
+        if !budget.sweep(u64::from(to.saturating_sub(from))) {
+            break;
+        }
         for k in from..to {
             let (r, c) = if horizontal(side) { (idx, k) } else { (k, idx) };
-            set(r, c, side, &edge, &mut out)?;
+            set(r, c, side, &edge, &mut out, budget)?;
             // The neighbour across the line.
             match side {
-                0 if r > 0 => set(r - 1, c, 2, &edge, &mut out)?,
-                2 => set(r + 1, c, 0, &edge, &mut out)?,
-                3 if c > 0 => set(r, c - 1, 1, &edge, &mut out)?,
-                1 => set(r, c + 1, 3, &edge, &mut out)?,
+                0 if r > 0 => set(r - 1, c, 2, &edge, &mut out, budget)?,
+                2 => set(r.saturating_add(1), c, 0, &edge, &mut out, budget)?,
+                3 if c > 0 => set(r, c - 1, 1, &edge, &mut out, budget)?,
+                1 => set(r, c.saturating_add(1), 3, &edge, &mut out, budget)?,
                 _ => {}
             }
         }
@@ -835,7 +847,7 @@ fn strokes(store: &Store, model: Msg, d: &TableDims, budget: &mut Budget) -> Res
 type Line = (i64, usize, u32, u32, u32, Edge);
 
 /// Each cell's top, right, bottom and left edges.
-type Borders = HashMap<(u32, u32), [Option<Edge>; 4]>;
+pub(super) type Borders = HashMap<(u32, u32), [Option<Edge>; 4]>;
 
 /// The lines a table style draws (TST.TableStyleArchive: table_properties
 /// 11, the style's parent in field 1). TableStylePropertiesArchive: which

@@ -39,43 +39,46 @@ impl<'a> Name<'a> {
         Name::new(raw, NameKind::Stored)
     }
 
-    /// The name for a report or a location: the control characters (the C0
-    /// and C1 ranges and DEL), the bidirectional controls (U+061C, U+200E,
-    /// U+200F, U+202A to U+202E, U+2066 to U+2069) and the line and paragraph
-    /// separators (U+2028, U+2029) become `_`, and at most 200 characters are
-    /// kept, so a hostile archive cannot add a line or an escape sequence to
-    /// an output, make a name read in another order than it is stored, or fill
-    /// the output. Borrowed when nothing changes.
+    /// The name for a report or a location: its first 200 characters, written
+    /// as [`shown_text`] writes them, so a hostile archive cannot add a line or
+    /// an escape sequence to an output, make a name read in another order than
+    /// it is stored, or fill the output. Borrowed when nothing changes.
     ///
     /// The characters a file system refuses (`<>:"|?*`) are for a file name,
     /// not for display, and pass.
     pub fn shown(&self) -> Cow<'a, str> {
-        let clean =
-            self.raw.chars().nth(SHOWN_CHARS).is_none() && !self.raw.contains(unsafe_to_show);
-        if clean {
-            return Cow::Borrowed(self.raw);
+        match self.raw.char_indices().nth(SHOWN_CHARS) {
+            None => shown_text(self.raw),
+            Some((end, _)) => shown_text(&self.raw[..end]).into_owned().into(),
         }
-        Cow::Owned(
-            self.raw
-                .chars()
-                .map(|c| if unsafe_to_show(c) { '_' } else { c })
-                .take(SHOWN_CHARS)
-                .collect(),
-        )
     }
 }
 
-/// A text for an output, such as a reason: the characters [`unsafe_to_show`]
-/// finds become `_`. Borrowed when nothing changes.
+/// A text for an output, such as a reason. The characters [`unsafe_to_show`]
+/// finds are written as their codes: `\n`, `\r`, `\t`, `\x1b` for the others
+/// below U+0100 and `\u{202e}` for the rest. A backslash stays as it is, so a
+/// Windows path reads as written. Borrowed when nothing changes.
 pub fn shown_text(text: &str) -> Cow<'_, str> {
+    use std::fmt::Write as _;
     if !text.contains(unsafe_to_show) {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(
-        text.chars()
-            .map(|c| if unsafe_to_show(c) { '_' } else { c })
-            .collect(),
-    )
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if !unsafe_to_show(c) => out.push(c),
+            c if c < '\u{100}' => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// A path as the bytes the file system stores, for an output that is not
@@ -203,25 +206,30 @@ mod tests {
     }
 
     #[test]
-    fn shown_replaces_control_characters_and_caps_the_length() {
+    fn shown_writes_control_characters_as_codes_and_caps_the_length() {
         let long = "é".repeat(SHOWN_CHARS + 1);
         let at_the_cap = "b".repeat(SHOWN_CHARS);
         let long_with_escape = format!("{at_the_cap}\u{1b}");
         let escape_first = format!("\u{1b}{at_the_cap}");
-        let escape_first_shown = format!("_{}", &at_the_cap[1..]);
+        // The cap counts the name's characters, not those of their codes.
+        let escape_first_shown = format!("\\x1b{}", &at_the_cap[1..]);
         // (what the container wrote, what is shown)
-        let table: [(&str, &str); 14] = [
+        let table: [(&str, &str); 15] = [
             ("dir/file.txt", "dir/file.txt"),
             ("", ""),
             ("naïve \u{4e2d}\u{6587}.txt", "naïve \u{4e2d}\u{6587}.txt"),
-            ("a\nb", "a_b"),
-            ("a\r\nb\tc", "a__b_c"),
-            ("evil\u{1b}[31mred", "evil_[31mred"),
-            ("nul\0here", "nul_here"),
-            ("del\u{7f}", "del_"),
-            ("c1\u{85}\u{9f}", "c1__"),
+            ("dir\\n\\file", "dir\\n\\file"),
+            ("a\nb", r"a\nb"),
+            ("a\r\nb\tc", r"a\r\nb\tc"),
+            ("evil\u{1b}[31mred", r"evil\x1b[31mred"),
+            ("nul\0here", r"nul\x00here"),
+            ("del\u{7f}", r"del\x7f"),
+            ("c1\u{85}\u{9f}", r"c1\x85\x9f"),
             // Not control characters to Unicode, but they reorder or end lines.
-            ("rtl\u{202e}gpj.exe\u{2028}\u{2066}", "rtl_gpj.exe__"),
+            (
+                "rtl\u{202e}gpj.exe\u{2028}\u{2066}",
+                r"rtl\u{202e}gpj.exe\u{2028}\u{2066}",
+            ),
             (&at_the_cap, &at_the_cap),
             // Cut by characters, not bytes.
             (&long, &long[..2 * SHOWN_CHARS]),
@@ -243,7 +251,12 @@ mod tests {
             .chain('\u{2066}'..='\u{2069}')
             .collect();
         for c in &replaced {
-            assert_eq!(shown(&format!("a{c}b")), "a_b", "U+{:04X}", *c as u32);
+            let code = *c as u32;
+            assert_eq!(
+                shown(&format!("a{c}b")),
+                format!("a\\u{{{code:x}}}b"),
+                "U+{code:04X}"
+            );
         }
         // Their neighbours are ordinary characters: a zero width joiner, the
         // hyphenation point, a no-break space, the isolates' neighbours.
@@ -307,7 +320,7 @@ mod tests {
             let out = evil.render(style);
             assert!(!out.contains(['\n', '\u{1b}']), "{style:?}: {out:?}");
         }
-        assert_eq!(evil.render(PathStyle::Nested), "a.zip!x_fake: OK_[0m");
+        assert_eq!(evil.render(PathStyle::Nested), r"a.zip!x\nfake: OK\x1b[0m");
     }
 
     #[test]

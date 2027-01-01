@@ -2,13 +2,14 @@
 
 use std::io::{self, Write};
 
-use exav_core::{ScanReport, Scanner, VerdictCategory};
+use exav_core::{ScanOptions, ScanReport, Scanner, VerdictCategory};
 
 use super::chunked;
 use super::config::IcapConfig;
 use super::wire::Entity;
 use crate::daemon::StreamPayload;
 use crate::endpoint::InfectionHeader;
+use crate::policy::heuristic_name;
 
 /// What the ICAP server decided to do with an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,82 +152,33 @@ fn infection_found(threat: &str) -> (&'static str, String) {
     )
 }
 
-/// The threat name a partial block is reported under, derived from the
-/// verdict's status tag: `LIMITS-EXCEEDED` becomes
-/// `Heuristics.Exav.LimitsExceeded`.
-///
-/// Derived rather than tabulated, so a verdict added to the engine gets a name
-/// here without this file being touched: the same reason
-/// [`Decision::from_report`] keys on the category rather than the verdict.
-///
-/// `Heuristics.` is the prefix ClamAV puts on exactly this class of finding (an
-/// object blocked by a policy rather than by a database entry), and `.Exav.`
-/// says which scanner synthesised it. An analyst reading an incident log can
-/// tell one of these from a real hit by its name, and no signature database
-/// ships a name that collides.
-fn heuristic_name(tag: &str) -> String {
-    let mut out = String::from("Heuristics.Exav.");
-    for word in tag.split('-') {
-        let mut chars = word.chars();
-        if let Some(first) = chars.next() {
-            out.push(first.to_ascii_uppercase());
-            out.extend(chars.map(|c| c.to_ascii_lowercase()));
-        }
-    }
-    out
-}
-
-/// Make a string safe to put in a header value.
-///
-/// Signature names come from the database, but the *reason* on a partial
-/// verdict can quote a container member's name, and that name came out of the
-/// file being scanned. A newline in it would end the header and let the rest be
-/// read as headers of its own, the attacker choosing what a proxy sees. So
-/// control characters and non-ASCII bytes are replaced rather than escaped, and
-/// the result is truncated.
-fn header_safe(s: &str) -> String {
-    const MAX: usize = 200;
-    let mut out = String::with_capacity(s.len().min(MAX));
-    for c in s.chars() {
-        if out.len() >= MAX {
-            out.push_str("...");
-            break;
-        }
-        if c.is_ascii_graphic() || c == ' ' {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    out
-}
+pub(super) use crate::http_request::header_safe;
 
 /// Escape the five characters that would otherwise be markup in the block page.
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    for c in exav_core::unpack::tree::shown_text(s).chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            c if c.is_control() => out.push(' '),
             c => out.push(c),
         }
     }
     out
 }
 
-/// An `ISTag` value that changes whenever the loaded signature set changes.
+/// An `ISTag` value that changes whenever the loaded signatures or a setting
+/// that changes an answer do.
 ///
 /// ICAP clients cache adaptation results against the `ISTag`, so a tag that
-/// stayed put across a signature reload would keep serving verdicts from the
-/// old database: a newly-published signature would not reach cached objects.
-/// The tag folds the database version, its build time and the signature count
-/// into one short opaque value; RFC 3507 caps the whole quoted string at 32
-/// bytes, which rules out spelling those fields out.
-pub(super) fn istag(db: &Scanner) -> String {
+/// stayed put across a change would keep serving the old verdicts. It folds the
+/// database's fingerprint and the settings into one short opaque value, the
+/// same on two servers with the same files and settings; RFC 3507 caps the
+/// whole quoted string at 32 bytes.
+pub(super) fn istag(db: &Scanner, cfg: &super::IcapConfig, opts: &ScanOptions) -> String {
     // FNV-1a, 64-bit. A cryptographic hash is not wanted here: the tag is a
     // cache key, not a commitment, and it has to be cheap enough to recompute
     // per request so a reload is visible immediately.
@@ -246,6 +198,15 @@ pub(super) fn istag(db: &Scanner) -> String {
         None => feed(b"no-container"),
     }
     feed(&(db.signature_count() as u64).to_le_bytes());
+    feed(db.fingerprint());
+    feed(opts.answer_settings().as_bytes());
+    feed(
+        format!(
+            "{:?}{:?}{}{}",
+            cfg.partial_as, cfg.infection_header, cfg.service_label, cfg.limits
+        )
+        .as_bytes(),
+    );
     format!("\"exav-{h:016x}\"")
 }
 
@@ -308,6 +269,9 @@ impl Response {
     /// that every response on a connection carries the tag of the database that
     /// answered it.
     pub(super) fn write_to<W: Write>(&self, w: &mut W, istag: &str) -> io::Result<()> {
+        // A stop no longer answers this request in its place.
+        #[cfg(unix)]
+        crate::daemon::stop::answering();
         let mut out = Vec::with_capacity(256 + self.payload.len());
         out.extend_from_slice(format!("ICAP/1.0 {} {}\r\n", self.code, self.text).as_bytes());
         out.extend_from_slice(format!("Server: exav/{}\r\n", super::VERSION).as_bytes());
@@ -669,8 +633,15 @@ mod tests {
 
     #[test]
     fn istag_tracks_the_signature_set() {
-        let a = istag(&Scanner::builtin());
-        let b = istag(&Scanner::builtin());
+        let tag = || {
+            istag(
+                &Scanner::builtin(),
+                &IcapConfig::default(),
+                &ScanOptions::default(),
+            )
+        };
+        let a = tag();
+        let b = tag();
         assert_eq!(a, b, "the same database must produce the same tag");
         assert!(a.starts_with('"') && a.ends_with('"'));
         // RFC 3507 caps the quoted ISTag at 32 bytes.

@@ -394,7 +394,7 @@ export class Renderer {
     // first page against whatever the camera happened to be showing before.
     this.resize()
     if (fit) this.camera.fit(d.extents)
-    this.camera.limit(d.extents)
+    this.camera.limit(d.extents, [...this.strokeTiles, ...this.fillTiles])
 
     this.buildTextPipeline(d)
     this.check('setDrawing:textVao')

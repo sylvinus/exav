@@ -177,7 +177,7 @@ fn geometry(n: &Node) -> Option<&'static str> {
         "draw:rect" => "rect",
         "draw:ellipse" | "draw:circle" => "ellipse",
         "draw:line" | "draw:connector" => "line",
-        "draw:polygon" | "draw:polyline" | "draw:path" | "draw:g" | "draw:frame" => "rect",
+        "draw:polygon" | "draw:polyline" | "draw:path" | "draw:frame" => "rect",
         "draw:custom-shape" => match n
             .child("draw:enhanced-geometry")
             .and_then(|g| g.attr("draw:type"))
@@ -241,20 +241,32 @@ fn rotation(n: &Node) -> f64 {
     (-rad.to_degrees()).rem_euclid(360.0)
 }
 
-fn shape(n: &Node, cell: Option<(u32, u32)>, g: &PtGrid, doc: &Doc, depth: u32) -> Vec<Shape> {
-    let Some(geom) = geometry(n) else {
-        return vec![];
-    };
-    if n.name == "draw:g" {
-        if depth > 16 {
-            return vec![];
+/// A drawing, or those of a group, each placed on its own.
+fn members<'a>(
+    n: &'a Node,
+    cell: Option<(u32, u32)>,
+    out: &mut Vec<(Option<(u32, u32)>, &'a Node)>,
+    depth: u32,
+    budget: &mut Budget,
+) {
+    if n.name != "draw:g" {
+        if budget.item(out.len(), DRAWINGS) {
+            out.push((cell, n));
         }
-        return n
-            .nodes()
-            .take(4096)
-            .flat_map(|c| shape(c, cell, g, doc, depth + 1))
-            .collect();
+    } else if depth <= 16 {
+        for c in n.nodes() {
+            members(c, cell, out, depth + 1, budget);
+        }
+    } else {
+        budget.cut_deep("groups of drawings", 16);
     }
+}
+
+/// What [`Budget::item`] says of a list of drawings.
+pub(super) const DRAWINGS: &str = "drawings of a sheet";
+
+fn shape(n: &Node, cell: Option<(u32, u32)>, g: &PtGrid, doc: &Doc) -> Option<Shape> {
+    let geom = geometry(n)?;
     // Where the application put the bottom right of the shape's bounding
     // box, when it says.
     let end = n
@@ -367,7 +379,7 @@ fn shape(n: &Node, cell: Option<(u32, u32)>, g: &PtGrid, doc: &Doc, depth: u32) 
         _ => None,
     };
     shp.name = n.attr("draw:name").unwrap_or("").to_string();
-    vec![shp]
+    Some(shp)
 }
 
 pub(crate) fn read_drawings(
@@ -379,12 +391,14 @@ pub(crate) fn read_drawings(
     anchored: &[(u32, u32, &Node)],
     charts_out: &mut Vec<super::PendingChart>,
 ) -> Result<()> {
-    let mut items: Vec<(Option<(u32, u32)>, &Node)> = anchored
-        .iter()
-        .map(|&(r, c, f)| (Some((r, c)), f))
-        .collect();
+    let mut items: Vec<(Option<(u32, u32)>, &Node)> = vec![];
+    for &(r, c, f) in anchored {
+        members(f, Some((r, c)), &mut items, 0, budget);
+    }
     if let Some(shapes) = t.child("table:shapes") {
-        items.extend(shapes.nodes().take(1 << 16).map(|n| (None, n)));
+        for n in shapes.nodes() {
+            members(n, None, &mut items, 0, budget);
+        }
     }
     if items.is_empty() {
         return Ok(());
@@ -412,10 +426,8 @@ pub(crate) fn read_drawings(
     let g = PtGrid::covering(sheet, digit, far, max_x, max_y);
     for (cell, f) in items {
         if f.name != "draw:frame" {
-            for s in shape(f, cell, &g, doc, 0) {
-                if sheet.shapes.len() < 1 << 16 {
-                    sheet.shapes.push(s);
-                }
+            if let Some(s) = shape(f, cell, &g, doc) {
+                budget.push(&mut sheet.shapes, s, DRAWINGS)?;
             }
             continue;
         }
@@ -424,19 +436,23 @@ pub(crate) fn read_drawings(
         if let Some(href) = f.child("draw:object").and_then(|o| o.attr("xlink:href")) {
             // Shown as its replacement picture when it is not a chart, where
             // that picture is in a format a reader draws.
-            let fallback = f
+            let picture = f
                 .child("draw:image")
                 .and_then(|i| i.attr("xlink:href"))
                 .and_then(|h| doc.parts.get(h.trim_start_matches("./")))
-                .and_then(|d| {
-                    let ext = sniff(d)?;
+                .and_then(|d| Some((d, sniff(d)?)));
+            let fallback = match picture {
+                Some((d, ext)) => {
+                    budget.alloc(d.len() as u64)?;
                     Some(Image {
                         anchor: a,
                         ext,
                         data: d.clone(),
                         name: f.attr("draw:name").unwrap_or("Object").to_string(),
                     })
-                });
+                }
+                None => None,
+            };
             charts_out.push((
                 a,
                 href.trim_start_matches("./")
@@ -464,11 +480,7 @@ pub(crate) fn read_drawings(
                 name: f.attr("draw:name").unwrap_or("Picture").to_string(),
             });
         } else if f.child("draw:text-box").is_some() {
-            let mut s = shape(f, cell, &g, doc, 0);
-            for x in &mut s {
-                x.geom = "rect";
-            }
-            sheet.shapes.extend(s);
+            sheet.shapes.extend(shape(f, cell, &g, doc));
         }
     }
     Ok(())

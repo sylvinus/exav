@@ -19,10 +19,10 @@ use crate::yara::error::{Error, Result};
 use crate::yara::ir::{Fields, Value};
 
 /// Extra parsed PE state needed by functions (imphash / imports / exports /
-/// section_index). Grouped by DLL, preserving parse order.
+/// section_index).
 pub(crate) struct PeExtra {
     is_pe: bool,
-    /// One entry per imported DLL, in first-seen order: (dll_name, functions).
+    /// One entry per import descriptor, in table order: (dll_name, functions).
     imports: Vec<(String, Vec<ImpFunc>)>,
     exports: Vec<ExpFunc>,
     section_names: Vec<Vec<u8>>,

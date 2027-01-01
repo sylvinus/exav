@@ -141,6 +141,13 @@ describe("what the viewer can show", () => {
     expect(kind({ type: "model/stl" })).toBe("stl");
     expect(kind({ type: "application/sla" })).toBe("stl");
     expect(kind({ path: "x/building.ifczip" })).toBeNull();
+    // `model/step` is STEP's; `application/x-step` names any Part 21 file, so the extension answers.
+    expect(kind({ path: "x/bracket.STP" })).toBe("step");
+    expect(kind({ path: "x/bracket.step" })).toBe("step");
+    expect(kind({ type: "model/step" })).toBe("step");
+    expect(kind({ type: "application/x-step", path: "a.ifc" })).toBe("ifc");
+    expect(kind({ type: "application/x-step", path: "a.stp" })).toBe("step");
+    expect(kind({ type: "application/x-step", path: "a.txt" })).toBeNull();
   });
 
   it("opens OBJ, PLY and glTF by type, and by extension where the type is unknown or plain text", () => {
@@ -329,9 +336,20 @@ describe("what the first bytes say", () => {
       else if (t === "application/rtf") expect(id).toBe("rtf");
       else if (t === "image/vnd.dwg") expect(id).toBe("dwg");
       else if (t === "image/vnd.dxf") expect(id).toBe("dxf");
-      else if (t.startsWith("model/")) expect(id, t).toBe({ "model/gltf-binary": "gltf", "model/ifc": "ifc", "model/ply": "ply" }[t]);
+      else if (t === "application/x-invoice+xml") expect(id).toBe("invoice");
+      else if (t === "application/dicom") expect(id).toBe("dicom");
+      else if (t.startsWith("model/")) expect(id, t).toBe({ "model/gltf-binary": "gltf", "model/ifc": "ifc", "model/ply": "ply", "model/step": "step" }[t]);
       else expect(id, t).toBe("archive");
     }
+  });
+
+  it("opens an invoice as one where a plugin takes invoices, and as its name says elsewhere", async () => {
+    const head = new TextEncoder().encode('<?xml version="1.0"?><Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">');
+    const info = { name: "a.xml", path: "a.xml", type: "text/xml" };
+    expect(await rustWasm.detectFile(info, head)).toBe("invoice");
+    const without = createDetector([{ id: "text", match: MATCHERS.text }], sniffInWorker);
+    expect(await without.detectFile(info, head)).toBe("text");
+    expect(await without.detectFile({ name: "a.bin", path: "a.bin", type: "" }, head)).toBeNull();
   });
 
   it("has its ZIP directory checked against the limits for the formats exav's readers check as packages", async () => {
@@ -492,7 +510,7 @@ describe("what the first bytes say", () => {
     expect(await rust.sniff(new Uint8Array())).toBe("");
   });
 
-  it("tells a PLY, GLB or IFC model by the check its reader owns, whatever its name", async () => {
+  it("tells a PLY, GLB, IFC or STEP model by the check its reader owns, whatever its name", async () => {
     const glb = bytes("glTF", [2, 0, 0, 0, 0x20, 0, 0, 0]);
     const ifc = bytes("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\n");
     const ply = bytes("ply\nformat ascii 1.0\nelement vertex 3\n");
@@ -502,8 +520,11 @@ describe("what the first bytes say", () => {
     expect(await rust.detectBytes("chair", glb)).toBe("gltf");
     expect(await rust.detectBytes("building.txt", ifc)).toBe("ifc");
     expect(await rust.detectBytes("scan.bin", ply)).toBe("ply");
-    // Another STEP schema, a text that opens with the word, a GLB of another version.
-    expect(await rust.detectBytes("part", bytes("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n"))).toBeNull();
+    const step = bytes("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n");
+    expect(await rust.sniff(step)).toBe("model/step");
+    expect(await rust.detectBytes("part", step)).toBe("step");
+    // Another Part 21 schema, a text that opens with the word, a GLB of another version.
+    expect(await rust.detectBytes("part", bytes("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CUTTING_TOOL'));\n"))).toBeNull();
     expect(await rust.detectBytes("note", bytes("ply wood is cheap\n"))).toBeNull();
     expect(await rust.detectBytes("old", bytes("glTF", [1, 0, 0, 0, 0x20, 0, 0, 0]))).toBeNull();
   });
@@ -590,6 +611,9 @@ describe("a file whose bytes say one type and whose name says another", () => {
     expect(await file("scan.pdf", "application/pdf", jpeg)).toBe("image");
     expect(await file("notes.txt", "text/plain", zip)).toBe("archive");
     expect(await file("report.pdf", "application/pdf", gzip)).toBe("archive");
+    // A .stpz is a gzip.
+    expect(await file("bracket.stpz", "", gzip)).toBe("step");
+    expect(await file("bracket.stpz", "application/gzip", gzip)).toBe("step");
     expect(await file("photos.zip", "application/zip", pdf)).toBe("pdf");
     // The host's metadata alone would have said the other.
     expect(rustWasm.detect({ name: "plan.png", type: "image/png" })).toBe("image");

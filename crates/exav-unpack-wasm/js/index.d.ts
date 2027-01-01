@@ -1,4 +1,9 @@
-/** Bounds on what an archive may cost to open and extract. */
+/**
+ * Bounds on what an archive may cost to open and extract. A key left out (or
+ * `undefined` or `null`) keeps the browser default, and `Infinity` lifts the
+ * limit. A negative number, a fraction, `NaN`, a value of another type or a key
+ * not listed here makes the call fail with an error that names it.
+ */
 export interface Limits {
   /** Total decompressed bytes across the whole archive. */
   maxExtractedBytes?: number;
@@ -14,7 +19,7 @@ export interface Limits {
   maxHoleBytes?: number;
   /** Number of members. */
   maxMembers?: number;
-  /** How deep an archive inside an archive may nest. */
+  /** How deep an archive inside an archive may nest. Not `Infinity`: depth costs stack. */
   maxRecursion?: number;
   /**
    * Formats that may be opened, named as `detectFormat` reports them. Anything
@@ -39,6 +44,8 @@ export interface MemberInfo {
    * the file it opened instead.
    */
   synthetic: boolean;
+  /** On the last entry of a list a limit cut short: the limit. That entry is no member. */
+  unsupported?: string;
 }
 
 /** One extracted member. */
@@ -81,6 +88,10 @@ export interface OpenOptions {
  *
  * A `File` is read a piece at a time inside a Worker and never held whole; a
  * `Uint8Array` is read in-process, since it is already in memory.
+ *
+ * Once the module in the page has trapped it is not called again: bytes go to a
+ * Worker, as a copy; a `SyncReader` is refused; archives opened in the page
+ * reject and must be reopened; the synchronous functions below throw.
  */
 export class Archive {
   static open(
@@ -93,7 +104,7 @@ export class Archive {
   /**
    * Every member's metadata, decoding nothing it can avoid: where the archive
    * carries an index (a ZIP's central directory, a tar's headers) nothing is
-   * extracted. A format read whole (7z, RAR) is decoded to be listed.
+   * extracted. A format read whole (ARJ) is decoded to be listed.
    */
   list(passwords?: string[]): Promise<MemberInfo[]>;
   /** Extract one member by index. The archive is walked up to it. */

@@ -117,6 +117,8 @@ mod ole_lenient;
 mod ole_source;
 #[cfg(feature = "onenote")]
 mod onenote;
+#[cfg(feature = "p7m")]
+mod p7m;
 #[cfg(feature = "all-formats")]
 mod panic_containment;
 mod partition_intersection;
@@ -128,8 +130,6 @@ mod pdf_empty_password;
 mod pdf_parse;
 #[cfg(feature = "pdf")]
 mod pdf_readers_agree;
-#[cfg(feature = "text-pdf")]
-mod pdf_readers_diff;
 #[cfg(feature = "pepack")]
 mod pe_emulation;
 #[cfg(feature = "pepack")]
@@ -272,7 +272,9 @@ pub(crate) fn extract_each<R>(
             raster: meta.raster.clone(),
             object_stream: meta.object_stream,
             unheld_lines: meta.unheld_lines,
+            same_member: meta.same_member,
             holes: 0,
+            relaid: meta.relaid.clone(),
         };
         visit(entry, budget)
     })

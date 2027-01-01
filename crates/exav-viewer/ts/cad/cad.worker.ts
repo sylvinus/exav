@@ -46,7 +46,6 @@ export type CadRequest =
 
 export type CadAnswer = ParsedDrawing | { preview: DrawingPreview | null; unsupported: string | null } | { xrefs: string[]; attached: number } | { advances: number[][] };
 
-let ready: Promise<unknown> | null = null;
 // The parsed document outlives a request, so a layout switch costs only a
 // tessellation. It is the whole entity graph, so only one is held.
 let doc: Document | null = null;
@@ -97,10 +96,8 @@ function draw(d: Document, r: { layout: string; background: Uint8Array; maxPrimi
   }
 }
 
-serve<CadRequest, CadAnswer>(async (r) => {
+serve<CadRequest, CadAnswer>(init, async (r) => {
   const started = performance.now();
-  ready ??= init();
-  await ready;
   if (r.kind === "advances") return { value: { advances: r.faces.map((f) => Array.from(faceAdvances(f.face, f.text))) } };
   if (r.kind === "load") {
     doc?.free();

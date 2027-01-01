@@ -1,5 +1,8 @@
 # Replacing pdf.js with hayro in @exav/viewer: what it would bring and cost
 
+A study made before the change. The viewer now draws PDFs with exav's own engine, and pdf.js is gone from it.
+The text below describes the state at the time of the measurement.
+
 Measured on 1370 PDFs (13 October 2026) with the harness in `scripts/pdf-compare/`, plus a
 reading of hayro's documentation and issues. hayro 0.8.0, pdfjs-dist 6.4.299 (the viewer's), poppler
 25.03.0 (`pdftoppm`, as the reference), Chromium from Playwright.

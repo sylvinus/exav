@@ -71,6 +71,47 @@ impl<const N: usize> Record for (u64, [u8; N]) {
     }
 }
 
+impl Record for (u32, u32) {
+    const WIDTH: usize = 8;
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        out.extend_from_slice(&self.1.to_le_bytes());
+    }
+    fn get(b: &[u8]) -> Self {
+        let (o, l) = b.split_at(4);
+        (
+            u32::from_le_bytes(o.try_into().expect("four bytes")),
+            u32::from_le_bytes(l.try_into().expect("four bytes")),
+        )
+    }
+}
+
+/// A blob of fixed-width records, decoded from the reader's own buffer so that
+/// no second copy of the blob is made.
+struct Records<K>(Vec<K>);
+
+impl<'de, K: Record> Deserialize<'de> for Records<K> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit<K>(std::marker::PhantomData<K>);
+        impl<K: Record> serde::de::Visitor<'_> for Visit<K> {
+            type Value = Records<K>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a binary blob of whole records")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Records<K>, E> {
+                if !v.len().is_multiple_of(K::WIDTH) {
+                    return Err(E::custom("hash table blobs of unequal lengths"));
+                }
+                // `as_chunks` cannot take a generic's associated const as its width.
+                #[allow(clippy::chunks_exact_to_as_chunks)]
+                let records = v.chunks_exact(K::WIDTH).map(K::get).collect();
+                Ok(Records(records))
+            }
+        }
+        d.deserialize_byte_buf(Visit(std::marker::PhantomData))
+    }
+}
+
 impl<K: Record> Serialize for SortedTable<K> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use crate::database::Blob;
@@ -91,24 +132,13 @@ impl<'de, K: Record + Ord> Deserialize<'de> for SortedTable<K> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use crate::database::BlobBuf;
         use serde::de::Error;
-        let (keys, spans, names, bits): (BlobBuf, BlobBuf, String, BlobBuf) = Deserialize::deserialize(d)?;
+        let (keys, spans, names, bits): (Records<K>, Records<(u32, u32)>, String, BlobBuf) =
+            Deserialize::deserialize(d)?;
         let (keys, spans, bits) = (keys.0, spans.0, bits.0);
-        let n = keys.len() / K::WIDTH;
-        if keys.len() % K::WIDTH != 0 || spans.len() != n * 8 || bits.len() != n.div_ceil(8) {
+        let n = keys.len();
+        if spans.len() != n || bits.len() != n.div_ceil(8) {
             return Err(D::Error::custom("hash table blobs of unequal lengths"));
         }
-        // `as_chunks` cannot take a generic's associated const as its width.
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        let keys: Vec<K> = keys.chunks_exact(K::WIDTH).map(K::get).collect();
-        let spans: Vec<(u32, u32)> = spans
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|w| {
-                let (o, l) = w.split_at(4);
-                (u32::from_le_bytes(o.try_into().unwrap()), u32::from_le_bytes(l.try_into().unwrap()))
-            })
-            .collect();
         // In u64, so a corrupt span cannot overflow a 32-bit `usize`.
         let in_names = |&(o, l): &(u32, u32)| {
             let e = o as u64 + l as u64;
@@ -149,39 +179,39 @@ impl<K: Ord + Clone> SortedTable<K> {
         self.keys.len() + self.pending.len()
     }
 
-    /// Sort accumulated entries and intern their names. On a duplicate key the
-    /// last inserted wins (matching the previous `HashMap` overwrite semantics).
+    /// Sort accumulated entries and intern their names. Entries of one key are
+    /// all kept, in the order they were inserted.
     fn finalize(&mut self) {
         if self.pending.is_empty() {
             return;
         }
         let mut p = std::mem::take(&mut self.pending);
-        // Stable sort so equal keys keep insertion order; the last then wins.
+        // A stable sort, so equal keys keep insertion order.
         p.sort_by(|a, b| a.0.cmp(&b.0));
+        // The same signature in two files.
+        p.dedup();
         self.keys = Vec::with_capacity(p.len());
         self.spans = Vec::with_capacity(p.len());
         self.unofficial = Vec::with_capacity(p.len());
         self.names = String::new();
-        let mut i = 0;
-        while i < p.len() {
-            let mut j = i;
-            while j + 1 < p.len() && p[j + 1].0 == p[i].0 {
-                j += 1;
-            }
+        for (key, name, unofficial) in &p {
             let off = self.names.len() as u32;
-            self.names.push_str(&p[j].1);
-            self.spans.push((off, p[j].1.len() as u32));
-            self.unofficial.push(p[j].2);
-            self.keys.push(p[j].0.clone());
-            i = j + 1;
+            self.names.push_str(name);
+            self.spans.push((off, name.len() as u32));
+            self.unofficial.push(*unofficial);
+            self.keys.push(key.clone());
         }
     }
 
-    /// Return `(clean_name, unofficial)` for `key`.
-    fn get(&self, key: &K) -> Option<(&str, bool)> {
-        let i = self.keys.binary_search(key).ok()?;
-        let (off, len) = (self.spans[i].0 as usize, self.spans[i].1 as usize);
-        Some((&self.names[off..off + len], self.unofficial[i]))
+    /// `(clean_name, unofficial)` of each signature of `key`, the last
+    /// inserted first.
+    fn get<'a>(&'a self, key: &K) -> impl Iterator<Item = (&'a str, bool)> + use<'a, K> {
+        let from = self.keys.partition_point(|k| k < key);
+        let n = self.keys[from..].partition_point(|k| k == key);
+        (from..from + n).rev().map(|i| {
+            let (off, len) = (self.spans[i].0 as usize, self.spans[i].1 as usize);
+            (&self.names[off..off + len], self.unofficial[i])
+        })
     }
 }
 
@@ -216,8 +246,14 @@ macro_rules! digest_table {
                     None => self.any.insert(key, name, unofficial),
                 }
             }
-            fn get(&self, key: &[u8; $n], size: u64) -> Option<(&str, bool)> {
-                self.sized.get(&(size, *key)).or_else(|| self.any.get(key))
+            /// The signatures of `key` at `size`: those of that size, then
+            /// those of any.
+            fn get<'a>(
+                &'a self,
+                key: &[u8; $n],
+                size: u64,
+            ) -> impl Iterator<Item = (&'a str, bool)> + use<'a> {
+                self.sized.get(&(size, *key)).chain(self.any.get(key))
             }
             /// Whether a signature could match an object of `size` bytes: one
             /// of any size, or one of exactly that size.
@@ -251,20 +287,29 @@ digest_table!(Md5Table, 16);
 digest_table!(Sha1Table, 20);
 digest_table!(Sha256Table, 32);
 
-/// Parse a `HASH:SIZE[:NAME]` line into `(hash_hex, size_or_wildcard, name)`.
-/// `size` is `None` for the `*` wildcard, `Some(n)` for a numeric size, and
-/// the whole line is rejected (`None` return) for a malformed/missing size.
-fn parse_hash_line(line: &str) -> Option<(&str, Option<u64>, &str)> {
+/// What a line of a hash database holds.
+struct HashLine<'a> {
+    hash: &'a str,
+    /// `None` for the `*` wildcard.
+    size: Option<u64>,
+    name: &'a str,
+}
+
+/// Parse a `HASH:SIZE[:NAME[:MinFL[:MaxFL]]]` line, or a `SIZE:HASH...` one
+/// with `size_first`. `None` for a malformed or missing size, and `Some(None)`
+/// for a signature made for other engine levels than ours.
+fn parse_hash_line(line: &str, size_first: bool) -> Option<Option<HashLine<'_>>> {
     let mut parts = line.split(':');
-    let hash = parts.next()?.trim();
-    let size = parts.next()?.trim();
+    let (a, b) = (parts.next()?.trim(), parts.next()?.trim());
+    let (hash, size) = if size_first { (b, a) } else { (a, b) };
     let name = parts.next().map(|s| s.trim()).unwrap_or("Unnamed");
     let size = if size == "*" {
         None
     } else {
         Some(size.parse::<u64>().ok()?)
     };
-    Some((hash, size, name))
+    let wanted = crate::engine::flevel_fields_ok(parts.next(), parts.next());
+    Some(wanted.then_some(HashLine { hash, size, name }))
 }
 
 /// A database of whole-file hash signatures, keyed by raw digest bytes and
@@ -316,8 +361,11 @@ impl HashDb {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((hash, size, name)) = parse_hash_line(line) else {
+            let Some(parsed) = parse_hash_line(line, false) else {
                 skipped += 1;
+                continue;
+            };
+            let Some(HashLine { hash, size, name }) = parsed else {
                 continue;
             };
             let added = match hash.len() {
@@ -346,7 +394,12 @@ impl HashDb {
     /// signature's `(clean_name, unofficial)`. A sized signature matches only at
     /// that exact length; a `*` signature matches any length.
     pub fn lookup(&self, digests: &Digests, size: u64) -> Option<(String, bool)> {
-        lookup_in(&self.md5, &self.sha1, &self.sha256, digests, size)
+        self.matches(digests, size).next()
+    }
+
+    /// Every signature [`Self::lookup`] could return, that one first.
+    pub(crate) fn matches(&self, digests: &Digests, size: u64) -> impl Iterator<Item = (String, bool)> {
+        matches_in(&self.md5, &self.sha1, &self.sha256, digests, size)
     }
 }
 
@@ -392,7 +445,7 @@ impl SectionHashDb {
 
     /// Parse `.mdb`/`.mdu`/`.msb` lines (`SectionSize:HASH:Name`). The first
     /// field is the size, the second the hash: the opposite field order from
-    /// `.hdb`, so this does not reuse `parse_hash_line`.
+    /// `.hdb`.
     pub fn extend_from_text(&mut self, text: &str) -> usize {
         self.extend_from_text_prov(text, false)
     }
@@ -406,23 +459,12 @@ impl SectionHashDb {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let mut parts = line.split(':');
-            let (Some(size), Some(hash)) = (parts.next(), parts.next()) else {
+            let Some(parsed) = parse_hash_line(line, true) else {
                 skipped += 1;
                 continue;
             };
-            let (size, hash) = (size.trim(), hash.trim());
-            let name = parts.next().map(|s| s.trim()).unwrap_or("Unnamed");
-            let size = if size == "*" {
-                None
-            } else {
-                match size.parse::<u64>() {
-                    Ok(s) => Some(s),
-                    Err(_) => {
-                        skipped += 1;
-                        continue;
-                    }
-                }
+            let Some(HashLine { hash, size, name }) = parsed else {
+                continue;
             };
             let added = match hash.len() {
                 32 => hex_array::<16>(hash).map(|k| self.md5.insert(k, size, name, unofficial)),
@@ -438,23 +480,35 @@ impl SectionHashDb {
     /// Look up a section by its raw size and computed digests; returns the
     /// matching signature's `(clean_name, unofficial)`.
     pub fn lookup(&self, size: u64, digests: &Digests) -> Option<(String, bool)> {
-        lookup_in(&self.md5, &self.sha1, &self.sha256, digests, size)
+        self.matches(size, digests).next()
+    }
+
+    /// Every signature [`Self::lookup`] could return, that one first.
+    pub(crate) fn matches(&self, size: u64, digests: &Digests) -> impl Iterator<Item = (String, bool)> {
+        matches_in(&self.md5, &self.sha1, &self.sha256, digests, size)
     }
 }
 
-/// The first signature of the three tables matching `digests` at `size`.
-fn lookup_in(
+/// The signatures of the three tables matching `digests` at `size`.
+fn matches_in(
     md5: &Md5Table,
     sha1: &Sha1Table,
     sha256: &Sha256Table,
     d: &Digests,
     size: u64,
-) -> Option<(String, bool)> {
-    d.md5
-        .and_then(|k| md5.get(&k, size))
-        .or_else(|| d.sha1.and_then(|k| sha1.get(&k, size)))
-        .or_else(|| d.sha256.and_then(|k| sha256.get(&k, size)))
-        .map(|(n, u)| (n.to_string(), u))
+) -> impl Iterator<Item = (String, bool)> {
+    let own = |(n, u): (&str, bool)| (n.to_string(), u);
+    let mut found: Vec<_> = Vec::new();
+    if let Some(k) = &d.md5 {
+        found.extend(md5.get(k, size).map(own));
+    }
+    if let Some(k) = &d.sha1 {
+        found.extend(sha1.get(k, size).map(own));
+    }
+    if let Some(k) = &d.sha256 {
+        found.extend(sha256.get(k, size).map(own));
+    }
+    found.into_iter()
 }
 
 /// Digests computed over a file, those asked for.
@@ -629,6 +683,47 @@ mod tests {
             db.lookup(&d, 7).map(|(n, _)| n).as_deref(),
             Some("Test.BySha256")
         );
+    }
+
+    /// Every signature a file's hashes match is given, those of one hash and
+    /// those of another algorithm; a repeated line once.
+    #[test]
+    fn every_signature_of_a_hash_is_given() {
+        let d = digests_of(b"payload");
+        let text = format!(
+            "{m}:7:A\n{m}:7:B\n{m}:7:B\n{m}:*:C\n{s}:7:D\n{m}:8:Other\n",
+            m = d.md5_hex(),
+            s = d.sha256_hex()
+        );
+        let mut db = HashDb::new();
+        db.extend_from_text(&text);
+        db.finalize();
+        let mut names: Vec<_> = db.matches(&d, 7).map(|(n, _)| n).collect();
+        names.sort();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+
+        let mut sections = SectionHashDb::new();
+        sections.extend_from_text(&format!("7:{m}:A\n7:{m}:B\n*:{m}:C\n", m = d.md5_hex()));
+        sections.finalize();
+        let mut names: Vec<_> = sections.matches(7, &d).map(|(n, _)| n).collect();
+        names.sort();
+        assert_eq!(names, ["A", "B", "C"]);
+    }
+
+    /// A line for engines of other levels is not loaded.
+    #[test]
+    fn hash_lines_honour_their_engine_levels() {
+        let d = digests_of(b"payload");
+        for (levels, loaded) in [("", true), (":73", true), (":73:255", true), (":9999", false), (":1:20", false)] {
+            let mut db = HashDb::new();
+            db.extend_from_text(&format!("{}:7:A{levels}\n", d.md5_hex()));
+            db.finalize();
+            assert_eq!(db.lookup(&d, 7).is_some(), loaded, "file, {levels:?}");
+            let mut db = SectionHashDb::new();
+            db.extend_from_text(&format!("7:{}:A{levels}\n", d.md5_hex()));
+            db.finalize();
+            assert_eq!(db.lookup(7, &d).is_some(), loaded, "section, {levels:?}");
+        }
     }
 
     #[test]

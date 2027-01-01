@@ -91,7 +91,11 @@ fn every_byte_flag_takes_the_same_sizes() {
 /// rather than "never".
 #[test]
 fn every_duration_flag_disables_with_off() {
-    const BOUNDS: &[&str] = &["--max-scan-secs", "--startup-wait-secs"];
+    const BOUNDS: &[&str] = &[
+        "--max-scan-secs",
+        "--startup-wait-secs",
+        "--shutdown-wait-secs",
+    ];
     const PERIODS: &[&str] = &[
         "--metrics-secs",
         "--slow-scan-secs",

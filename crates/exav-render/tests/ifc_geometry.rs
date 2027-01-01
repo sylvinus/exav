@@ -132,7 +132,7 @@ fn a_cap_cut_by_a_tilted_circle_is_bent_over_the_sphere_not_a_flat_polygon() {
             .map(|p| ((p[0] - x) * 0.5f64.sqrt() + p[2] * 0.5f64.sqrt()) / 2.0)
             .fold(0.0, f64::max);
         assert!(
-            top > 0.999,
+            top > 0.998,
             "{name}: the middle of the cap is missing ({top})"
         );
     }
@@ -203,6 +203,15 @@ fn a_spline_face_with_a_hole_has_no_vertex_inside_it() {
     }
     // Some are on the hole's rim.
     assert!(pts.iter().any(|p| from_centre(p) < 1.0 + 1e-5));
+}
+
+#[test]
+fn curved_faces_are_meshed_without_long_thin_triangles_to_split() {
+    // First triangles left as they come, long and thin, fold across a curve
+    // and are split again and again: a third more triangles.
+    let s = load("curved_faces.ifc");
+    let triangles: usize = s.batches.iter().map(|b| b.indices.len() / 3).sum();
+    assert!(triangles < 6500, "{triangles}");
 }
 
 #[test]

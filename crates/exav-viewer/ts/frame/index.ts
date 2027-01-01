@@ -14,15 +14,21 @@
 import { checkPackageLimits, checkSniffBytes, checkSniffTimeout, createDetector, readsHead } from "../core/detect.js";
 import { BUILTIN_ORDER, CONVERTED_FORMATS } from "../core/formats.js";
 import { highlightId } from "../core/highlights.js";
+import { usesMetaKey } from "../core/keys.js";
 import { asRasterError, isPage, MAX_PICTURE_EDGE, MAX_PICTURE_PIXELS, RasterError } from "../core/pictures.js";
+import { safeFileName } from "../archive/names.js";
+import { builtinLanguage, builtinTranslate, bytesText, loadLanguage, wordsSettled } from "../core/messages.js";
+import { downloadFile } from "../core/save.js";
 import { picturesOver } from "../core/raster.js";
 import { createSourceReader } from "../core/source.js";
 import { derived, writable, type Store, type WritableStore } from "../core/store.js";
 import { checkTheme, themeOf, type FrameTheme } from "../core/theme.js";
+import { timeLimit } from "../core/time-limit.js";
 import type {
   ArchiveController,
   ArchiveMember,
   BuiltinFormat,
+  CommentsState,
   Controllers,
   Detector,
   FileSource,
@@ -71,6 +77,7 @@ import {
   type OpenMessage,
   type OpenSource,
   type PingMessage,
+  type PrefetchMessage,
   type RasterMessage,
   type RasterResult,
   type ReplaceMessage,
@@ -116,12 +123,19 @@ export interface SandboxConfig {
    */
   confirmLink?: (url: string, file: ViewerFile) => boolean | Promise<boolean>;
   /**
-   * After the question about a link is answered, how long the frame's links
-   * are dropped, in milliseconds, so that a frame cannot ask again at once.
-   * Default 2000; 0: no pause.
+   * Asked before a file held in an invoice or a PDF, which the user asked to
+   * save, is downloaded. `name`: what it is saved under, nothing in it that a file
+   * name may not show; `bytes`: its size. `file`: the one that holds it.
+   * Default: the browser's `confirm`, in `options.locale`.
+   */
+  confirmSave?: (name: string, bytes: number, file: ViewerFile) => boolean | Promise<boolean>;
+  /**
+   * After a question (about a link or a file to save) is answered, how long
+   * the frame's links and save requests are dropped, in milliseconds, so that
+   * a frame cannot ask again at once. Default 2000; 0: no pause.
    */
   linkQuietMs?: number;
-  /** How long the frame may take to start. Default 20_000 ms. */
+  /** How long the frame may take to start. Default 20_000 ms; 0: no time limit. */
   startTimeoutMs?: number;
   /**
    * How long the frame may go without answering this page, in milliseconds,
@@ -189,25 +203,17 @@ export interface SandboxConfig {
   theme?: "inherit" | FrameTheme | null;
   /**
    * What the frame may send this page, which treats the frame as untrusted.
-   * Reaching one of the last four ends the session, with the format's error
-   * code and a cause naming the option. Each a whole number, 0 for no limit.
-   * Larger than the defaults only for a frame and files you trust.
+   * A whole number, 0 for no limit. Larger than the default only for a frame
+   * and files you trust.
    *
-   * `maxMessageBytes` (default 32 MiB): the size of one message, counted
-   * without serialising it: 8 for each value, the length of each string and
-   * key, the byte length of each buffer.
-   * `maxMessageItems` (250,000): the objects and arrays of one message,
-   * together; a string or a number is none. The time a message costs is in them.
-   * `maxMessagesPerSecond` (2,000) and `maxItemsPerSecond` (500,000): the
-   * messages, and the objects and arrays in them, received in any second.
-   * A real file sends at most about 300 messages a second (panning), and its
-   * largest message is the member list of an archive: about 13 MB and
-   * 100,000 objects for the most entries `maxMembers` allows.
+   * `maxWorkPerSecond` (default 500,000): the work of the messages received in
+   * any second. A message costs 250, 1 for each object and array, and 1 for
+   * each 512 bytes of it (8 for each value, the length of each string and key,
+   * the byte length of each buffer). Past it the session ends, with the
+   * format's error code and a cause naming the option. A message that holds
+   * anything the protocol never sends (an `ImageData`, say) ends it too.
    */
-  maxMessageBytes?: number;
-  maxMessageItems?: number;
-  maxMessagesPerSecond?: number;
-  maxItemsPerSecond?: number;
+  maxWorkPerSecond?: number;
   /**
    * The limits on each field of what the frame sends, and of what this page
    * sends it (the frame is told them, and cuts what it sends to them, so a
@@ -219,7 +225,8 @@ export interface SandboxConfig {
    * `maxPathChars` (4,096): an archive member's name, a file's path.
    * `maxUrlChars` (2,048): a link, an address given to the frame.
    * `maxListItems` (100,000): the items of one list: layers, members,
-   * outline entries.
+   * outline entries. Above 100,000 it also raises the highest page number
+   * taken from the frame.
    * `maxHighlights` (1,000): the highlights of one list. The frame draws the
    * first 1,000 of them at most.
    * `maxWarnings` (64): the entries of a list of warnings.
@@ -241,8 +248,12 @@ export interface SandboxedViewer extends Viewer {
 /** Keys taken from a frame in one second, at most. */
 export const KEY_RATE = 30;
 
+/** The comments before the host follows them, when the frame has read none. */
+const NO_COMMENTS: CommentsState = { items: [], open: null, reading: false, capped: false };
 /** Why a file is not delivered: no format the frame opens is what its bytes or its name say. */
 const NOT_OPENED = Symbol("not opened");
+/** What the frame did with a `replace`: `kept`, the document before is still the one shown. */
+type Replaced = "shown" | "kept" | "refused";
 /** The message of the error a throw out of the port's handler ends the session with. */
 export const HANDLER_FAILED = "a message of the frame could not be handled";
 
@@ -254,7 +265,15 @@ function toStatus(s: StatusSnapshot): Status {
   return s.phase === "error" ? { phase: "error", error: { code: s.code } } : s;
 }
 
-const defaultConfirm = (url: string) => window.confirm(`${url.startsWith("mailto:") ? "Write this email in your mail program?" : "Open this link in a new tab?"}\n\n${url}`);
+const defaultConfirm = async (url: string, locale: string = navigator.language) => {
+  await wordsSettled(locale);
+  return window.confirm(builtinTranslate(locale)(url.startsWith("mailto:") ? "link_confirm_mail" : "link_confirm", { url }));
+};
+
+const defaultConfirmSave = async (name: string, bytes: number, locale: string = navigator.language) => {
+  await wordsSettled(locale);
+  return window.confirm(builtinTranslate(locale)("save_confirm", { name, size: bytesText(builtinLanguage(locale), bytes) }));
+};
 
 /** The default of `linkQuietMs`. */
 export const LINK_QUIET_MS = 2000;
@@ -277,6 +296,8 @@ function originOf(address: string, base?: string): string | null {
     return null;
   }
 }
+
+const START_TIMEOUT_MS = 20_000;
 
 /** The default of `frameTimeoutMs`. */
 export const FRAME_TIMEOUT_MS = 30_000;
@@ -331,10 +352,84 @@ export function rasterMismatch(asked: Omit<RasterOptions, "signal">, got: Extrac
   return null;
 }
 
+/**
+ * Greets the frame app and gives back this page's end of the port, which
+ * everything after goes over. The frame's origin is opaque and cannot be named
+ * as the target: "*" carries the other end and the per-field limits (numbers).
+ */
+function greet(frame: HTMLIFrameElement, limits: ReturnType<typeof checkFrameLimits>): MessagePort {
+  const channel = new MessageChannel();
+  frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL, fields: fieldLimits(limits) } satisfies HelloMessage, "*", [channel.port2]);
+  return channel.port1;
+}
+
+/**
+ * A frame that is not shown, told to fetch what `formats` need, then removed.
+ * Rejects when something could not be had.
+ */
+function prefetchInFrame(config: SandboxConfig & { frameTimeoutMs: number }, limits: ReturnType<typeof checkFrameLimits>, formats: readonly BuiltinFormat[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const frame = document.createElement("iframe");
+    // As the frame a file is shown in, so that its requests are cached as that one's are.
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("aria-hidden", "true");
+    frame.style.display = "none";
+    let port: MessagePort | null = null;
+    let pinger: ReturnType<typeof setInterval> | undefined;
+    let unanswered = 0;
+    let greeted = false;
+    const stopStartTimer = timeLimit(config.startTimeoutMs ?? START_TIMEOUT_MS, () => end(new Error("the frame did not start")));
+    const end = (error?: Error) => {
+      stopStartTimer();
+      clearInterval(pinger);
+      port?.close();
+      frame.remove();
+      if (error) reject(error);
+      else resolve();
+    };
+    const receive = (message: FrameMessage) => {
+      if (message.type === "ready" && !greeted) {
+        greeted = true;
+        stopStartTimer();
+        if (message.protocol !== PROTOCOL) return end(new Error(`the frame speaks protocol ${message.protocol}, not ${PROTOCOL}`));
+        const mismatch = policyMismatch(message.policy, config.origins ?? {});
+        if (mismatch) return end(new Error(mismatch));
+        port!.postMessage({ type: "prefetch", formats, options: config.options ?? {} } satisfies PrefetchMessage);
+        const timeout = config.frameTimeoutMs;
+        if (timeout === 0) return;
+        // Three pings unanswered: the frame is gone or hangs.
+        pinger = setInterval(() => {
+          if (unanswered >= 3) return end(new Error(`the frame did not answer in ${timeout} ms`));
+          unanswered += 1;
+          port!.postMessage({ type: "ping" } satisfies PingMessage);
+        }, timeout / 3);
+      } else if (message.type === "pong") unanswered = 0;
+      else if (message.type === "prefetched") end(message.ok ? undefined : new Error("not all of it could be fetched"));
+    };
+    frame.addEventListener(
+      "load",
+      () => {
+        port = greet(frame, limits);
+        port.onmessage = (e: MessageEvent) => {
+          for (const p of e.ports ?? []) p.close();
+          const message = checkFrameMessage(e.data);
+          if (message) receive(message);
+        };
+      },
+      { once: true },
+    );
+    frame.src = config.url;
+    document.body.append(frame);
+  });
+}
+
 /** The viewer's `plugins` are empty: they live in the frame. */
 export function createSandboxedViewer(config: SandboxConfig): SandboxedViewer {
   checkDelivery(config.delivery, config.origins);
   const limits = checkPackageLimits(config);
+  // Loaded now, so that the questions below do not wait for their words.
+  if (!config.confirmLink || !config.confirmSave) void loadLanguage(config.options?.locale ?? globalThis.navigator?.language);
   const linkQuietMs = checkLinkQuietMs(config.linkQuietMs);
   const frameTimeoutMs = checkFrameTimeoutMs(config.frameTimeoutMs);
   const frameLimits = checkFrameLimits(config);
@@ -351,13 +446,26 @@ export function createSandboxedViewer(config: SandboxConfig): SandboxedViewer {
   /** Each frame shown, by what sends it its theme again. */
   const shown = new Set<() => void>();
   const mount = (host: HTMLElement, file: ViewerFile): Session => mountFrame({ ...config, linkQuietMs, frameTimeoutMs }, frameLimits, formats, detector, host, file, shown);
+  const prefetched = new Set<FormatId>();
+  // The frame fetches from its own origin, so a frame of its own is told to.
+  const prefetch = async (asked: readonly FormatId[]) => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const wanted = formats.filter((f) => asked.includes(f) && !prefetched.has(f));
+    if (!wanted.length) return;
+    for (const f of wanted) prefetched.add(f);
+    try {
+      await prefetchInFrame({ ...config, frameTimeoutMs }, frameLimits, wanted);
+    } catch (error) {
+      console.warn("viewer: prefetch", error);
+      for (const f of wanted) prefetched.delete(f);
+    }
+  };
   return {
     ...detector,
     plugins: [],
     assetBase: "",
     mount,
-    // The frame fetches its engines itself, from its own origin.
-    prefetch: async () => {},
+    prefetch,
     restyle: () => {
       for (const restyle of shown) restyle();
     },
@@ -417,7 +525,7 @@ function mountFrame(
   let refusedOnce = false;
   let port: MessagePort | null = null;
   let iframe: HTMLIFrameElement | null = null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopStartTimer = () => {};
   /** Pings the frame once it is ready (`frameTimeoutMs`). */
   let pinger: ReturnType<typeof setInterval> | undefined;
   /** When the ping the frame has not answered was sent, or null. */
@@ -425,8 +533,25 @@ function mountFrame(
   /** Stops listening for the page's policy refusing the frame. */
   let unwatchPolicy: () => void = () => {};
   let confirming = false;
-  /** Until when the frame's links are dropped: a moment after each answer, so that a frame cannot ask again at once. */
+  /** Until when the frame's questions are dropped: a moment after each answer, so that a frame cannot ask again at once. */
   let quietUntil = 0;
+  // One question at a time, none right after an answer, and none the user did
+  // not just click or press a key for: a frame can neither queue a hundred, nor
+  // ask again as soon as one is answered, nor ask by itself.
+  const mayAsk = () => !confirming && performance.now() >= quietUntil && activated();
+  const ask = (question: () => boolean | Promise<boolean>, yes: () => void) => {
+    confirming = true;
+    void Promise.resolve()
+      .then(question)
+      .then((answer) => {
+        if (answer && !ended) yes();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        confirming = false;
+        quietUntil = performance.now() + (config.linkQuietMs ?? LINK_QUIET_MS);
+      });
+  };
   /** The formats the frame was published for, null for all of them, once it is ready. */
   let published: readonly BuiltinFormat[] | null = null;
   /** Whether the frame said `ready`: a second one is ignored. */
@@ -436,13 +561,13 @@ function mountFrame(
   /** The `sniff` calls not answered yet: undefined is no answer. */
   const sniffs = new Map<number, (format: BuiltinFormat | null | undefined) => void>();
   let nextCall = 1;
-  const pending = new Map<number, () => void>();
+  const pending = new Map<number, (ok?: boolean) => void>();
   const sessions = new Map<number, Proxy>();
   /** Pictures asked of the frame, not drawn yet, with what each was asked for. */
   const draws = new Map<number, { options: RasterOptions; space: string | null; done: (result: RasterResult) => void }>();
   let nextDraw = 1;
   /** Documents sent to replace the one shown, not answered yet (`replace`). */
-  const replacements = new Map<number, (ok: boolean) => void>();
+  const replacements = new Map<number, (answer: Replaced) => void>();
   /** Whether the frame has been given the file: only then can it take another. */
   let started = false;
   /** The newest `replace` call, and the one before it still to be answered. */
@@ -455,6 +580,15 @@ function mountFrame(
   const keys = new Set<string>(config.keys === false ? [] : (config.keys ?? NAV_KEYS));
   /** When the keys of the last second came. */
   let keyTimes: number[] = [];
+  /** A key the frame hands back, as a `keydown` on its `<iframe>`: at most `KEY_RATE` a second. */
+  const dispatchKey = (init: KeyboardEventInit) => {
+    if (!iframe) return;
+    const now = performance.now();
+    keyTimes = keyTimes.filter((t) => now - t < 1000);
+    if (keyTimes.length >= KEY_RATE) return;
+    keyTimes.push(now);
+    iframe.dispatchEvent(new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true, composed: true }));
+  };
   const restyle = () => port?.postMessage({ type: "theme", theme: themeFor(config, host) } satisfies ThemeMessage);
   const scheme = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
 
@@ -465,7 +599,7 @@ function mountFrame(
       status,
       controllers,
       stores: {},
-      watchers: { viewport: 0 },
+      watchers: { viewport: 0, comments: 0 },
       session: {
         get file() {
           return id === 0 ? current : info.file;
@@ -509,7 +643,7 @@ function mountFrame(
   };
 
   const teardown = () => {
-    clearTimeout(timer);
+    stopStartTimer();
     clearInterval(pinger);
     unwatchPolicy();
     // Stops the download, and every read the frame asked for.
@@ -522,7 +656,7 @@ function mountFrame(
     pending.clear();
     for (const { done } of draws.values()) done({ ok: false, code: "aborted" });
     draws.clear();
-    for (const resolve of replacements.values()) resolve(false);
+    for (const resolve of replacements.values()) resolve("refused");
     replacements.clear();
     superseding?.abort();
     documents.clear();
@@ -645,14 +779,17 @@ function mountFrame(
       });
   };
 
-  const command = <T extends CommandTarget>(session: number, target: T, action: CommandAction<T>, args: unknown[] = []) =>
-    new Promise<void>((resolve) => {
-      if (!port) return resolve();
+  /** False only when the frame says the action did nothing, or failed. */
+  const sendCommand = <T extends CommandTarget>(session: number, target: T, action: CommandAction<T>, args: unknown[] = []) =>
+    new Promise<boolean>((resolve) => {
+      if (!port) return resolve(true);
       const call = nextCall++;
-      pending.set(call, resolve);
+      pending.set(call, (ok) => resolve(ok !== false));
       const message: CommandMessage = { type: "command", call, session, target, action, args };
       port.postMessage(message);
     });
+  /** A command whose answer says only that it is done. */
+  const command = <T extends CommandTarget>(session: number, target: T, action: CommandAction<T>, args: unknown[] = []) => sendCommand(session, target, action, args) as Promise<unknown> as Promise<void>;
 
   /**
    * A picture of a page, from the frame. Rejects with a `RasterError`: the
@@ -720,7 +857,7 @@ function mountFrame(
         opened = { member: member as ArchiveMember, file: nested.session.file, session: nested.session };
       }
     }
-    return { members: s.members, opening: s.opening, opened, refused: s.refused };
+    return { members: s.members, ...(s.total !== undefined && { total: s.total }), opening: s.opening, opened, refused: s.refused, ...(s.of && { of: s.of }) };
   };
 
   /** What the host itself has to say about the file, after the frame's warnings. */
@@ -786,7 +923,10 @@ function mountFrame(
     if (pages)
       c.pages = {
         ...pages,
-        ...(statics.pages?.goTo && { goTo: (page: number) => void command(id, "pages", "goTo", [page]) }),
+        ...(statics.pages?.goTo && {
+          goTo: (page: number) => void command(id, "pages", "goTo", [page]),
+        }),
+        ...(statics.pages?.label && { goToLabel: (text: string) => sendCommand(id, "pages", "goToLabel", [text]) }),
         ...(statics.pages?.step && { next: () => command(id, "pages", "next"), prev: () => command(id, "pages", "prev") }),
       };
     const zoom = store("zoom");
@@ -821,11 +961,11 @@ function mountFrame(
       c.layers = {
         ...layers,
         setVisible: (layer, visible) => {
-          layers.update((s) => ({ ...s, items: s.items.map((i) => (i.id === layer ? { ...i, visible } : i)) }));
+          layers.update((s) => ({ ...s, items: s.items.map((i) => (i.id === layer && !i.locked && !i.heading ? { ...i, visible } : i)) }));
           void command(id, "layers", "setVisible", [layer, visible]);
         },
         setAll: (visible) => {
-          layers.update((s) => ({ ...s, items: s.items.map((i) => ({ ...i, visible })) }));
+          layers.update((s) => ({ ...s, items: s.items.map((i) => (i.locked || i.heading ? i : { ...i, visible })) }));
           void command(id, "layers", "setAll", [visible]);
         },
       };
@@ -865,6 +1005,22 @@ function mountFrame(
         setQuery: (query) => void command(id, "find", "setQuery", [query]),
         next: () => void command(id, "find", "next"),
         prev: () => void command(id, "find", "prev"),
+        takeKey: (take) => void command(id, "find", "takeKey", [take]),
+      };
+    const comments = store("comments");
+    if (comments)
+      c.comments = {
+        ...derived(watchedStore(id, "comments", comments), (state) => state ?? NO_COMMENTS),
+        open: (comment) => void command(id, "comments", "open", [comment]),
+        read: () => void command(id, "comments", "read"),
+        ...(statics.comments?.known && { known: true as const }),
+      };
+    const attachments = store("attachments");
+    if (attachments)
+      c.attachments = {
+        ...attachments,
+        open: async (file) => void (await command(id, "attachments", "open", [file])),
+        save: async (file) => void (await command(id, "attachments", "save", [file])),
       };
     const warnings = withHostWarnings(id, store("warnings"));
     if (warnings) c.warnings = warnings;
@@ -882,7 +1038,10 @@ function mountFrame(
     const sheets = store("sheets");
     if (sheets) c.sheets = { ...sheets, select: (index) => command(id, "sheets", "select", [index]) };
     const pictures = store("pictures");
-    if (pictures) c.pictures = picturesOver(pictures, (page, options) => draw(id, page, options, pictures.get().space));
+    if (pictures) {
+      c.pictures = picturesOver(pictures, (page, options) => draw(id, page, options, pictures.get().space));
+      if (sheets) c.pictures.forPrint = () => command(id, "pictures", "forPrint");
+    }
     const viewport = store("viewport");
     if (viewport) c.viewport = watchedStore(id, "viewport", viewport);
     const highlights = store("highlights");
@@ -904,6 +1063,12 @@ function mountFrame(
         goTo: (h) => void command(id, "highlights", "goTo", [h]),
       };
     const archive = store("archive");
+    // An invoice publishes its packed files only while one is open.
+    const closed = archive ? undefined : children.get(id);
+    if (closed !== undefined) {
+      children.delete(id);
+      forget(closed);
+    }
     if (archive) {
       const state = writable(archiveState(id, archive.get()));
       archive.subscribe((s) => state.set(archiveState(id, s)));
@@ -945,7 +1110,7 @@ function mountFrame(
         // Once: another would have the file sent again, and its reads answered again.
         if (greeted) return;
         greeted = true;
-        clearTimeout(timer);
+        stopStartTimer();
         if (message.protocol !== PROTOCOL) return fail(errorCode(format), new Error(`the frame speaks protocol ${message.protocol}, not ${PROTOCOL}`));
         // Its policy is fixed where it is deployed: one that does not allow
         // what this viewer will give it, or allows more, is a deployment
@@ -995,7 +1160,7 @@ function mountFrame(
       case "done": {
         const resolve = pending.get(message.call);
         pending.delete(message.call);
-        resolve?.();
+        resolve?.(message.ok);
         return;
       }
       case "rastered": {
@@ -1010,41 +1175,50 @@ function mountFrame(
         // An answer to no call is ignored.
         const resolve = replacements.get(message.call);
         replacements.delete(message.call);
-        resolve?.(message.ok);
+        resolve?.(!message.ok ? "refused" : message.kept ? "kept" : "shown");
         return;
       }
       case "sniffed":
         // An answer to no call is ignored too.
         return sniffs.get(message.call)?.(message.format);
       case "key": {
-        if (!keys.has(message.key) || !iframe) return;
-        const now = performance.now();
-        keyTimes = keyTimes.filter((t) => now - t < 1000);
-        if (keyTimes.length >= KEY_RATE) return;
-        keyTimes.push(now);
-        iframe.dispatchEvent(new KeyboardEvent("keydown", { key: message.key, code: message.key, shiftKey: message.shift, repeat: message.repeat, bubbles: true, cancelable: true, composed: true }));
+        if (!keys.has(message.key)) return;
+        dispatchKey({ key: message.key, code: message.key, shiftKey: message.shift, repeat: message.repeat });
+        return;
+      }
+      // Whatever opens a find box on it checks that the focus is in the viewer.
+      case "findkey": {
+        dispatchKey({ key: "f", code: "KeyF", [usesMetaKey() ? "metaKey" : "ctrlKey"]: true });
         return;
       }
       case "link": {
         const url = followTarget(message.url);
-        // One question at a time, none right after an answer, and none the
-        // user did not just click or press a key for: a frame can neither
-        // queue a hundred, nor ask again as soon as one is answered, nor ask
-        // by itself.
-        if (!url || confirming || performance.now() < quietUntil || !activated()) return;
-        confirming = true;
-        void Promise.resolve()
-          .then(() => (config.confirmLink ?? defaultConfirm)(url, current))
-          .then((yes) => {
-            if (yes && !ended) window.open(url, "_blank", "noopener,noreferrer");
-          })
-          .catch(() => undefined)
-          .finally(() => {
-            confirming = false;
-            quietUntil = performance.now() + (config.linkQuietMs ?? LINK_QUIET_MS);
-          });
+        if (!url || !mayAsk()) return;
+        ask(
+          () => (config.confirmLink ? config.confirmLink(url, current) : defaultConfirm(url, config.options?.locale)),
+          () => window.open(url, "_blank", "noopener,noreferrer"),
+        );
         return;
       }
+      case "save": {
+        // Only what the host left on: a frame cannot download by itself.
+        const allowed = message.of === "pdf" ? config.options?.pdf?.attachments !== false : config.options?.invoice?.save !== false;
+        if (!allowed || !mayAsk()) return;
+        // What the question shows is what is saved: the frame gets no say after it.
+        const name = safeFileName(message.name);
+        const bytes = new Uint8Array(message.data);
+        ask(
+          () =>
+            config.confirmSave
+              ? config.confirmSave(name, bytes.byteLength, current)
+              : defaultConfirmSave(name, bytes.byteLength, config.options?.locale),
+          () => downloadFile(name, bytes),
+        );
+        return;
+      }
+      // Only the frame `prefetchInFrame` asks sends it.
+      case "prefetched":
+        return;
       default:
         // A type added to `FrameMessage` must be handled above.
         message satisfies never;
@@ -1121,10 +1295,10 @@ function mountFrame(
     if (signal.aborted || ended || !port) return undefined;
     const call = nextCall++;
     const timeoutMs = checkSniffTimeout(config.sniffTimeoutMs);
-    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let stopTimer = () => {};
     const answer = new Promise<BuiltinFormat | null | undefined>((resolve) => {
       sniffs.set(call, resolve);
-      if (timeoutMs > 0) timeout = setTimeout(() => resolve(undefined), timeoutMs);
+      stopTimer = timeLimit(timeoutMs, () => resolve(undefined));
       void stopped.then(() => resolve(undefined));
     });
     const message: SniffMessage = {
@@ -1138,7 +1312,7 @@ function mountFrame(
     };
     port.postMessage(message, source.kind === "head" ? [source.head] : []);
     const format = await answer;
-    clearTimeout(timeout);
+    stopTimer();
     sniffs.delete(call);
     if (!format) return format;
     return formats.includes(format) && (published === null || published.includes(format)) ? format : undefined;
@@ -1174,11 +1348,34 @@ function mountFrame(
     }
   };
 
+  /** The status set for a next document this page could not read. */
+  let unreadStatus: Status | null = null;
+  const unread = (cause: unknown) => {
+    console.warn(`${format ?? "viewer"}: the next document could not be read`, cause);
+    unreadStatus = { phase: "error", error: { code: errorCode(format), cause } };
+    root.status.set(unreadStatus);
+  };
+
+  /** Resolves when the frame asks for a password, or `signal` aborts. */
+  const passwordAsked = (signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      const check = () => {
+        if (root.status.get().phase !== "password" && !signal.aborted) return;
+        stop();
+        signal.removeEventListener("abort", check);
+        resolve();
+      };
+      const stop = root.status.subscribe(check);
+      signal.addEventListener("abort", check);
+      check();
+    });
+
   /**
    * `Session.replace` for the file's session. The frame takes one document
    * at a time: a newer call while an older one is being read supersedes it
    * (that one resolves true, as in the page), and while one is with the frame
-   * the next waits for its answer.
+   * the next waits for its answer, or for it to ask for a password: it is then
+   * superseded in the frame.
    *
    * The next document goes to the same frame, in the realm the one before
    * ran in: a host that needs each file isolated from the others mounts a
@@ -1194,9 +1391,8 @@ function mountFrame(
       try {
         ({ format: nextFormat, source: nextSource } = await decide(next, abort.signal));
       } catch (error) {
-        if (abort.signal.aborted) return true;
-        console.warn(`${format ?? "viewer"}: the next document could not be read`, error);
-        root.status.set({ phase: "error", error: { code: errorCode(format), cause: error } });
+        if (abort.signal.aborted || mineAsked !== asked) return true;
+        unread(error);
         return true;
       }
       // Superseded by a newer call, or the session ended: not a failure.
@@ -1211,17 +1407,16 @@ function mountFrame(
     const signal = own.signal;
     let p: Prepared;
     try {
-      p = await prepare(nextSource, known, next, { delivery: config.delivery, origins: config.origins, signal });
+      p = await prepare(nextSource, known, next, { delivery: config.delivery, origins: config.origins, maxUrl: caps.url, signal });
     } catch (error) {
       // Superseded, or the session ended: not a failure. Otherwise the old document stays, under the error.
       if (signal.aborted) return true;
-      console.warn(`${format ?? "viewer"}: the next document could not be read`, error);
-      root.status.set({ phase: "error", error: { code: errorCode(format), cause: error } });
+      unread(error);
       return true;
     }
     // The frame's engines were made for the way the first file came: an image shown from a URL is drawn without CORS.
     if ((p.kind === "url") !== (firstKind === "url")) return false;
-    await answered;
+    await Promise.race([answered, passwordAsked(signal)]);
     if (mine !== latest || ended || !port) return true;
     const generation = ++lastDocument;
     const transfer: Transferable[] = [];
@@ -1232,18 +1427,20 @@ function mountFrame(
       file: { name: next.name, type: next.type ?? "", path: next.path ?? next.name, format: known },
       source: sourceOf(p, generation, transfer),
     };
-    const reply = new Promise<boolean>((resolve) => replacements.set(message.call, resolve));
+    const reply = new Promise<Replaced>((resolve) => replacements.set(message.call, resolve));
     answered = reply;
     port.postMessage(message, transfer);
-    const ok = await reply;
-    if (!ok) {
+    const answer = await reply;
+    if (answer !== "shown") {
       documents.delete(generation);
-      return false;
+      return answer === "kept";
     }
     // The reads of the documents before this one are over with them.
-    for (const g of [...documents.keys()]) if (g !== generation) documents.delete(g);
+    for (const g of [...documents.keys()]) if (g < generation) documents.delete(g);
     current = next;
     setHostWarnings(readWhole(p));
+    // The frame clears its own errors; this one was said here.
+    if (unreadStatus && root.status.get() === unreadStatus) root.status.set({ phase: "ready" });
     return true;
   };
 
@@ -1265,8 +1462,7 @@ function mountFrame(
       loads += 1;
       // A second load is the frame navigating itself away: it is not ours anymore.
       if (loads > 1) return fail(errorCode(format), new Error("the frame navigated"));
-      const channel = new MessageChannel();
-      port = channel.port1;
+      port = greet(frame, frameLimits);
       port.onmessage = (e: MessageEvent) => {
         // Ports sent along are never used.
         for (const p of e.ports ?? []) p.close();
@@ -1285,10 +1481,6 @@ function mountFrame(
           fail(errorCode(format), new Error(HANDLER_FAILED, { cause: error }));
         }
       };
-      // An opaque origin cannot be named as the target: "*" carries the port
-      // and the per-field limits (numbers). Everything after it goes over the
-      // port.
-      frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL, fields: fieldLimits(frameLimits) } satisfies HelloMessage, "*", [channel.port2]);
     });
     // The page's own policy refusing the frame: a `frame-src`, or the
     // `child-src` or `default-src` it falls back to, that does not name its
@@ -1302,7 +1494,7 @@ function mountFrame(
     };
     document.addEventListener("securitypolicyviolation", onViolation);
     unwatchPolicy = () => document.removeEventListener("securitypolicyviolation", onViolation);
-    timer = setTimeout(() => fail(errorCode(format), new Error("the frame did not start")), config.startTimeoutMs ?? 20_000);
+    stopStartTimer = timeLimit(config.startTimeoutMs ?? START_TIMEOUT_MS, () => fail(errorCode(format), new Error("the frame did not start")));
     frame.src = config.url;
     iframe = frame;
     host.append(frame);

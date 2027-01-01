@@ -1,9 +1,9 @@
 #![no_main]
 //! The drawn reading of a PDF's pages, as `--qr` takes it: the input is
 //! given as a PDF to `exav_render::qr::search()`, the entry point exav-core
-//! and exav-grep use. hayro interprets each page, the recorder keeps the
-//! shapes and glyphs it draws as polygons and its inline pictures, and notes
-//! what is hidden, and the search draws them into a grid and reads the codes.
+//! and exav-grep use. hayro interprets each page, the recorder keeps what it
+//! draws as a scene, with its inline pictures, and the search draws the places
+//! that may hold a code and reads them.
 //! Every limit is small so that a run stays short (two pages, a megapixel,
 //! five thousand shapes, half a second), and nothing is checked but that it
 //! returns: a panic, a hang or an abort is the finding.
@@ -11,6 +11,7 @@
 //! Seeds: `fuzz/seeds/qr_drawn/` (written by exav-render's `qr` tests) and the
 //! PDFs of the repository, encrypted ones among them, from
 //! `scripts/fuzz-seeds.sh`. Run with `-max_len=65536`, the size of the seeds.
+use exav_fuzz_support::alloc::bounded;
 use exav_render::qr::{Settings, search};
 use exav_unpack::Limits;
 use libfuzzer_sys::fuzz_target;
@@ -41,6 +42,11 @@ fn limits() -> Limits {
     l
 }
 
+/// The limits above allow a few MiB; the rest is fonts and surfaces.
+const HELD: usize = 128 << 20;
+
 fuzz_target!(|data: &[u8]| {
-    let _ = search("fuzz.pdf", data, None, &settings(), &limits());
+    let _ = bounded(HELD, || {
+        search("fuzz.pdf", data, None, &settings(), &limits())
+    });
 });

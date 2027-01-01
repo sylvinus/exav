@@ -321,6 +321,24 @@ mod tests {
         }
     }
 
+    /// The first member of an encrypted folder is read to choose the password
+    /// and scanned from those bytes: the folder is decoded once, not once more
+    /// from its start for the scan.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn the_first_member_of_an_encrypted_folder_is_decoded_once() {
+        let data = fixture("aes_solid_many.7z");
+        let mut budget = Budget::with_passwords(Limits::default(), vec!["pw".into()]);
+        crate::work::reset();
+        let entries = extract(Format::SevenZip, &data, &mut budget).expect("extract");
+        let scanned: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
+        assert_eq!(entries.len(), 150);
+        assert_eq!(
+            crate::work::count(crate::work::Work::SevenzDecoded),
+            scanned
+        );
+    }
+
     /// 40 folders (7-Zip gives the folders of an archive one key), each with a
     /// CRC that no password satisfies, tried with five passwords at 2^19 rounds:
     /// the keys are derived once each, not once for each folder (200 times, 2 s

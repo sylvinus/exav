@@ -35,11 +35,12 @@ fn warnings(s: &Scene) -> String {
         .map(|(k, v)| format!("\"{k}\":{v}"))
         .collect();
     format!(
-        "{{\"unsupported\":{{{}}},\"invalid\":{},\"booleans_skipped\":{},\"truncated\":{},\"damaged\":{}}}",
+        "{{\"unsupported\":{{{}}},\"invalid\":{},\"booleans_skipped\":{},\"truncated\":{},\"inexact_faces\":{},\"damaged\":{}}}",
         unsupported.join(","),
         s.warnings.invalid,
         s.warnings.booleans_skipped,
         s.warnings.truncated,
+        s.warnings.inexact_faces,
         s.warnings.damaged
     )
 }

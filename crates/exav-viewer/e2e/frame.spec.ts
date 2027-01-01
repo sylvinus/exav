@@ -13,6 +13,7 @@ import { LINK_QUIET_MS } from "../ts/frame/index.js";
 import { failOnViolations, violations } from "./csp.js";
 import { decodePng, difference, type Pixels } from "./pixels.js";
 import { openSample, pick, sample } from "./samples.js";
+import { storedZip } from "./zip.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -128,8 +129,8 @@ for (const served of ["headers", "meta"] as const) {
       // A worker only from the frame's own scripts, through its policy.
       expect(await attempt(frame, () => new Worker("/e2e/big.pdf"))).toBe("TypeError");
       expect(await attempt(frame, () => new (Object.getPrototypeOf(Worker) as typeof Worker)("/frame/cad.worker.js"))).toBe("TypeError");
-      // What the engines write is let through: inert SVG.
-      expect(await attempt(frame, () => (document.createElement("div").innerHTML = '<svg viewBox="0 0 1 1"><path d="M0 0"/></svg>'))).toBe("ran");
+      // Not even to clear an element.
+      expect(await attempt(frame, () => (document.createElement("div").innerHTML = ""))).toBe("TypeError");
       expect(await frame.evaluate(() => (window as unknown as { pwned?: boolean }).pwned ?? false)).toBe(false);
       const ours = violations(page).splice(0);
       expect(ours.filter((v) => !/trusted-types/.test(v))).toEqual([]);
@@ -328,6 +329,17 @@ test.describe("the host", () => {
   });
 });
 
+test("an archive's member list past maxListItems is shown partial", async ({ page }) => {
+  const files: [string, Uint8Array][] = [
+    ["a.txt", Buffer.from("a")],
+    ["b.txt", Buffer.from("b")],
+  ];
+  await page.goto("./?lang=en&maxListItems=1");
+  await page.getByTestId("file-input").setInputFiles({ name: "two.zip", mimeType: "application/zip", buffer: storedZip(files) });
+  await expect(page.locator(".demo-frame .exav-viewer-archive-head")).toHaveText("1 of 2 files listed");
+  await expect(page.locator(".demo-frame .exav-viewer-member")).toHaveCount(1);
+});
+
 test.describe("formats", () => {
   // WebGL is not there in every headless browser (Firefox on arm64 Linux).
   const webgl = (page: Page) => page.evaluate(() => !!document.createElement("canvas").getContext("webgl2"));
@@ -353,9 +365,9 @@ test.describe("formats", () => {
     });
   }
 
-  test("pdf.js's image decoders, replaced, draw in the frame as in the page", async ({ page }) => {
+  test("a PDF's JPEG 2000, JBIG2 and fax images draw in the frame as in the page", async ({ page }) => {
     const fixtures = path.join(here, "fixtures", "pdf-images");
-    // The first page's bitmap, read off its canvas: what pdf.js drew, before
+    // The first page's bitmap, read off its canvas: what was drawn, before
     // any compositing (and without a screenshot, which in WebKit adds a
     // style to each frame that the frame's policy refuses).
     const draw = async (pdf: string, query: string, inFrame: boolean): Promise<Pixels> => {
@@ -364,7 +376,7 @@ test.describe("formats", () => {
       await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
       const canvas = (inFrame ? page.frameLocator(".demo-frame iframe.exav-viewer-sandbox") : page.locator(".demo-frame")).locator(".exav-viewer-pdf-bitmap").first();
       const read = async () => decodePng(Buffer.from((await canvas.evaluate((c: HTMLCanvasElement) => c.toDataURL("image/png"))).split(",")[1]!, "base64"));
-      // Sized once pdf.js has drawn into it: 300 x 150 is a new canvas's.
+      // Sized once the engine has drawn into it: 300 x 150 is a new canvas's.
       await expect.poll(() => canvas.evaluate((c: HTMLCanvasElement) => `${c.width}x${c.height}`)).not.toBe("300x150");
       let last = await read();
       for (let i = 0; i < 20; i++) {
@@ -376,13 +388,7 @@ test.describe("formats", () => {
       return last;
     };
     for (const pdf of ["jpx-grey.pdf", "jbig2-generic.pdf", "ccitt-g4.pdf"]) {
-      const fallbacks: string[] = [];
-      const listen = (r: { url(): string }) => /_nowasm_fallback\.js$/.test(r.url()) && fallbacks.push(r.url());
-      page.on("request", listen);
       const framed = await draw(pdf, "", true);
-      page.off("request", listen);
-      // Imported by pdf.js's worker, a classic script in the frame.
-      expect(fallbacks.filter((u) => u.includes("/frame/")), pdf).toHaveLength(1);
       const inPage = await draw(pdf, "&mode=page", false);
       expect([framed.width, framed.height], pdf).toEqual([inPage.width, inPage.height]);
       expect(difference(framed, inPage), pdf).toBe(0);

@@ -663,7 +663,7 @@ unsupported=${JSON.stringify(result.unsupported)}`).toBe(false);
   });
 
   // Each of these fires a failure Rust cannot catch on this target, through a
-  // member name the `testing-faults` build reserves. They need `npm run
+  // member name the `_testing-faults` build reserves. They need `npm run
   // build:e2e`; against a shipped build the member extracts normally and the
   // test reports that rather than passing vacuously.
   for (const [kind, member] of [
@@ -702,7 +702,7 @@ unsupported=${JSON.stringify(result.unsupported)}`).toBe(false);
       `);
       if (result.skipped) {
         throw new Error(
-          'built without the testing-faults feature: run `npm run build:e2e`',
+          'built without the _testing-faults feature: run `npm run build:e2e`',
         );
       }
       // Reported as a failure of this archive, not returned as an empty result.
@@ -711,6 +711,37 @@ unsupported=${JSON.stringify(result.unsupported)}`).toBe(false);
       expect(result.recovered).toBe('fine');
     });
   }
+
+  // Needs `npm run build:e2e`, as above.
+  test('after a crash in the page, the next bytes are read in a Worker', async ({ page }) => {
+    await setupPage(page);
+    const result = await page.evaluate(`
+      (async () => {
+        const { Archive, detectFormat } = window.__test;
+        ${HELPERS}
+        let made = 0;
+        window.Worker = class extends Worker {
+          constructor(...args) { super(...args); made++; }
+        };
+        const bad = buildTinyZip([{ name: "__exav_panic__", data: "boom" }]);
+        const good = buildTinyZip([{ name: "fine.txt", data: "fine" }]);
+
+        const archive = await Archive.open(bad);
+        await archive.extract(0).catch(() => {});
+        const before = made;
+        const next = await Archive.open(good);
+        const read = new TextDecoder().decode((await next.extract(0)).bytes);
+        let helper = "";
+        try { detectFormat(good); } catch (e) { helper = e.message; }
+        return { before, made, read, kept: good.byteLength, helper };
+      })()
+    `);
+    expect(result.before).toBe(0);
+    expect(result.made).toBe(1);
+    expect(result.read).toBe('fine');
+    expect(result.kept).toBeGreaterThan(0);
+    expect(result.helper).toContain('only runs in the page');
+  });
 
   test('a trapped worker is replaced, and the stale archive says so', async ({ page }) => {
     await setupPage(page);

@@ -49,19 +49,20 @@ JBIG2 image hashes as the same pixels do in a PNG.
 
 **How exact.** Checked against the tools themselves:
 
-- ClamAV preset: equal to `sigtool --fuzzy-img` on 9,751 JPEGs (measured with
-  zune-jpeg 0.5.8; with 0.5.15, which exav now uses, the hashes are the same on
-  every file tried but the baseline JPEGs with a scan for each component, which
-  0.5.8 draws flat, and the files that make it panic), 372 TIFFs in 31
+- ClamAV preset: equal to `sigtool --fuzzy-img` on 9,751 JPEGs, 372 TIFFs in 31
   encodings, and 780 images in every mode of PNG, GIF, BMP, WebP, ICO, PNM and
-  QOI; the images it cannot hash, it does not hash either.
+  QOI, and on damaged JPEGs. An image sigtool gives no hash for, such as an
+  arithmetic-coded JPEG or a Zstandard TIFF, gets the hash of the picture
+  exav-render shows, unless that is of one colour. The exception is a baseline
+  JPEG with a scan for each component: libclamav's decoder draws it flat, and the
+  hash here is that of the picture.
 - imagehash preset: equal on those 780 (8-bit and 16-bit, grey, palette,
   alpha, 1-bit). On JPEG, 98% equal and the rest a bit or two apart: Pillow
   decodes with libjpeg-turbo, whose pixels are not zune-jpeg's. On TIFF, equal
   wherever both read the file; Pillow's libtiff also reads fax G3, palette,
-  planar, grey with alpha and YCbCr JPEG TIFFs, which ClamAV's decoder, and so
-  this one, refuses. A PPM with a maxval other than 255 or 65535 is scaled
-  differently.
+  planar, grey with alpha and YCbCr JPEG TIFFs, which ClamAV's decoder refuses:
+  their hash is that of the picture as shown, not compared with Pillow's. A PPM
+  with a maxval other than 255 or 65535 is scaled differently.
 
 `tests/fixtures/` holds reference images with both tools' hashes.
 
@@ -69,7 +70,7 @@ The crate also ships the `exav-imagehash` command (the `cli` feature, on by
 default):
 
 ```sh
-cargo install exav-imagehash
+cargo install exav-imagehash --locked
 exav-imagehash logo.png                           # ClamAV's hash
 exav-imagehash --preset imagehash logo.png        # imagehash's
 exav-imagehash --preset imagehash --hash-size 16 --threshold mean logo.png

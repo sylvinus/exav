@@ -20,12 +20,16 @@ description = "Standalone signature-database updater for exav: fetch ClamAV-form
 # provider (aws-lc-rs since 3.6, a C library): the agent gets the ring provider
 # of `rustls` instead (see `fetch_into` in `lib.rs`).
 [dependencies]
-ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 # Verify a downloaded `.exavdb`'s embedded CRC-32 before installing it, so an
 # interrupted/corrupt download is rejected rather than clobbering a good cache.
 # Same checksum exav-core stamps into the cache.
 crc32fast = "1"
+# A server set to compress sends a database in gzip, a fraction of its size.
+# Decoded here: ureq's `gzip` feature would also decode the answers of
+# exav-core's range requests, which features unifying would turn on for them.
+flate2 = "1.1.10"
 # The tag that keeps two sources' same-named files apart.
 sha2 = "0.11"
 

@@ -87,6 +87,10 @@ pub(crate) fn walk(
         }
 
         budget.count_entry()?;
+        // A name in a global header is read again for each member after it.
+        let shared = [&global.sparse_name, &global.path, &global.linkpath];
+        let shared: usize = shared.into_iter().flatten().map(Vec::len).sum();
+        budget.charge_scan(shared as u64)?;
         let pax = |f: fn(&Pax) -> &Option<Vec<u8>>| -> Option<Vec<u8>> {
             f(&local)
                 .as_ref()
@@ -769,6 +773,27 @@ mod tests {
                 Some(crate::Mtime::Unix(42)),
             ]
         );
+    }
+
+    /// A long name in a global header is charged for each member that has it.
+    #[test]
+    fn a_name_every_member_shares_is_charged_for_each() {
+        let mut parts = vec![pax(b'g', &[("path", &"p".repeat(3000))])];
+        parts.extend(vec![header(b"a", b'0', 0, Magic::Ustar); 10]);
+        let blob = archive(&parts);
+        let run = |max_scanned_bytes| {
+            let limits = Limits {
+                max_scanned_bytes,
+                ..Limits::default()
+            };
+            walk_with(&blob, limits)
+        };
+        let (seen, end) = run(30_000);
+        assert!(end.is_ok());
+        assert_eq!(seen.len(), 10);
+        let (seen, end) = run(29_999);
+        assert!(!end.unwrap_err().is_corrupt());
+        assert_eq!(seen.len(), 9);
     }
 
     #[test]

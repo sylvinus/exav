@@ -28,7 +28,6 @@ pub(crate) mod pe;
 pub(crate) mod ranges;
 pub(crate) mod stringmod;
 pub(crate) mod timemod;
-mod tlsh;
 
 /// The modules the engine understands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -532,6 +531,16 @@ impl SchemaNode {
             SchemaNode::Pe(n) => n.is_scalar(),
             SchemaNode::Elf(n) => n.is_scalar(),
             SchemaNode::DotNet(n) => n.is_scalar(),
+        }
+    }
+
+    /// Whether the scalar that the field (or array) `name` gives, in a chain
+    /// that ends on this node, is a string.
+    pub(crate) fn is_string(self, name: &str) -> bool {
+        match self {
+            SchemaNode::Pe(_) => matches!(name, "name" | "full_name"),
+            SchemaNode::Elf(_) => name == "name",
+            SchemaNode::DotNet(_) => dotnet::is_string(name),
         }
     }
 

@@ -1,3 +1,5 @@
+import { timeLimit } from "./time-limit.js";
+
 /**
  * A worker hosting one of the WebAssembly modules, called request by request.
  *
@@ -8,9 +10,9 @@
  */
 export interface WorkerHost<Req, Res> {
   /**
-   * With `timeoutMs`, a request not answered in time terminates the worker
-   * (a damaged file can keep a decoder busy long after anyone waits for it)
-   * and is rejected; so are the others it had.
+   * With `timeoutMs` (0: none), a request not answered in time terminates the
+   * worker (a damaged file can keep a decoder busy long after anyone waits for
+   * it) and is rejected; so are the others it had.
    */
   call(request: Req, transfer?: Transferable[], timeoutMs?: number): Promise<Res>;
   destroy(): void;
@@ -57,18 +59,22 @@ export function createWorkerHost<Req, Res>(start: () => Worker): WorkerHost<Req,
       if (destroyed) return Promise.reject(new Error("destroyed"));
       return new Promise<Res>((resolve, reject) => {
         const id = next++;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const settle = () => clearTimeout(timer);
+        let settle = () => {};
         pending.set(id, {
           resolve: (v) => (settle(), resolve(v)),
           reject: (e) => (settle(), reject(e)),
         });
-        if (timeoutMs !== undefined) {
-          timer = setTimeout(() => {
-            if (pending.has(id)) stop(`no answer within ${timeoutMs} ms`);
-          }, timeoutMs);
+        settle = timeLimit(timeoutMs, () => {
+          if (pending.has(id)) stop(`no answer within ${timeoutMs} ms`);
+        });
+        try {
+          ensure().postMessage({ id, request }, transfer);
+        } catch (error) {
+          // Never sent: its deadline must not stop the worker of the others.
+          pending.delete(id);
+          settle();
+          reject(error);
         }
-        ensure().postMessage({ id, request }, transfer);
       });
     },
     destroy: () => {
@@ -78,22 +84,38 @@ export function createWorkerHost<Req, Res>(start: () => Worker): WorkerHost<Req,
   };
 }
 
+/** What a worker says of its wasm module, unasked. */
+export type WorkerReady = { type: "loaded" } | { type: "unavailable"; message: string };
+
+/** In a worker: says when the module `loading` is there, which `prefetch` waits for (`fetchNeeds`). */
+export function announce(loading: Promise<unknown>): void {
+  const say = (message: WorkerReady) => (self as unknown as { postMessage(message: WorkerReady): void }).postMessage(message);
+  loading.then(
+    () => say({ type: "loaded" }),
+    (error: unknown) => say({ type: "unavailable", message: String(error) }),
+  );
+}
+
 /**
  * The worker side: answers each request with `handle`. A `WebAssembly.RuntimeError`
  * is a trap, after which the instance is unusable, and so is a `RangeError`, which
  * is how an exhausted stack surfaces: either is reported fatal, so the host
- * replaces the worker.
+ * replaces the worker. `load` loads the module, as soon as the worker starts:
+ * `handle` runs after it.
  */
-export function serve<Req, Res>(handle: (request: Req) => Promise<{ value: Res; transfer?: Transferable[] }>): void {
+export function serve<Req, Res>(load: () => Promise<unknown>, handle: (request: Req) => Promise<{ value: Res; transfer?: Transferable[] }>): void {
   const scope = self as unknown as {
     postMessage(message: unknown, transfer?: Transferable[]): void;
     onmessage: ((e: MessageEvent<{ id: number; request: Req }>) => void) | null;
   };
+  const loading = load();
+  announce(loading);
   let queue: Promise<void> = Promise.resolve();
   scope.onmessage = (e) => {
     const { id, request } = e.data;
     queue = queue.then(async () => {
       try {
+        await loading;
         const { value, transfer } = await handle(request);
         scope.postMessage({ id, ok: true, value }, transfer ?? []);
       } catch (error) {

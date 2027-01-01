@@ -27,15 +27,17 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 exav is a set of tools for files you did not write and should not trust: an
 attachment, an upload, a download. They are built on the same parsers,
 written in safe Rust, and each bounds the work a hostile file can cause.
-Each tool is usable on its own.
+Each tool is usable on its own. Together they are one engine that scans,
+opens and draws files, the same on the server and in the browser, safe with
+files from strangers.
 
 <CardGrid>
   <Card title="Malware scanning" icon="magnifier">
-    A ClamAV-compatible scanner, daemon and ICAP server that never reports a
-    file clean unless it fully scanned it.
+    A ClamAV-compatible scanner, daemon, ICAP server and HTTP server that never
+    reports a file clean unless it fully scanned it.
 
     ```sh
-    cargo install exav
+    cargo install exav --locked
     ```
 
     [Start here](/scanner/getting-started/introduction/) or read the
@@ -46,21 +48,39 @@ Each tool is usable on its own.
     a command, a Rust crate, and `@exav/unpack-wasm` for browsers and Node.
 
     ```sh
-    cargo install exav-unpack
+    cargo install exav-unpack --locked
     ```
 
     [Start here](/unpack/)
   </Card>
   <Card title="File viewer" icon="document">
     `@exav/viewer` shows PDF, images, DWG and DXF, Office documents (the old
-    formats too), IFC, STL, OBJ, PLY, glTF and 3MF models, media and archives in
-    the browser, and can open each file in a sandboxed frame of its own.
+    formats too), IFC, STEP, STL, OBJ, PLY, glTF and 3MF models, electronic
+    invoices, media and archives in the browser, and can open each file in a
+    sandboxed frame of its own. Office documents are drawn by exav's own engine.
 
     ```sh
     npm install @exav/viewer
     ```
 
     [Start here](/viewer/) or [try the demo](/viewer/demo/)
+  </Card>
+  <Card title="Thumbnail server" icon="seti:image">
+    Send a file over HTTP and get a PNG of it, at the size you ask for: the
+    first page of a PDF or an Office document, a DWG or DXF drawing, a picture
+    or a camera RAW file. One request can also scan the file, and answer with
+    the verdict and the picture.
+
+    ```sh
+    cargo install exav --locked --features thumbnail
+    exav --listen http://127.0.0.1:8080 \
+      --thumbnail -d /var/lib/exav
+    curl --data-binary @report.pdf -o report.png \
+      'http://127.0.0.1:8080/api/v1.0/thumbnail?thumbnail_size=256'
+    ```
+
+    [Start here](/scanner/guides/http/#thumbnails) or use the
+    [Docker image](/scanner/guides/docker/#http-and-thumbnails)
   </Card>
 </CardGrid>
 

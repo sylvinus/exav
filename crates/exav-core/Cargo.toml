@@ -36,32 +36,30 @@ sha2 = "0.11"
 # import, export and resource tables. In the emulator's crate, which is below
 # the unpacker; without its default features only the reader is built, none of
 # the emulator.
-exav-pe-emu = { path = "../exav-pe-emu", version = "0.0.4", default-features = false }
+exav-pe-emu = { path = "../exav-pe-emu", version = "0.0.5", default-features = false }
 # x86 instruction decoder for the bytecode disasm_x86 API. Decode-only, in the
 # workspace, and dependency-free: a general-purpose decoder covers the whole ISA
 # at the cost of hundreds of `unsafe` blocks, which is a poor trade for one API.
-exav-x86 = { path = "../exav-x86", version = "0.0.4" }
+exav-x86 = { path = "../exav-x86", version = "0.0.5" }
 # archive/container extraction (its own crate). Formats are selected via this
 # crate's forwarding features (see `[features]`); `default-features = false` so a
 # lean build can pick only the formats it needs.
 # gzip+tar are not optional: a `.cvd` is a gzip'd tar, a `.cld` a raw one, so
 # loading any signature database needs both.
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, features = ["gzip", "tar"] }
-# fuzzy hashing
-tlsh2 = { version = "1", features = ["diff"] }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, features = ["gzip", "tar"] }
 # The `fuzzy_img#` image hash, ClamAV's to the bit (`image-hash` feature). Its
 # formats past the five clamscan treats as graphics, JPEG 2000 and JBIG2
 # included, are hashed except under `--clamav-compat`.
-exav-imagehash = { path = "../exav-imagehash", version = "0.0.4", default-features = false, features = ["webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2"], optional = true }
-# The text of a document as a reader sees it (`visible-text` feature):
-# exav-render's `text`: Markdown (pulldown-cmark without its `html` and `simd`
-# features), HTML (html5gum's tokenizer), Office and OpenDocument XML parts,
-# PDF (hayro) and drawings.
-exav-render = { path = "../exav-render", version = "0.0.4", default-features = false, features = ["text"], optional = true }
+exav-imagehash = { path = "../exav-imagehash", version = "0.0.5", default-features = false, features = ["webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2"], optional = true }
+# The text of a document as a reader sees it (`text`) and the QR codes in
+# images (`qr`).
+exav-render = { path = "../exav-render", version = "0.0.5", default-features = false, optional = true }
 # HTTP(S) range-request backend (optional). Without ureq's `rustls` feature,
 # which picks the TLS provider (aws-lc-rs since 3.6, a C library): the roots
 # stay, and the agent gets the ring provider of `rustls` (see `source.rs`).
-ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"], optional = true }
+# No `gzip` feature: ureq would then decode a compressed answer and drop the
+# headers that say so.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["ring"], optional = true }
 # Anchor-frequency counting at database build: tens of millions of u64 gram
 # keys, where the hash is the whole cost of the lookup.
@@ -84,9 +82,11 @@ bit-set = { version = "0.11", default-features = false, features = ["std"] }
 # below are pulled in behind the `yara` feature. A lean build drops the engine
 # (but keeps `YaraDb` for the on-disk format) with `--no-default-features`.
 #
-# Parser + AST only. The AST borrows the source, so the compiler lowers it into
-# an owned IR.
-yara-x-parser = { version = "1.19", optional = true }
+# Its parser is yara-x-parser, vendored in `src/yara/parser/` (its README says
+# why): the lexer generator, the number traits and the flag sets it uses.
+logos = { version = "0.16.1", optional = true }
+num-traits = { version = "0.2.19", optional = true }
+bitflags = { version = "2", optional = true }
 # Byte-oriented regex engine with anchored search: YARA regexp patterns, the
 # `matches` operator and hex patterns (lowered to byte regexes), and the lazy
 # DFAs that run a regex over an object read through the block cache.
@@ -105,27 +105,27 @@ crc32fast = "1"
 serde_json = { version = "1.0.154", optional = true }
 
 [features]
-default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "image-hash", "visible-text"]
+default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "image-hash", "text"]
 # A document's visible text (its words, and where each link leads) is matched
 # as a text view, as well as its bytes: Markdown, HTML, Office and OpenDocument
-# XML parts, PDF and drawings. Not under `--clamav-compat`.
-visible-text = ["dep:exav-render"]
-# And PDF's, read by hayro. Not a default: hayro-interpret turns on
-# hayro-syntax's `unsafe` feature, which switches every `flate2` in the build to
-# zlib-rs (and changes what a damaged stream gives back) and adds SIMD to the
-# image decoders; it also adds some 40 crates. See docs/DEPENDENCIES.md.
-visible-text-pdf = ["visible-text", "exav-render/text-pdf"]
+# XML parts, mail headers, IFC models and drawings; of a PDF, only where its
+# links lead. Not under `--clamav-compat`.
+text = ["dep:exav-render", "exav-render/text"]
+# And PDF's, read by the copies of hayro in exav-render (`src/hayro/`). Not a
+# default: it adds the crates for fonts, curves, colours and the image decoders.
+# See docs/DEPENDENCIES.md.
+text-pdf = ["text", "exav-render/text-pdf"]
 # And the office formats the XML parts do not reach: DOC, XLS, PPT, RTF, Word
 # 2003 XML, SpreadsheetML 2003, SYLK, flat OpenDocument, Numbers, Pages and
 # Keynote, from exav-render's converters (`office`). Safe Rust and within the
 # scan's limits, but the largest readers of the scan: not a default. A document
 # of those formats whose text cannot be read (encrypted, past a limit, damaged)
 # marks the scan incomplete.
-visible-text-office = ["visible-text", "exav-render/text-office"]
+text-office = ["text", "exav-render/text-office"]
 # The QR codes in images: each payload matched as a text view, and its links
 # judged by the phishing check (`ScanOptions::qr_codes`, off unless set, and
 # never under `--clamav-compat`). Through exav-render's `qr` (exav-qr) and its
-# image decoders. Not a default. With `visible-text-pdf` too, the pages of a
+# image decoders. Not a default. With `text-pdf` too, the pages of a
 # PDF are read for the codes they draw.
 qr = [
     "dep:exav-render", "exav-render/qr", "exav-render/image", "exav-render/webp",
@@ -133,6 +133,14 @@ qr = [
     "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2",
     "exav-render/raw",
 ]
+# The pages of a document (`docx`), the sheets of a workbook (`xlsx`) and the
+# slides of a presentation (`pptx`), the older and open formats of each kind
+# too, drawn by exav-render. With `qr`, they are read for the codes they draw.
+# Not defaults. `office-draw` is all three.
+docx = ["dep:exav-render", "exav-render/docx", "exav-render/builtin-fonts"]
+xlsx = ["dep:exav-render", "exav-render/xlsx", "exav-render/builtin-fonts"]
+pptx = ["dep:exav-render", "exav-render/pptx", "exav-render/builtin-fonts"]
+office-draw = ["docx", "xlsx", "pptx"]
 # `fuzzy_img#` subsignatures, through exav-imagehash and its image decoders.
 # Without it they load as unsupported, and no image is ever decoded.
 image-hash = ["dep:exav-imagehash"]
@@ -140,7 +148,7 @@ image-hash = ["dep:exav-imagehash"]
 # Full YARA rule matching (the native in-tree engine under `src/yara/`). On by
 # default; disable for a smaller build that stores but never matches `.yar`/
 # `.yara` rules (the `YaraDb` type stays present for the on-disk format).
-yara = ["dep:yara-x-parser", "dep:base64"]
+yara = ["dep:logos", "dep:num-traits", "dep:bitflags", "dep:base64"]
 
 # Opt-in DLP structured-data heuristic (credit-card / SSN counting, ClamAV's
 # `--structured-*-count`). Tiny, pure-Rust, no extra deps; on by default. The
@@ -159,7 +167,7 @@ phishing = []
 checksums = ["exav-unpack/checksums"]
 # Forwarded to exav-unpack so the CLI's crash-containment tests can reach it.
 # Never enabled by a shipped build.
-testing-faults = ["exav-unpack/testing-faults"]
+_testing-faults = ["exav-unpack/_testing-faults"]
 
 # Decryption of encrypted members (ZIP/7z/RAR/PDF/DMG/Office). ON by default; the only
 # thing that pulls the cipher/KDF crates. Drop it for a build with no crypto
@@ -172,7 +180,7 @@ decrypt = ["exav-unpack/decrypt"]
 # individual formats for a smaller build (e.g. `features = ["zip"]`). A format
 # exav recognises but wasn't compiled to unpack is reported unsupported, never
 # silently clean.
-all-formats = ["exav-unpack/all-formats", "email", "pdf", "base64scan", "lzw", "lzma", "rpm", "diskimage"]
+all-formats = ["exav-unpack/all-formats", "brotli", "email", "pdf", "base64scan", "lzw", "lzma", "rpm", "diskimage"]
 base64scan = ["exav-unpack/base64scan"]
 zip = ["exav-unpack/zip"]
 gzip = ["exav-unpack/gzip"]
@@ -180,6 +188,7 @@ tar = ["exav-unpack/tar"]
 bzip2 = ["exav-unpack/bzip2"]
 xz = ["exav-unpack/xz"]
 zstd = ["exav-unpack/zstd"]
+brotli = ["exav-unpack/brotli"]
 lzip = ["exav-unpack/lzip"]
 lzma = ["exav-unpack/lzma"]
 rpm = ["exav-unpack/rpm"]
@@ -200,6 +209,8 @@ cpio = ["exav-unpack/cpio"]
 xar = ["exav-unpack/xar"]
 uuencode = ["exav-unpack/uuencode"]
 xdp = ["exav-unpack/xdp"]
+p7m = ["exav-unpack/p7m"]
+asar = ["exav-unpack/asar"]
 szdd = ["exav-unpack/szdd"]
 tnef = ["exav-unpack/tnef"]
 swf = ["exav-unpack/swf"]
@@ -239,6 +250,7 @@ ishieldcab = ["exav-unpack/ishieldcab"]
 ishieldmsi = ["exav-unpack/ishieldmsi"]
 applesingle = ["exav-unpack/applesingle"]
 pictures = ["exav-unpack/pictures"]
+dicom = ["exav-unpack/dicom"]
 pepack = ["exav-unpack/pepack"]
 javaclass = ["exav-unpack/javaclass"]
 aimodel = ["exav-unpack/aimodel"]
@@ -258,7 +270,7 @@ http = ["dep:ureq", "dep:rustls"]
 # public surface is the crate root (`Scanner`, `ScanOptions`, `Verdict`,
 # `ScanReport`, the `scan_*`/`analyze*` fns) plus the `database`, `loader`,
 # `source`, `profile`, `filetype`, and `unpack` modules.
-unstable-internals = []
+_unstable-internals = []
 
 # The WASI command-line scanner, built for `wasm32-wasip1` and run under any
 # WASI runtime. A binary rather than its own crate: it is a `main()` around
@@ -295,14 +307,18 @@ ppmd-rust = "1"
 image = { version = "=0.25.9", default-features = false, features = ["png", "webp"] }
 # Draws the QR codes the `qr` tests scan.
 qrcode = { version = "0.14", default-features = false }
+# The parser `src/yara/parser/` comes from, and the string type of its AST:
+# `src/yara/parser_difftest.rs` holds the two to the same answers.
+yara-x-parser = "=1.25.0"
+bstr = "1"
 # The unit tests of the vendored `src/fancy_regex/`, as upstream wrote them.
 matches = "0.1.10"
 quickcheck = { version = "1.1", default-features = false }
 # Small chunks when reading a source, so tests on small inputs cross many
 # chunk seams. Features only: which formats are built stays with the
-# dependency above. `test-util` is the spill held in memory that the tests
+# dependency above. `_test-util` is the spill held in memory that the tests
 # hand to a scan, `zip-write` the writer they build their ZIPs with.
-exav-unpack = { path = "../exav-unpack", default-features = false, features = ["small-chunks", "test-util", "zip-write"] }
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["_small-chunks", "_test-util", "zip-write"] }
 
 # Checks the `O_NONBLOCK` value written per target in `src/lib.rs`.
 [target.'cfg(unix)'.dev-dependencies]
@@ -310,53 +326,53 @@ libc = "0.2.191"
 
 # All examples reach into the (unstable) engine internals (the `engine`/
 # `bytecode`/`pe` modules or `Database::engine()`), so they only build with the
-# `unstable-internals` feature.
+# `_unstable-internals` feature.
 [[example]]
 name = "bc_scan"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "diag"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "dumpldb"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "skipcensus"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "prefixcensus"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "splitmeas"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "fzcount"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 # Integration test that drives the internal bytecode runtime directly; needs the
-# unstable-internals surface. CI runs it via the `unstable-internals` job.
+# _unstable-internals surface. CI runs it via the `_unstable-internals` job.
 
 [[example]]
 name = "dump_bc"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "probe_trigger"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "triage_bc"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 [[example]]
 name = "sweepbench"
-required-features = ["unstable-internals"]
+required-features = ["_unstable-internals"]
 
 # The YARA engine lives behind the `yara` feature, so the targets that drive it
 # have to be gated too. Auto-discovered targets are built by every feature pass,
@@ -389,7 +405,7 @@ name = "exav_wasm_cli"
 required-features = ["wasi-bin"]
 
 # docs.rs builds with every feature on, so the parts gated behind a feature
-# (in particular exav-core's `unstable-internals`) appear on the rendered page
+# (in particular exav-core's `_unstable-internals`) appear on the rendered page
 # instead of silently missing from it.
 [package.metadata.docs.rs]
 all-features = true

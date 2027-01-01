@@ -4,11 +4,7 @@ import init, { convertTable } from "../../wasm/exav_viewer_table.js";
 import { serve } from "../core/worker-host.js";
 import type { TableRequest } from "./table-engine.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<TableRequest, ArrayBuffer>(async ({ bytes, maxCells, maxMemory }) => {
-  ready ??= init();
-  await ready;
+serve<TableRequest, ArrayBuffer>(init, async ({ bytes, maxCells, maxMemory }) => {
   const xlsx = convertTable(new Uint8Array(bytes), maxCells, maxMemory);
   return { value: xlsx.buffer as ArrayBuffer, transfer: [xlsx.buffer as ArrayBuffer] };
 });

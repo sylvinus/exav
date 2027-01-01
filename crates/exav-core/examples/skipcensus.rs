@@ -65,7 +65,7 @@ fn main() {
     // Re-run line by line to show worked examples per cause: a count says how
     // big the gap is, an example says what to implement.
     println!("\nexamples (up to 6 per cause):");
-    let mut seen: std::collections::HashMap<&'static str, Vec<String>> = Default::default();
+    let mut seen: std::collections::HashMap<String, Vec<String>> = Default::default();
     for line in ldb.lines().chain(ndb.lines()) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -78,7 +78,7 @@ fn main() {
             one.add_ndb(line, false);
         }
         if let Some((reason, _)) = one.unsupported_reasons().first() {
-            let e = seen.entry(reason).or_default();
+            let e = seen.entry(reason.to_string()).or_default();
             if e.len() < 6 {
                 // Show the failing SUBSIGNATURE, not the whole line: the line is
                 // mostly hex bodies that loaded fine, and the interesting part

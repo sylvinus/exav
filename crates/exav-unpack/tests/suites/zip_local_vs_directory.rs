@@ -177,6 +177,37 @@ fn a_directory_that_gives_a_deflated_member_no_size() {
 }
 
 #[test]
+fn a_directory_that_gives_a_streamed_member_no_size() {
+    let text = eicar_text();
+    let comp = deflate(&text);
+    let mut data = comp.clone();
+    data.extend_from_slice(b"PK\x07\x08");
+    for v in [crc32(&text), comp.len() as u32, text.len() as u32] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    // The local header's flag says that the sizes follow the data.
+    let streamed = |fields: &Fields, data: &[u8]| {
+        let mut z = zip(fields, fields, data, 0);
+        z[6] = 8;
+        z
+    };
+    for name in ["e.com", "e/"] {
+        let none = Fields {
+            method: 8,
+            comp: 0,
+            usize_: 0,
+            name,
+        };
+        assert_both_paths_find_it(name, &streamed(&none, &data));
+        // With no data there is no second member.
+        for empty in [&b""[..], &[3, 0], b"PK\x07\x08\0\0\0\0\0\0\0\0\0\0\0\0"] {
+            let (buffered, _) = members(&streamed(&none, empty));
+            assert!(buffered.len() <= 1, "{name}: {empty:?}");
+        }
+    }
+}
+
+#[test]
 fn a_directory_that_names_the_member_as_another() {
     // The record's name is not the local header's: `unzip` goes by the header.
     let text = eicar_text();

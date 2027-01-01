@@ -1,17 +1,10 @@
-//! An LHA header may not declare more bytes than the archive holds.
-//!
-//! The reader sizes its buffer from a header length field before reading what
-//! that field describes, so a crafted header reserves gigabytes from an archive
-//! of a few hundred bytes. That allocation is invisible to every layer exav
-//! normally relies on: `Budget` counts what an extractor yields, and the
-//! catch-unwind boundary does not catch an allocation, which aborts rather than
-//! unwinding. The only place to stop it is before the reader is handed the
-//! bytes.
+//! An LHA header's declared lengths are not trusted: no more of a header is
+//! taken than the archive holds, nor kept than the peak buffer limit allows.
 
 use exav_unpack::{Budget, Format, Limits, extract};
 
-/// The 143-byte archive that reserves ~3.2 GB. Its level-3 header states a
-/// total of 0xFFFFFFDF, which cannot be true of a file this size.
+/// A 143-byte archive whose level-3 header states a total of 0xFFFFFFDF, which
+/// cannot be true of a file this size.
 ///
 /// The assertion is that extraction *fails*, not merely that it returns: a
 /// reader that quietly yielded nothing would leave the scan free to call the
@@ -29,75 +22,31 @@ fn a_header_larger_than_the_archive_is_rejected() {
     );
 }
 
-/// The same shape, reached through the fuzzer's other LHA finding: a header
-/// whose arithmetic overflows. It must be refused by the same gate rather than
-/// relying on the decoder to survive it.
+/// What is kept of a header is held in memory, so it is bounded by the peak
+/// buffer limit: past it, the walk ends on a limit, not on damage.
 #[test]
-fn the_overflow_reproducers_do_not_reach_the_decoder_unchecked() {
-    for data in [
-        &include_bytes!("../fixtures/lha_delharc_overflow.lha")[..],
-        &include_bytes!("../fixtures/lha_delharc_overflow_min.lha")[..],
-    ] {
-        let mut budget = Budget::new(Limits::default());
-        // Either the bounds check refuses it or the decoder reports it; what
-        // must never happen is a panic escaping, or a silent empty success.
-        let _ = extract(Format::Lha, &data, &mut budget);
-    }
-}
+fn a_header_past_the_buffer_limit_is_a_limit_stop() {
+    let name = [b'n'; 2000];
+    // Level 2: total size, method, sizes, time, attribute, level, CRC, system,
+    // and one file name header closed by a zero size.
+    let mut data = (26 + name.len() as u16 + 3).to_le_bytes().to_vec();
+    data.extend_from_slice(b"-lh0-");
+    data.extend_from_slice(&[0; 12]);
+    data.extend_from_slice(&[0x20, 2, 0, 0, b'U']);
+    data.extend_from_slice(&(name.len() as u16 + 3).to_le_bytes());
+    data.push(0x01);
+    data.extend_from_slice(&name);
+    data.extend_from_slice(&[0, 0]);
+    data.push(0); // end of archive
 
-/// The gate must only ever turn away the impossible. A header whose declared
-/// size fits the buffer has to reach the decoder, so that a well-formed archive
-/// is never refused by the check meant to catch a hostile one.
-///
-/// Levels 0 and 1 size their header with a single byte and so cannot
-/// over-declare meaningfully; level 2 states a 16-bit total. All three are
-/// built here with a total that fits, and none may be rejected by the gate.
-#[test]
-fn a_header_that_fits_still_reaches_the_decoder() {
-    for level in [0u8, 1, 2] {
-        let mut data = vec![0u8; 64];
-        data[0] = 32; // level 0/1: header size byte, well inside 64
-        data[1] = 0; // level 2 reads [0..2] as a u16 total = 32
-        data[2..7].copy_from_slice(b"-lh0-");
-        data[20] = level;
-        let mut budget = Budget::new(Limits::default());
-        if let Err(e) = extract(Format::Lha, &data, &mut budget) {
-            assert!(
-                !e.reason.contains("no archive carries"),
-                "level {level}: the gate refused a header that fits: {}",
-                e.reason
-            );
-        }
-    }
-}
+    let entries = extract(Format::Lha, &data, &mut Budget::new(Limits::default())).unwrap();
+    assert_eq!(entries[0].name.len(), name.len());
 
-/// A header reaching past the end of the bytes in hand must NOT be refused on
-/// that ground alone.
-///
-/// This extractor is handed carved and embedded regions as well as whole files,
-/// and there a genuine archive's header can describe more than the slice holds.
-/// Refusing it would convert an archive that real extractors open into an
-/// `Unscannable`, and a member nobody scanned is worth more to an attacker than
-/// a member nobody could allocate, so over-declaring is only grounds for
-/// refusal once the size passes what any archiver would ever write.
-///
-/// A level-3 header declaring 1 MiB inside a 64-byte slice is the shape that
-/// must survive: far beyond the slice, nowhere near implausible.
-#[test]
-fn an_embedded_archive_that_over_declares_is_not_refused() {
-    let mut data = vec![0u8; 64];
-    data[0] = 4; // level 3 word size
-    data[2..7].copy_from_slice(b"-lh0-");
-    data[20] = 3;
-    data[24..28].copy_from_slice(&(1u32 << 20).to_le_bytes()); // 1 MiB total
-    let mut budget = Budget::new(Limits::default());
-    if let Err(e) = extract(Format::Lha, &data, &mut budget) {
-        assert!(
-            !e.reason.contains("no archive carries"),
-            "the gate refused a plausible header merely for exceeding the slice: {}",
-            e.reason
-        );
-    }
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = 1000;
+    let err = extract(Format::Lha, &data, &mut Budget::new(limits))
+        .expect_err("a header larger than the buffer limit must not be kept");
+    assert!(!err.is_corrupt(), "{}", err.reason);
 }
 
 /// A level-0 member of `method` holding `body`, as the format lays it out.
@@ -116,6 +65,28 @@ fn level0_member(method: &[u8; 5], name: &[u8], body: &[u8]) -> Vec<u8> {
     out.extend_from_slice(body);
     out.push(0); // end of archive
     out
+}
+
+/// The bytes of a stored member are those the archive holds, whatever size the
+/// header gives, and an entry that says it is a directory is read when it has
+/// data.
+#[test]
+fn a_stored_member_is_read_whole_whatever_its_header_says() {
+    for (name, size) in [(&b"a.txt"[..], 0u32), (b"a.txt", 3), (b"dir\\", 0)] {
+        let mut data = level0_member(b"-lh0-", name, b"payload");
+        data[11..15].copy_from_slice(&size.to_le_bytes());
+        let end = 2 + usize::from(data[0]);
+        data[1] = data[2..end].iter().fold(0u8, |s, b| s.wrapping_add(*b));
+        let entries = extract(Format::Lha, &data, &mut Budget::new(Limits::default())).unwrap();
+        assert_eq!(entries.len(), 1, "{size}: {entries:?}");
+        assert_eq!(entries[0].data, b"payload", "{size}: {entries:?}");
+    }
+    let data = level0_member(b"-lhd-", b"dir\\", b"payload");
+    let entries = extract(Format::Lha, &data, &mut Budget::new(Limits::default())).unwrap();
+    assert!(entries[0].unsupported.is_some(), "{entries:?}");
+    let data = level0_member(b"-lhd-", b"dir\\", b"");
+    let entries = extract(Format::Lha, &data, &mut Budget::new(Limits::default())).unwrap();
+    assert!(entries.is_empty(), "{entries:?}");
 }
 
 /// A member of a method no decoder reads is reported as a method not decoded,

@@ -38,8 +38,6 @@ Use `checked_add`/`saturating_add` (or widen to `u64`) for
 overflow, rather than relying on wrapping.
 
 ## Notes
-exav contains this via a `catch_unwind` boundary around all archive decoders,
-so it is not a crash for exav users: it is reported as an unscannable member.
 The raw bytes live at `fixtures/lha_delharc_overflow_min.lha`. Filed upstream at
 the `delharc` repository.
 
@@ -68,22 +66,8 @@ Bound `limit` before reserving: reject a declared extended-header/filename
 length that exceeds the bytes actually remaining in the reader (or a sane
 absolute cap), rather than reserving the full declared size up front.
 
-## exav mitigation
-`Budget` cannot see this allocation (delharc makes it internally, before
-yielding any output), and `catch_unwind` does not catch an allocation, which
-aborts rather than unwinding. So the bound has to be applied before the reader
-is handed the bytes.
-
-`header_worth_reading` in `src/formats/lha.rs` refuses a header that both reaches
-past the end of the archive *and* declares a size no archiver writes
-(`MAX_PLAUSIBLE_HEADER`, 16 MiB). Both conditions are required. Over-declaring
-alone is not grounds for refusal: this extractor is handed carved and embedded
-regions, where a genuine archive's header can legitimately describe more than
-the slice holds, and turning one of those into an `Unscannable` would hide a
-member from the scan, worth more to an attacker than the allocation it avoids.
-Requiring the size to be implausible as well keeps the check inside the region
-where delharc cannot succeed either: it would allocate, read short, and fail.
-
-The daemon's `RLIMIT_AS` remains the backstop for anything this misses.
-`lha_delharc_oom.lha` is wired into `tests/suites/lha_header_bounds.rs`, which is
-safe because the gate refuses it before delharc reserves.
+## exav
+exav reads LHA with its own reader (`src/formats/lha_header.rs`), which takes
+no more of a header than the bytes there are, nor than `max_buffer_bytes`.
+`delharc` is only its tests' oracle. The files of both issues stay as
+regression inputs (`tests/suites/lha_header_bounds.rs`).

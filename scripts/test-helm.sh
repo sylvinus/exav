@@ -88,7 +88,8 @@ done
 dist=$(mktemp -d)
 trap 'rm -rf "$dist"' EXIT
 helm package "$chart" --version 0.0.0-ci --app-version 0.0.0-ci -d "$dist" > /dev/null
-if tar tzf "$dist/exav-chart-0.0.0-ci.tgz" | grep -q '/ci/'; then
+# Not `grep -q`: under `pipefail`, tar cut off by it would hide the match.
+if tar tzf "$dist/exav-chart-0.0.0-ci.tgz" | grep '/ci/' > "$dist/ci-files"; then
   echo "the packaged chart must not contain ci/ values files" >&2
   exit 1
 fi

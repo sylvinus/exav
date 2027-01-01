@@ -4,6 +4,9 @@
 
 use super::resolve::{RowKey, Tree};
 use super::sheet::Piece;
+use crate::formats::office::slides::cost::{paragraph_bytes, run_bytes};
+use crate::formats::office::slides::error::Result;
+use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::{
     BodyProps, Bullet, Color, ParaProps, Paragraph, Run, RunKind, RunProps, Spacing, TextBody,
 };
@@ -18,11 +21,13 @@ fn emu(v: f64) -> i64 {
 
 /// The text of shape `n`, or `None` when it has none or hides it. `k` is
 /// the paper inches to each of a scaled drawing, which the margins are in.
-pub fn build(t: &Tree, n: usize, k: f64) -> Option<TextBody> {
+pub fn build(t: &Tree, n: usize, k: f64, budget: &mut Budget) -> Result<Option<TextBody>> {
     if t.num(n, "HideText") == Some(1.0) {
-        return None;
+        return Ok(None);
     }
-    let pieces = t.pieces(n)?;
+    let Some(pieces) = t.pieces(n) else {
+        return Ok(None);
+    };
     let mut paras: Vec<Paragraph> = vec![];
     let (mut cp, mut pp) = (0u32, 0u32);
     let mut cur: Vec<Run> = vec![];
@@ -30,23 +35,29 @@ pub fn build(t: &Tree, n: usize, k: f64) -> Option<TextBody> {
     let mut cur_cp = 0u32;
     let mut buf = String::new();
     let mut text = false;
+    macro_rules! push_run {
+        ($kind:expr) => {
+            let (kind, props) = ($kind, run_props(t, n, cp));
+            budget.alloc(run_bytes(&kind, &props))?;
+            cur.push(Run { kind, props });
+        };
+    }
     macro_rules! push_text {
         () => {
             if !buf.is_empty() {
-                cur.push(Run {
-                    kind: RunKind::Text(std::mem::take(&mut buf)),
-                    props: run_props(t, n, cp),
-                });
+                push_run!(RunKind::Text(std::mem::take(&mut buf)));
                 cur_cp = cp;
             }
         };
     }
     macro_rules! end_para {
         () => {
+            let end = run_props(t, n, cur_cp);
+            budget.alloc(paragraph_bytes(&end))?;
             paras.push(Paragraph {
                 props: para_props(t, n, cur_pp),
                 runs: std::mem::take(&mut cur),
-                end: run_props(t, n, cur_cp),
+                end,
             });
             cur_pp = pp;
             cur_cp = cp;
@@ -87,10 +98,7 @@ pub fn build(t: &Tree, n: usize, k: f64) -> Option<TextBody> {
                         }
                         '\u{2028}' | '\u{b}' => {
                             push_text!();
-                            cur.push(Run {
-                                kind: RunKind::Break,
-                                props: run_props(t, n, cp),
-                            });
+                            push_run!(RunKind::Break);
                         }
                         c if c.is_control() && c != '\t' => {}
                         c => {
@@ -112,10 +120,10 @@ pub fn build(t: &Tree, n: usize, k: f64) -> Option<TextBody> {
         });
     }
     if !text {
-        return None;
+        return Ok(None);
     }
     let side = |name: &str| emu(t.num(n, name).unwrap_or(0.0).max(0.0) * k);
-    Some(TextBody {
+    Ok(Some(TextBody {
         body: BodyProps {
             insets: [
                 side("LeftMargin"),
@@ -132,7 +140,7 @@ pub fn build(t: &Tree, n: usize, k: f64) -> Option<TextBody> {
         },
         paras,
         ..TextBody::default()
-    })
+    }))
 }
 
 /// A Character cell of row `cp`, else of row 0, which is what the rows
@@ -247,11 +255,16 @@ fn para_props(t: &Tree, n: usize, pp: u32) -> ParaProps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::office::slides::limits::{Budget, Limits};
+    use crate::formats::office::slides::error::Error;
+    use crate::formats::office::slides::limits::Limits;
     use crate::formats::office::slides::vsdx::resolve::{Doc, Master, tests::shapes};
     use std::collections::HashMap;
 
     fn body(shape: &str) -> Option<TextBody> {
+        body_within(shape, u64::MAX).unwrap()
+    }
+
+    fn body_within(shape: &str, max_memory: u64) -> Result<Option<TextBody>> {
         let d = Doc {
             faces: vec!["Arial".into(), "Calibri".into()],
             ..Doc::default()
@@ -259,7 +272,26 @@ mod tests {
         let page = shapes(&format!("<S>{shape}</S>"));
         let m: HashMap<u32, Master> = HashMap::new();
         let t = Tree::build(&d, &m, &page, &mut Budget::new(Limits::default())).unwrap();
-        build(&t, t.roots[0], 1.0)
+        let mut budget = Budget::new(Limits::default().with_max_memory(max_memory));
+        build(&t, t.roots[0], 1.0, &mut budget)
+    }
+
+    /// The runs of a text share the name of a font in the file, and each has
+    /// its own in the model.
+    #[test]
+    fn runs_count_with_their_font_in_the_memory() {
+        let shape = |font: usize| {
+            format!(
+                "<Shape ID='1'><Section N='Character'><Row IX='0'><Cell N='Font' V='{}'/></Row></Section><Text>{}</Text></Shape>",
+                "F".repeat(font),
+                "<cp IX='0'/>x".repeat(1000)
+            )
+        };
+        assert!(body_within(&shape(10), 8 << 20).is_ok());
+        assert_eq!(
+            body_within(&shape(100_000), 8 << 20).err(),
+            Some(Error::TooLarge("memory"))
+        );
     }
 
     fn texts(p: &Paragraph) -> Vec<String> {

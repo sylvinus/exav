@@ -18,6 +18,41 @@ pub(crate) use crate::stream::Disk;
 /// How much of the volume one read asks of it at once.
 pub(crate) const STEP: usize = 1 << 20;
 
+/// The most bytes of a path, as Linux's `PATH_MAX`.
+const MAX_PATH: usize = 4096;
+
+/// The path of `name` in the directory whose path is `parent`, empty for the
+/// root. A path is held for each directory still to walk, so one longer than
+/// [`MAX_PATH`] keeps only its end.
+pub(crate) fn join(parent: &str, name: &str) -> String {
+    let path = match parent {
+        "" => name.to_string(),
+        _ => format!("{parent}/{name}"),
+    };
+    let mut cut = path.len().saturating_sub(MAX_PATH);
+    if cut == 0 {
+        return path;
+    }
+    while !path.is_char_boundary(cut) {
+        cut = cut.saturating_add(1);
+    }
+    path[cut..].to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn a_path_past_the_longest_keeps_its_end() {
+    assert_eq!(join("", "a"), "a");
+    assert_eq!(join("a", "b"), "a/b");
+    let mut path = String::new();
+    for _ in 0..100 {
+        path = join(&path, &"\u{e9}".repeat(100));
+    }
+    path = join(&path, "last");
+    assert!(path.len() <= MAX_PATH && path.len() > MAX_PATH - 4);
+    assert!(path.ends_with("\u{e9}/last"));
+}
+
 /// The volume, read at offsets the filesystem's own numbers give.
 pub(crate) struct Vol<'a> {
     pub(crate) disk: &'a mut dyn Disk,

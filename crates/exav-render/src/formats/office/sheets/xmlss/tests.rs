@@ -73,6 +73,34 @@ fn sample() -> String {
     )
 }
 
+/// Each style is applied once over its resolved parent, however long the
+/// line of its parents.
+#[test]
+fn a_parent_style_is_resolved_once() {
+    let mut styles = r#"<Style ss:ID="s0"><Font ss:Bold="1"/></Style>"#.to_string();
+    for i in 1..200 {
+        styles += &format!(
+            r#"<Style ss:ID="s{i}" ss:Parent="s{}"><Font ss:Italic="1"/></Style>"#,
+            i - 1
+        );
+    }
+    // Two that name each other.
+    styles += r#"<Style ss:ID="x" ss:Parent="y"><Font ss:Bold="1"/></Style><Style ss:ID="y" ss:Parent="x"><Font ss:Italic="1"/></Style>"#;
+    let cell =
+        |id: &str| format!(r#"<Cell ss:StyleID="{id}"><Data ss:Type="String">x</Data></Cell>"#);
+    let sheet = format!(
+        "<Worksheet ss:Name=\"S\"><Table><Row>{}{}</Row></Table></Worksheet>",
+        cell("s199"),
+        cell("x")
+    );
+    APPLIED.with(|a| a.set(0));
+    let wb = read_str(&book(&styles, &sheet));
+    assert_eq!(APPLIED.with(|a| a.get()), 202);
+    let s = &wb.sheets[0];
+    assert!(style(&wb, s, 0, 0).font.bold && style(&wb, s, 0, 0).font.italic);
+    assert!(style(&wb, s, 0, 1).font.bold && style(&wb, s, 0, 1).font.italic);
+}
+
 /// Some writers leave the sheet out of a print area or print titles
 /// (`=R1`); XLSX needs it (`'My data'!$1:$1`) and readers refuse the file
 /// without.

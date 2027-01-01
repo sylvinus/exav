@@ -567,6 +567,7 @@ pub(crate) fn walk(
     // installer's sets).
     let here =
         volume(src, h.major).filter(|v| v.data_offset != 0 && v.data_offset < src.len() as u64);
+    let mut taken = crate::stream::Taken::of(src.len() as u64);
     let mut unreadable = 0u64;
     // The file table ends before the files the header counts.
     let mut short = false;
@@ -656,6 +657,7 @@ pub(crate) fn walk(
                 visit,
             )?
         } else {
+            taken.take(r.data_offset, meta.comp_size, budget)?;
             let mut reader = FileReader::new(src, &r, h.old, budget.limits().max_buffer_bytes);
             emit_stream(&meta, &mut reader, budget, visit)?
         };
@@ -999,6 +1001,35 @@ pub(crate) mod tests {
         let (seen, end) = walked(&short, Limits::default());
         end.unwrap();
         assert_eq!(seen, want);
+    }
+
+    /// Records that name the same bytes, which inflate to nothing, are charged
+    /// for each reading of them.
+    #[test]
+    fn records_that_share_their_bytes_are_charged_for_them() {
+        // A chunk of one deflate block that holds nothing.
+        let nothing = [5, 0, 0, 0, 0, 0xff, 0xff].repeat(9000);
+        let run = |n: usize| {
+            let mut files = vec![file("", "a", &nothing)];
+            files.resize_with(n, || file("", "a", b""));
+            let mut cab = build(6, &files);
+            let first = record_at(&cab, 0);
+            let place = cab[first + 10..first + 26].to_vec();
+            for i in 0..n {
+                let at = record_at(&cab, i);
+                put(&mut cab, at, &FILE_COMPRESSED.to_le_bytes());
+                put(&mut cab, at + 10, &(nothing.len() as u64).to_le_bytes());
+                put(&mut cab, at + 18, &place[8..]);
+            }
+            let limits = Limits {
+                max_scanned_bytes: 1 << 20,
+                ..Limits::default()
+            };
+            walked(&cab, limits)
+        };
+        let (seen, end) = run(4);
+        assert!(seen.len() == 4 && end.is_ok());
+        assert!(!run(40).1.expect_err("read 40 times").is_corrupt());
     }
 
     #[test]

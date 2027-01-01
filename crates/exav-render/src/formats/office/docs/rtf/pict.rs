@@ -155,7 +155,7 @@ impl Parser<'_> {
                 i64::from(p.hgoal) * 635 * sy / 100,
             )
         } else if let Some((nx, ny)) = natural {
-            (nx * sx / 100, ny * sy / 100)
+            (nx.saturating_mul(sx) / 100, ny.saturating_mul(sy) / 100)
         } else {
             (
                 i64::from(p.picw.max(1)) * 360,
@@ -171,6 +171,7 @@ impl Parser<'_> {
             r: crop(p.crop[2], gw),
             b: crop(p.crop[3], gh),
         };
+        self.pictures += 1;
         let media = self.doc.add_media(ext, data);
         self.add_item(RunItem::Drawing(Box::new(Drawing {
             anchor: None,

@@ -844,6 +844,8 @@ fn stream_rar4(
         let is_dir = (flags & 0xE0) == 0xE0;
         let win_bits = (((flags & 0xE0) >> 5) as u32) + 16;
         let split = flags & 0x03 != 0;
+        // It starts here: what this volume holds of it can be decoded.
+        let goes_on = flags & 0x03 == 0x02;
         let solid = flags & 0x10 != 0;
         let end = data_off.saturating_add(crate::bytes::to_usize(pack));
         // The keys of an encrypted member, when a password opens it: the
@@ -873,7 +875,7 @@ fn stream_rar4(
         let locked = keys.is_some().then(Locked::default);
         let lz =
             unp_ver == 29 && (0x31..=0x35).contains(&method) && (!encrypted || locked.is_some());
-        if !is_dir && (split || !lz) {
+        if !is_dir && ((split && !goes_on) || !lz) {
             in_step = false;
         }
         let r = if is_dir {
@@ -923,7 +925,7 @@ fn stream_rar4(
             } else {
                 stream_stored_member(src, budget, visit, name, data_off, pack)?
             }
-        } else if split {
+        } else if split && !(lz && goes_on) {
             report(
                 budget,
                 visit,
@@ -933,6 +935,21 @@ fn stream_rar4(
                 "RAR member continues in another volume",
             )?
         } else if lz {
+            if split
+                && let Some(t) = report(
+                    budget,
+                    visit,
+                    name.clone(),
+                    pack,
+                    encrypted,
+                    "RAR member continues in another volume; only the part in this volume \
+                     was scanned",
+                )?
+            {
+                return Ok(Some(t));
+            }
+            // Its header's CRC is then that of the packed bytes held here.
+            let (want, cut) = ((!split).then_some(crc), split || end > len);
             budget.count_entry()?;
             let mut why = RAR_UNDECODED;
             if !solid || dec.is_none() {
@@ -948,7 +965,7 @@ fn stream_rar4(
             let mut raw = crate::source::Reader::range(src, data_off, end);
             let mut packed = rar4_packed(&mut raw, keys.as_ref());
             let started = dec.as_mut().is_some_and(|d| {
-                d.cut_by_archive_end(end > len);
+                d.cut_by_archive_end(cut);
                 d.start_member(unp, solid, &mut *packed).is_ok()
             });
             if !started && dec.as_ref().is_some_and(|d| d.over_limit()) {
@@ -963,7 +980,7 @@ fn stream_rar4(
                         name,
                         pack,
                         unp,
-                        (Some(crc), end > len),
+                        (want, cut),
                         (stale, locked),
                         &mut *packed,
                         RAR_UNDECODED,
@@ -1879,6 +1896,10 @@ fn stream_rar5(
         {
             let is_dir = f.file_flags & 0x01 != 0;
             let split = b.hflags & 0x18 != 0;
+            // Compressed, and it starts here: what this volume holds of it can
+            // be decoded.
+            let decodable =
+                b.hflags & 0x18 == 0x10 && !f.encrypted && rar5_unpack::known_version(f.comp_info);
             let crc = f.has_crc.then_some(f.crc);
             let link = f
                 .redirect
@@ -1894,7 +1915,7 @@ fn stream_rar5(
             let end = data_off.saturating_add(crate::bytes::to_usize(data_size));
             let r = if is_dir {
                 None
-            } else if split && f.method != 0 {
+            } else if split && f.method != 0 && !decodable {
                 in_step = false;
                 report(
                     budget,
@@ -1945,6 +1966,21 @@ fn stream_rar5(
                 in_step = false;
                 report(budget, visit, f.name, data_size, f.encrypted, RAR5_VERSION)?
             } else {
+                if split
+                    && let Some(t) = report(
+                        budget,
+                        visit,
+                        f.name.clone(),
+                        data_size,
+                        f.encrypted,
+                        "RAR member continues in another volume; only the part in this \
+                         volume was scanned",
+                    )?
+                {
+                    return Ok(Some(t));
+                }
+                // Its header's CRC is then that of the packed bytes held here.
+                let (want, cut) = (crc.filter(|_| !split), split || end > len);
                 budget.count_entry()?;
                 let mut why = RAR_UNDECODED;
                 if !f.solid || dec.is_none() {
@@ -1972,7 +2008,7 @@ fn stream_rar5(
                 let packed_len = rar5_packed_len(data_off, end, len, unlock.is_some());
                 match dec.as_mut() {
                     Some(d) => {
-                        d.cut_by_archive_end(end > len);
+                        d.cut_by_archive_end(cut);
                         d.start_member(packed_len, f.solid);
                         let (out, decoded, crc_ok) = stream_lz_member(
                             budget,
@@ -1981,7 +2017,7 @@ fn stream_rar5(
                             f.name,
                             data_size,
                             f.unp_size,
-                            (crc, end > len),
+                            (want, cut),
                             (stale, locked),
                             &mut *packed,
                             RAR_UNDECODED,
@@ -2383,6 +2419,9 @@ mod tests {
                     if after {
                         h[16..20].copy_from_slice(&crc32_ieee(part).to_le_bytes());
                     }
+                    // The header's own CRC, over the bytes after it.
+                    let head_crc = (crc32_ieee(&h[2..]) & 0xffff) as u16;
+                    h[..2].copy_from_slice(&head_crc.to_le_bytes());
                     v.extend(h);
                     v.extend_from_slice(part);
                 }
@@ -2677,6 +2716,72 @@ mod tests {
                     "{label}: the 800 bytes held"
                 );
             }
+        }
+    }
+
+    /// An end block that says another volume follows: a join ending there
+    /// gives its members and is not whole.
+    #[test]
+    fn a_set_whose_last_end_block_names_a_next_volume_is_not_whole() {
+        let payload = payload();
+        for (label, mut arc, end, plain) in [
+            (
+                "rar4",
+                rar4_stored(b"m", &payload),
+                block4(vec![0x7b, 0x01, 0x40, 7, 0]),
+                block4(vec![0x7b, 0x00, 0x40, 7, 0]),
+            ),
+            (
+                "rar5",
+                rar5_stored(b"m", &payload),
+                rar5_header(&[5, 0, 1]),
+                rar5_header(&[5, 0, 0]),
+            ),
+        ] {
+            // The members given, and how the walk ends.
+            let walked = |arc: &[u8]| {
+                let span = RarSpan::new(sources(&[arc.to_vec()], false), 1 << 20).unwrap();
+                let mut members = 0;
+                let end = crate::walk(Format::Rar, &span, &mut budget(), &mut |_, _, _| {
+                    members += 1;
+                    None::<()>
+                });
+                (members, end.err().map(|e| e.reason))
+            };
+            let whole = [&arc[..], &plain].concat();
+            assert_eq!(walked(&whole), (1, None), "{label}");
+            arc.extend(end);
+            let (members, why) = walked(&arc);
+            let why = why.unwrap_or_default();
+            assert!(
+                members == 1 && why.contains("another follows"),
+                "{label}: {why}"
+            );
+        }
+    }
+
+    /// A compressed member that goes on in a volume not given: what this one
+    /// holds of it is decoded, and the member is said not to be whole.
+    #[test]
+    fn what_a_volume_holds_of_a_compressed_member_that_goes_on_is_decoded() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        for path in ["rar_solid/two_windows.rar", "rar4/two_windows.rar"] {
+            let arc = crate::read_fixture(&format!("{root}/{path}")).unwrap();
+            let whole = extract_rar(&arc, &mut budget()).unwrap();
+            // The first member fits in the volume, the second is cut.
+            let volume = &split(&arc, 4000)[0];
+            let got = extract_rar(volume, &mut budget()).unwrap();
+            assert!(
+                got.iter().any(|e| e
+                    .unsupported
+                    .is_some_and(|w| w.contains("continues in another volume"))),
+                "{path}"
+            );
+            let part = got
+                .iter()
+                .find(|e| e.name == whole[1].name && !e.data.is_empty())
+                .unwrap_or_else(|| panic!("{path}: nothing decoded"));
+            assert!(whole[1].data.starts_with(&part.data), "{path}");
         }
     }
 

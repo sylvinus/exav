@@ -3,15 +3,16 @@
 ../files/converted/ and ../files/pdf/.
 
     python3 -I make-office.py [OUT_DIR]      # OUT_DIR holds office/, converted/ and pdf/
+    python3 -I make-office.py --unsign [OUT_DIR]   # only remove the converter's name
 
 Output: CC0-1.0, a public domain dedication by the exav project. The four
 documents (a handbook, a workbook, a deck and a diagram) are written here as
 flat OpenDocument XML, by hand, with their text, their numbers and their
-pictures made up for the demo. LibreOffice (soffice) is then used as a black
-box that only converts those four documents into the other formats; it adds
-nothing of its own to them.
+pictures made up for the demo. An office suite's headless converter (`soffice`)
+is then used as a black box that only converts those four documents into the
+other formats; the name it signs them with is removed afterwards.
 
-Needs: Python 3, Pillow, numpy, and LibreOffice 7.5 or later (soffice).
+Needs: Python 3, Pillow, numpy, and `soffice` 7.5 or later on the PATH.
 
 - handbook: .fodt (flat), .odt, .docx, .doc, .rtf, and a tagged PDF with
   bookmarks and links. Styles, outline numbering, a table of contents, lists,
@@ -33,17 +34,21 @@ import base64
 import io
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(HERE, "..", "files")
+UNSIGN_ONLY = "--unsign" in sys.argv[1:]
+ARGS = [a for a in sys.argv[1:] if a != "--unsign"]
+OUT = os.path.abspath(ARGS[0]) if ARGS else os.path.join(HERE, "..", "files")
 for d in ("office", "converted", "pdf"):
     os.makedirs(os.path.join(OUT, d), exist_ok=True)
 
@@ -769,8 +774,59 @@ def convert(src, filt, outdir, profile):
     )
 
 
+def unsign_member(data):
+    """An XML part of a package without the converter's name."""
+    data = re.sub(rb"<Application>[^<]*</Application>", b"", data)
+    data = re.sub(rb"<meta:generator>[^<]*</meta:generator>", b"", data)
+    data = re.sub(rb"<ext xmlns:loext=.*?</ext>", b"", data, flags=re.S)
+    data = data.replace(b"<extLst></extLst>", b"")
+    # The colour scheme is named after the converter too.
+    return re.sub(rb'(<a:clrScheme name=|<loext:theme-colors loext:name=)"[^"]*"', rb'\1"Office"', data)
+
+
+def unsign(path):
+    """Removes the name the converter signs a document with, in place. The OLE
+    formats (.doc, .xls, .ppt) do not carry it."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith(b"PK"):
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w") as dst:
+            for info in src.infolist():
+                member = src.read(info)
+                dst.writestr(info, unsign_member(member) if info.filename.endswith(".xml") else member)
+        new = out.getvalue()
+    elif data.startswith(b"{\\rtf"):
+        new = re.sub(rb"\{\\\*\\generator [^{}]*\}", b"", data)
+    elif data.startswith(b"%PDF"):
+        # The cross-reference table holds offsets: each string keeps its length,
+        # in the metadata and in the information dictionary alike.
+        def blank(n):
+            return "office converter".ljust(n)[:n]
+
+        new = re.sub(rb"(<pdf:Producer>)([^<]*)(</pdf:Producer>)",
+                     lambda m: m[1] + blank(len(m[2])).encode() + m[3], data)
+        new = re.sub(rb"(/Producer\s*<FEFF)([0-9A-Fa-f]+)(>)",
+                     lambda m: m[1] + blank(len(m[2]) // 4).encode("utf-16-be").hex().upper().encode() + m[3], new)
+    else:
+        return
+    if new != data:
+        with open(path, "wb") as f:
+            f.write(new)
+
+
+def unsign_all():
+    paths = [os.path.join(OUT, folder, f"{base}.{target}") for base, targets in TARGETS.items() for target, folder, _ in targets]
+    for path in paths + [os.path.join(OUT, "pdf", "handbook-tagged.pdf")]:
+        if os.path.exists(path):
+            unsign(path)
+
+
 def main():
-    docs = {"handbook": ("fodt", handbook_fodt()), "workbook": ("fods", workbook_fods()), "deck": ("fodp", deck_fodp()), "diagram": ("fodg", diagram_fodg())}
+    if UNSIGN_ONLY:
+        unsign_all()
+        return
+    docs ={"handbook": ("fodt", handbook_fodt()), "workbook": ("fods", workbook_fods()), "deck": ("fodp", deck_fodp()), "diagram": ("fodg", diagram_fodg())}
     if not shutil.which("soffice"):
         print("soffice is missing: only the flat files are written", file=sys.stderr)
     with tempfile.TemporaryDirectory() as tmp:
@@ -796,6 +852,7 @@ def main():
                 opts = '{"UseTaggedPDF":{"type":"boolean","value":"true"},"ExportBookmarks":{"type":"boolean","value":"true"},"ExportNotes":{"type":"boolean","value":"false"},"SelectPdfVersion":{"type":"long","value":"2"}}'
                 subprocess.run(["soffice", f"-env:UserInstallation=file://{profile}", "--headless", "--norestore", "--convert-to", f"pdf:writer_pdf_Export:{opts}", "--outdir", out_dir, src], check=True, capture_output=True, timeout=300)
                 shutil.copy(os.path.join(out_dir, "handbook.pdf"), os.path.join(OUT, "pdf", "handbook-tagged.pdf"))
+    unsign_all()
 
 
 main()

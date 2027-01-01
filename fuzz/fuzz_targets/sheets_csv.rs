@@ -60,7 +60,7 @@ fn all_text(xlsx: &[u8]) {
 
 fuzz_target!(|data: &[u8]| {
     let limits = sheets_check::limits();
-    if let Ok(c) = convert_csv(data, &limits) {
+    if let Ok(c) = sheets_check::held(&limits, || convert_csv(data, &limits)) {
         sheets_check::xlsx(&c.xlsx, &limits);
         all_text(&c.xlsx);
     }

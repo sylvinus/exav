@@ -1,13 +1,12 @@
 // Messages over the sandboxed frame's port that the other specs do not see.
 // The viewport is worked out only while something follows or reads it: a
-// session that does not use it costs nothing for it (no second copy of the
-// workbook, no layout measured), and the host asks the frame to follow it
+// session that does not use it costs nothing for it, and the host asks the frame to follow it
 // (`watch`) from the first listener to the last (`unwatch`). A request for a
 // picture that is none is answered `invalid`.
 //
 // The host's side of the port is recorded from the page: every message it
 // sends and every message it gets.
-import { expect, test, type Frame, type Page, type Worker } from "@playwright/test";
+import { expect, test, type Page, type Worker } from "@playwright/test";
 
 import { failOnViolations } from "./csp.js";
 import { openSample } from "./samples.js";
@@ -65,9 +64,12 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-/** What the host sent of `types`, with the frame's numbers. */
+/**
+ * What the host sent of `types`, with the frame's numbers. Without what it
+ * says of a PDF's comments, which its panel follows.
+ */
 const sent = (page: Page, ...types: string[]) =>
-  page.evaluate((types) => (window as unknown as Recorded).__sent.filter((m) => types.includes(m.type!)).map((m) => `${m.type}:${m.session}:${m.key}`), types);
+  page.evaluate((types) => (window as unknown as Recorded).__sent.filter((m) => types.includes(m.type!) && m.key !== "comments").map((m) => `${m.type}:${m.session}:${m.key}`), types);
 
 /** The `state` messages for the viewport the frame has sent. */
 const reported = (page: Page) => page.evaluate(() => (window as unknown as Recorded).__got.filter((m) => m.type === "state" && m.key === "viewport").length);
@@ -77,12 +79,6 @@ async function open(page: Page, name: string): Promise<void> {
   await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
   await page.waitForFunction(() => !!(window as unknown as Recorded).exavDemo?.session()?.controllers.get().viewport);
 }
-
-const frameOf = async (page: Page): Promise<Frame> => {
-  const frame = await (await page.locator(".demo-frame iframe.exav-viewer-sandbox").elementHandle())!.contentFrame();
-  if (!frame) throw new Error("no frame");
-  return frame;
-};
 
 /** Follows the viewport as a consumer would; `n` is the listener's number. */
 const follow = (page: Page) =>
@@ -106,7 +102,7 @@ for (const name of FILES) {
   });
 }
 
-test("a spreadsheet opens no second copy of the workbook until its viewport is wanted", async ({ page }) => {
+test("a spreadsheet has one worker, its viewport wanted or not", async ({ page }) => {
   // The workers alive: the detection of the first bytes (host page) and the
   // reading of the ZIP directory (frame) each copy part of the file into a
   // worker of their own, which ends as soon as it has answered.
@@ -121,43 +117,14 @@ test("a spreadsheet opens no second copy of the workbook until its viewport is w
   await page.waitForTimeout(500);
   expect(alive.size).toBe(1);
   await follow(page);
-  await expect.poll(() => alive.size).toBe(2);
-});
-
-test("a Word document measures no page until its viewport is wanted", async ({ page }) => {
-  await open(page, "notes.docx");
-  const frame = await frameOf(page);
-  // The text layers the view is read from.
-  await frame.evaluate(() => {
-    const w = window as unknown as { __reads: number };
-    w.__reads = 0;
-    const original = Element.prototype.getBoundingClientRect;
-    Element.prototype.getBoundingClientRect = function (this: Element) {
-      if ((this as HTMLElement).dataset?.overlay === "text") w.__reads++;
-      return original.call(this);
-    };
-  });
-  const reads = () => frame.evaluate(() => (window as unknown as { __reads: number }).__reads);
-  await zoom(page, 1.5);
-  await frame.evaluate(() => document.querySelector(".exav-viewer-office")!.dispatchEvent(new Event("scroll")));
-  await page.waitForTimeout(500);
-  expect(await reads()).toBe(0);
-  const stop = await follow(page);
-  await expect.poll(reads).toBeGreaterThan(0);
-  await leave(page, stop);
-  await expect.poll(() => sent(page, "unwatch")).toHaveLength(1);
-  const after = await reads();
-  await zoom(page, 1);
-  await frame.evaluate(() => document.querySelector(".exav-viewer-office")!.dispatchEvent(new Event("scroll")));
-  await page.waitForTimeout(500);
-  expect(await reads()).toBe(after);
+  await expect.poll(() => page.evaluate(() => (window as unknown as Recorded).__seen.at(-1) as Viewport)).toMatchObject({ page: 1 });
+  expect(alive.size).toBe(1);
 });
 
 test("the frame follows the viewport from the first listener to the last, and not after", async ({ page }) => {
   await open(page, "quote.xlsx");
   const first = await follow(page);
   await expect.poll(() => sent(page, "watch", "unwatch")).toEqual(["watch:0:viewport"]);
-  // Measured on the second copy, then reported.
   await expect.poll(() => page.evaluate(() => (window as unknown as Recorded).__seen.at(-1) as Viewport)).toMatchObject({ space: "page", page: 1 });
   const second = await follow(page);
   await page.waitForTimeout(300);

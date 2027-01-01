@@ -85,6 +85,45 @@ fn a_header_of_many_properties_over_many_files_is_read_in_linear_time() {
     assert!(looked <= 2 * 100_000, "{looked} bits looked at");
 }
 
+/// A filter or method that is not read makes members unreadable, not
+/// encrypted, in a folder and in the header's own. `ppc_filter.7z`:
+/// `7z a -m0=PPC`, 7-Zip 25.01.
+#[test]
+fn a_codec_that_is_not_read_is_not_said_encrypted() {
+    use exav_unpack::tree::ReasonKind;
+    let read = |blob: &[u8]| {
+        extract(Format::SevenZip, &blob, &mut Budget::new(Limits::default())).unwrap()
+    };
+    let load = |name: &str| {
+        let p = format!("{}/tests/fixtures/7z/{name}", env!("CARGO_MANIFEST_DIR"));
+        exav_unpack::read_fixture(&p).unwrap_or_else(|e| panic!("read {p}: {e}"))
+    };
+    let said = |blob: &[u8]| {
+        let entries = read(blob);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert!(!e.encrypted, "{:?}", e.unsupported);
+        assert_eq!(e.reason_kind, Some(ReasonKind::Unsupported));
+        e.name.clone()
+    };
+    assert_eq!(said(&load("ppc_filter.7z")), "marker.txt");
+
+    // The LZMA coder of the encoded header, given an id no codec has.
+    let mut blob = load("lzma2.7z");
+    let start = 32 + u64::from_le_bytes(blob[12..20].try_into().unwrap()) as usize;
+    let at = start
+        + blob[start..]
+            .windows(3)
+            .position(|w| w == [3, 1, 1])
+            .expect("the header's LZMA coder");
+    blob[at + 2] = 0x7F;
+    let crc = crc32(&blob[start..]);
+    blob[28..32].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32(&blob[12..32]);
+    blob[8..12].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(said(&blob), "header.7z");
+}
+
 /// A coder of a forged folder: method id, inputs, outputs.
 struct Coder(&'static [u8], u8, u8);
 

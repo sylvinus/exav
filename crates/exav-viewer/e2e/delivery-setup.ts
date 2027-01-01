@@ -139,6 +139,10 @@ export default async function setup(): Promise<void> {
   fs.writeFileSync(path.join(OUT, "big.pdf"), bigPdf());
   fs.writeFileSync(path.join(OUT, "big.zip"), bigZip());
   fs.writeFileSync(path.join(OUT, "spaced.zip"), spacedZip());
+  // A member whose name makes an @exav/unpack-wasm built with `_testing-faults`
+  // panic as it extracts it.
+  const text = (s: string) => new TextEncoder().encode(s);
+  fs.writeFileSync(path.join(OUT, "trap.zip"), storedZip([["__exav_panic__", text("boom")], ["fine.txt", text("fine")]]));
   // The external converter of external.spec.ts, served at /e2e/fake-converter.js.
   fs.copyFileSync(path.join(here, "fixtures", "fake-converter.js"), path.join(OUT, "fake-converter.js"));
   // Recorded in real time: kept once made (delete e2e/.out/ to remake it).

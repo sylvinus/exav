@@ -55,6 +55,23 @@ fn an_image_cut_short_is_reported() {
     assert!(end.is_err() || e.iter().any(|x| x.unsupported.is_some()));
 }
 
+/// A root of no size in an image that has files is one that cannot be read.
+#[test]
+fn a_root_directory_of_no_size_is_reported() {
+    let mut img = image("cramfs");
+    // The root inode is at 64, its 24-bit size at its byte 4; then its place
+    // too, so that it looks empty.
+    for also_offset in [false, true] {
+        img[68..71].fill(0);
+        if also_offset {
+            let word = u32::from_le_bytes(img[72..76].try_into().unwrap()) & 0x3F;
+            img[72..76].copy_from_slice(&word.to_le_bytes());
+        }
+        let (e, end) = walked(Format::Cramfs, &img, Limits::default());
+        assert!(e.is_empty() && end.is_err(), "{also_offset}: {e:?}");
+    }
+}
+
 /// A block that does not inflate is a file reported with what came before it.
 #[test]
 fn a_block_that_does_not_inflate_is_a_file_reported_with_what_precedes_it() {

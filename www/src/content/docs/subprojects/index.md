@@ -22,7 +22,7 @@ are useful without ever running a virus scan.
 | Crate | What it is |
 |---|---|
 | [exav-core](/subprojects/exav-core/) | The scanning engine: database parsing, pattern and hash matching, file typing, and the verdict model, to embed in a program |
-| [exav-render](/subprojects/exav-render/) | Memory-safe decoders that turn raster images (camera RAW previews included), DWG and DXF drawings, 3D models, and spreadsheets, presentations and text documents (to XLSX, PPTX and DOCX) into something to draw, behind `@exav/viewer` and exav-imagehash; and the text a reader sees in a document, for a scanner or a search |
+| [exav-render](/subprojects/exav-render/) | Memory-safe decoders that turn raster and DICOM images (camera RAW previews included), PDF pages, DWG and DXF drawings, 3D models, electronic invoices, Word, Excel and PowerPoint files (with exav's Office engine), and older and open office documents (to XLSX, PPTX and DOCX) into something to draw, behind `@exav/viewer` and exav-imagehash; the text a reader sees in a document, for a scanner or a search; and the `exav-render` command, which draws pages and thumbnails into PNG files |
 | [exav-x86](/subprojects/exav-x86/) | A decode-only x86-32 instruction decoder with no dependencies, checked against an independent decoder over real samples |
 | [exav-update](/subprojects/exav-update/) | The signature-fetching library behind `--auto-update` |
 

@@ -183,13 +183,12 @@ the comparison is wanted.
 
 ## Code changes made because of this triage
 
-* `crates/exav-unpack/src/formats/pdf_parse/lex.rs`: `\b` and `\f` in a PDF
-  literal string were read as the letters `b` and `f`; a short octal escape
-  (`\0)`) swallowed the byte after it, including the closing parenthesis.
-  Tests: `backspace_and_form_feed_escapes_are_decoded`,
-  `a_short_octal_escape_does_not_eat_the_next_byte`, and in `crypt.rs`
-  `an_owner_key_with_a_backspace_escape_still_opens_with_the_empty_password`
-  (the dictionary of `97d7221dddca52d1`). Each fails without its fix.
+* The PDF literal string reader of the time: `\b` and `\f` were read as the
+  letters `b` and `f`, and a short octal escape (`\0)`) swallowed the byte after
+  it, including the closing parenthesis. The first also kept the owner key of
+  `97d7221dddca52d1` from opening with the empty password. That reader has since
+  been replaced by the hayro-syntax copy in
+  `crates/exav-unpack/src/hayro/syntax/`.
 * `crates/exav-core/src/pe.rs`, `Carving::feed`: a ZIP local header at the offset
   the previous one says the next entry begins (`zip_next_header`: no data
   descriptor, no encryption, no ZIP64 size) is not an archive candidate; the

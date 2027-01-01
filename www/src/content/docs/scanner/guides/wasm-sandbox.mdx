@@ -69,8 +69,8 @@ wasmtime --dir ./sigs::/db --dir ./in::/in exav.wasm /db /in/a.exe /in/b.zip /in
 ```
 
 ```json
-{"file":"/in/a.exe","findings":[{"detail":"PE","label":"type"}],"verdict":"Clean"}
-{"file":"/in/b.zip","findings":[{"detail":"ZIP","label":"type"}],"verdict":{"Infected":{"method":"Pattern","offset":4096,"signature":"Win.Trojan.Agent-1234"}}}
+{"also_partial":[],"file":"/in/a.exe","findings":[{"detail":"PE","label":"type"}],"verdict":"Clean"}
+{"also_partial":[],"file":"/in/b.zip","findings":[{"detail":"ZIP","label":"type"}],"verdict":{"Infected":{"method":"Pattern","offset":4096,"signature":"Win.Trojan.Agent-1234"}}}
 {"error":"No such file or directory (os error 44)","file":"/in/gone"}
 ```
 

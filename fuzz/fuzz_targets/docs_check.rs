@@ -1,13 +1,16 @@
 //! What the docs targets check of a conversion that succeeds.
+use exav_fuzz_support::alloc::bounded;
 use exav_render::docs::{Format, Limits, convert};
 
 #[path = "zip_parts.rs"]
 mod zip_parts;
 
-/// Converts `doc` and checks the DOCX.
+/// Converts `doc` and checks the DOCX, holding at most a small multiple of
+/// the memory limit.
 pub fn run(doc: &[u8], format: Format) {
     let limits = limits();
-    let Ok(c) = convert(doc, format, &limits) else {
+    let max = (64 << 20) + 3 * limits.max_memory as usize;
+    let Ok(c) = bounded(max, || convert(doc, format, &limits)) else {
         return;
     };
     docx(&c.docx, &limits);

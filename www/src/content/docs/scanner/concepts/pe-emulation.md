@@ -107,14 +107,20 @@ which.
   (`LIMITS-EXCEEDED` unless something is found) unless the stub had written
   every page of the sections it was filling, those with no data in the file in
   which it wrote a page: a finished image loses nothing by the stop. What the
-  stub had rebuilt is scanned either way. If nothing came back from a run that
-  no limit cut, the file is `UNSCANNABLE` when its packer was identified. With
+  stub had rebuilt is scanned either way. With
   `--detect packed`, a stub a budget cut before it recovered anything still
   reports its identified packer as `Heuristics.Packed.*`, ahead of the limit.
+* **An unfinished unpacking is not called clean.** A run that no limit cut and
+  that stopped before the program's start is `UNSCANNABLE`, with the cause: an
+  instruction or a Windows function the emulator lacks, an error it could not
+  get past, or a stub that exited first. This holds when part of the program
+  was recovered, and, with nothing recovered, when the packer was identified.
+  A loader that only places programs in memory has finished when it exits.
 
-A run that stopped part-way with a substantial part of the image rebuilt is
-reported as a partial reconstruction: worth scanning, but not named as the
-original program.
+A run that stopped part-way with a substantial part of the image rebuilt hands
+it over as a partial reconstruction: worth scanning, but not named as the
+original program. Every program a stub places in memory it allocates is
+scanned, identical ones once, within the limits any member is under.
 
 ## What it will never unpack
 
@@ -136,13 +142,13 @@ from, and runs the corpus test in `exav-unpack`; the names are the corpus's):
 | | Packers |
 |---|---|
 | **Unpacked**: every sample yields an image at least as large as the packed file | ASPack, Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MEW, MPRESS, Molebox, NSPack, Neolite, PECompact, PEtite, Packman, RLPack, UPX, WinUpack, Yoda-Crypter |
-| **Of those, the program's start reached on every sample** | ASPack, Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
-| **Code equal to the original program's on every sample that has one** | Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
-| **Unpacked, but not on every sample** | JDPack (11/12), Eronana Packer (6/12), TELock (1/12) |
+| **Of those, the program's start reached on every sample** | ASPack, Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MEW, MPRESS, Molebox, NSPack, Neolite, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
+| **Code equal to the original program's on every sample that has one** | Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MEW, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
+| **Unpacked, but not on every sample** | JDPack (11/12), TELock (11/12), Eronana Packer (9/12) |
 | **Payload recovered, image incomplete** | Amber (a .NET packer: the native stub hands the assembly to the runtime, and that assembly comes back, on 11 of 12 samples) |
 | **Nothing recovered**: the stub defended itself | Yoda-Protector |
 
-200 of the 276 samples reach the program's start, 234 come back as a whole
+245 of the 276 samples reach the program's start, 247 come back as a whole
 image. Eight of the fully unpacked packers have a hand-written unpacker in
 ClamAV (ASPack, FSG, MEW, NSPack, PEtite, UPX, WinUpack, Yoda-Crypter); on
 these samples ClamAV 1.4.3 unpacks five of them (ASPack, MEW, UPX, WinUpack,
@@ -156,8 +162,8 @@ dumping everything beats stopping at the first plausible jump. The corpus test
 also holds the packers of the second row to the stricter measure: every sample
 must reach the program's start. And it compares the code: the section that holds
 the original program's entry point, at the same address, the import tables left
-aside. Of the 188 images that reach the start and have an original, 180 hold
-exactly its code; JDPack and Neolite (two each) differ only in their imports;
+aside. Of the 233 images that reach the start and have an original, 223 hold
+exactly its code; JDPack, Neolite and TELock (two each) differ only in their imports;
 ASPack's one sample packed twice comes back as its inner layer, still packed,
 in the corpus test's measure of one level (a scan unpacks that layer too, as a
 member of the first); three WinUpack samples report a start inside a

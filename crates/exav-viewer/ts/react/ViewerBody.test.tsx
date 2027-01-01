@@ -1,10 +1,11 @@
-import { act, useRef } from "react";
+import { act, StrictMode, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { writable } from "../core/store.js";
-import type { FormatPlugin, Status, Warning } from "../core/types.js";
+import type { FormatPlugin, CommentsState, SheetsController, Status, Warning } from "../core/types.js";
 import { createViewer } from "../core/viewer.js";
+import { loadLanguage } from "../core/messages.js";
 import { ViewerProvider } from "./context.js";
 import { useFullscreen, usePanel } from "./hooks.js";
 import { ViewerBody } from "./ViewerBody.js";
@@ -34,6 +35,35 @@ const plugin: FormatPlugin = {
 const file = (id: string) => ({ id, name: `${id}.fake`, source: { bytes: new Uint8Array([1]) } });
 
 afterEach(() => vi.restoreAllMocks());
+
+it("a language in a file of its own is loaded for the locale, and lays the UI out its way", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const show = (locale?: string) =>
+    act(async () => {
+      root.render(
+        <ViewerProvider plugins={[plugin]} {...(locale && { locale })}>
+          <ViewerBody file={{ id: "z", name: "z.fake", source: null }} />
+        </ViewerProvider>,
+      );
+      if (locale) await loadLanguage(locale);
+    });
+  const body = () => host.querySelector(".exav-viewer-body")!;
+  await show("ar-YE");
+  const { default: arabic } = await import("../core/locales/ar.js");
+  expect(body().textContent).toBe((arabic as Record<string, string>).unavailable_offline);
+  expect(body().getAttribute("dir")).toBe("rtl");
+  // The document scrolls and is drawn from its left whatever the language.
+  expect(host.querySelector(".exav-viewer-surface")!.getAttribute("dir")).toBe("ltr");
+  await show("fr");
+  expect(body().getAttribute("dir")).toBe("ltr");
+  // Without a locale, the page's.
+  await show();
+  expect(body().hasAttribute("dir")).toBe(false);
+  await act(async () => root.unmount());
+  host.remove();
+});
 
 // An arrow with an expression body returns what it computes; returned from an
 // effect, React took it for the cleanup and threw when the next status came.
@@ -92,6 +122,57 @@ it("onPages follows the member of an archive that is open, and goes back to none
   host.remove();
 });
 
+it("the focus follows the member of an archive a person opens, and comes back to its button", async () => {
+  const member = (index: number) => ({ index, name: `${index}.pdf`, uncompressedSize: 1, encrypted: false });
+  const nested = { controllers: writable({}), status: writable({ phase: "ready" as const }), format: "pdf" };
+  const archive = writable({ members: [member(0), member(1)], opening: null as number | null, refused: null, opened: null as unknown });
+  const shows = (index: number) => archive.set({ ...archive.get(), opening: null, opened: { member: member(index), file: file("m"), session: nested } });
+  const zip: FormatPlugin = {
+    ...plugin,
+    load: async () => ({
+      mount(_, c) {
+        c.status({ phase: "ready" });
+        const open = async (index: number) => archive.set({ ...archive.get(), opening: index });
+        return { controllers: { archive: { ...archive, open, back: () => archive.set({ ...archive.get(), opened: null }) } as never }, destroy: () => {} };
+      },
+    }),
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <StrictMode>
+        <ViewerProvider plugins={[zip]}>
+          <ViewerBody file={file("z")} />
+        </ViewerProvider>
+      </StrictMode>,
+    ),
+  );
+  const members = () => [...host.querySelectorAll<HTMLButtonElement>(".exav-viewer-member")];
+  const back = () => host.querySelector<HTMLButtonElement>(".exav-viewer-archive-back button")!;
+  members()[1]!.focus();
+  await act(async () => members()[1]!.click());
+  // A browser takes the focus off a button that is disabled.
+  expect(members().map((b) => b.disabled)).toEqual([true, false]);
+  await act(async () => shows(1));
+  expect(document.activeElement).toBe(back());
+  await act(async () => back().click());
+  expect(document.activeElement).toBe(members()[1]);
+  // Opened and closed by the host: the focus stays where the person has it.
+  const field = document.createElement("input");
+  document.body.append(field);
+  field.focus();
+  await act(async () => shows(0));
+  expect(back()).not.toBeNull();
+  await act(async () => archive.set({ ...archive.get(), opened: null }));
+  expect(members()).toHaveLength(2);
+  expect(document.activeElement).toBe(field);
+  await act(async () => root.unmount());
+  field.remove();
+  host.remove();
+});
+
 it("a plugin's own label and error message replace the stock ones", async () => {
   const saying = (id: string, ...statuses: Status[]): FormatPlugin => ({
     ...plugin,
@@ -129,6 +210,8 @@ it("a plugin's own label and error message replace the stock ones", async () => 
   expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("40");
   expect(await said(saying("q", { phase: "converting", step: "start" }), "q")).toBe("Starting the viewer…");
   expect(host.querySelector('[role="progressbar"]')).toBeNull();
+  // A STEP is read as a model.
+  expect(await said({ ...saying("r", { phase: "loading", step: "read" }), id: "step" }, "r")).toBe("Loading the model…");
   await act(async () => root.unmount());
   host.remove();
 });
@@ -594,9 +677,9 @@ it("the outline rail shows from two entries, not for one", async () => {
   host.remove();
 });
 
-it("a workbook's sheets are tabs below it, from two sheets, the current one selected", async () => {
+it("a workbook's sheets are tabs below it, from two sheets, the current one selected, and its cell is above", async () => {
   const selected: number[] = [];
-  const state = writable({ items: [{ index: 0, name: "Quote" }], current: 0 });
+  const state = writable<ReturnType<SheetsController["get"]>>({ items: [{ index: 0, name: "Quote" }], current: 0 });
   const sheets = { ...state, select: async (i: number) => void selected.push(i) };
   const book: FormatPlugin = {
     ...plugin,
@@ -610,14 +693,24 @@ it("a workbook's sheets are tabs below it, from two sheets, the current one sele
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
-  await act(async () =>
+  await act(async () => {
     root.render(
       <ViewerProvider plugins={[book]} locale="de">
         <ViewerBody file={file("book")} />
       </ViewerProvider>,
-    ),
-  );
+    );
+    await loadLanguage("de");
+  });
   expect(host.querySelector(".exav-viewer-sheet-tabs")).toBeNull();
+  const bar = () => host.querySelector(".exav-viewer-cell-bar");
+  // There from the start, so that the sheet does not move.
+  expect(bar()!.textContent).toBe("");
+  const hold = (cell: object) => act(async () => state.set({ ...state.get(), selected: { range: "B2", text: "a\nb\u202ec", copies: true, ...cell } }));
+  await hold({});
+  expect(bar()!.getAttribute("aria-label")).toBe("Ausgewählte Zelle");
+  expect([...bar()!.children].map((c) => c.textContent)).toEqual(["B2", "a\nb\u{fffd}c"]);
+  await hold({ formula: "SUM(A1:A2)", copies: false });
+  expect([...bar()!.children].map((c) => c.textContent)).toEqual(["B2", "=SUM(A1:A2)", "Zu viele Zellen, um sie auf einmal zu kopieren"]);
   await act(async () => state.set({ items: [{ index: 0, name: "Quote" }, { index: 1, name: "Notes" }], current: 0 }));
   const tabs = [...host.querySelectorAll<HTMLButtonElement>(".exav-viewer-sheet-tab")];
   expect(tabs.map((t) => [t.textContent, t.getAttribute("aria-selected")])).toEqual([
@@ -625,10 +718,48 @@ it("a workbook's sheets are tabs below it, from two sheets, the current one sele
     ["Notes", "false"],
   ]);
   expect(host.querySelector(".exav-viewer-sheet-tabs")!.getAttribute("aria-label")).toBe("Tabellenblätter");
+  await act(async () => state.set({ items: [{ index: 0, name: "Quote" }, { index: 1, name: "Notes", hidden: true, color: "#ff0000" }], current: 0 }));
+  expect(tabs[1]!.textContent).toBe("Notes (ausgeblendet)");
+  expect(tabs[1]!.style.boxShadow).toContain("#ff0000");
+  expect(tabs[0]!.style.boxShadow).toBe("");
   // Below the surface, in the stage's flow: not over the sheet.
   expect(host.querySelector(".exav-viewer-stage > .exav-viewer-sheet-tabs")).not.toBeNull();
   await act(async () => tabs[1]!.click());
   expect(selected).toEqual([1]);
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+it("keeps a password being typed when the host renders again with an inline translate", async () => {
+  const locked: FormatPlugin = {
+    ...plugin,
+    load: async () => ({
+      mount(_host, c) {
+        c.status({ phase: "password", reply: () => {} });
+        return { controllers: {}, destroy: () => {} };
+      },
+    }),
+  };
+  const plugins = [locked];
+  const shown = file("a");
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const render = (open: string) =>
+    act(async () =>
+      root.render(
+        <ViewerProvider plugins={plugins} translate={(key) => (key === "password_open" ? open : key)}>
+          <ViewerBody file={shown} />
+        </ViewerProvider>,
+      ),
+    );
+  await render("Open");
+  const input = host.querySelector<HTMLInputElement>("input[type=password]")!;
+  input.value = "lant";
+  await render("Ouvrir");
+  expect(host.querySelector("input[type=password]")).toBe(input);
+  expect(input.value).toBe("lant");
+  expect(host.querySelector(".exav-viewer-password button")!.textContent).toBe("Ouvrir");
   await act(async () => root.unmount());
   host.remove();
 });
@@ -670,6 +801,121 @@ it("children are drawn in the stage, and a function of them gets the session's s
   expect(host.querySelector(".exav-viewer-stage #mine")).not.toBeNull();
   expect(host.querySelector(".exav-viewer-stage #plain")).not.toBeNull();
   expect(seen.at(-1)).toEqual({ phase: "ready", total: 3, session: true });
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+it("comments the document says it has are listed by a button of their own, and followed only then", async () => {
+  const state = writable<CommentsState>({ items: [], open: null, reading: false, capped: false });
+  let following = 0;
+  const comments = {
+    get: state.get,
+    subscribe(on: (s: CommentsState) => void) {
+      following++;
+      const stop = state.subscribe(on);
+      return () => {
+        following--;
+        stop();
+      };
+    },
+    open() {},
+    read() {},
+  };
+  const outline = { ...writable([1, 2].map((page) => ({ title: `S${page}`, page, depth: 0, offset: null }))), goTo() {} };
+  const mounted = async (known: boolean) => {
+    const controllers = { outline, comments: known ? { ...comments, known: true as const } : comments };
+    const commented: FormatPlugin = {
+      ...plugin,
+      load: async () => ({
+        mount(_host, c) {
+          c.controllers(controllers);
+          c.status({ phase: "ready" });
+          return { controllers, destroy: () => {} };
+        },
+      }),
+    };
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () =>
+      root.render(
+        <ViewerProvider plugins={[commented]}>
+          <ViewerBody file={file("n")} />
+        </ViewerProvider>,
+      ),
+    );
+    const end = async () => {
+      await act(async () => root.unmount());
+      host.remove();
+    };
+    return { host, end };
+  };
+  const button = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('.exav-viewer-tools button[aria-label="Show comments"]');
+  state.set({ items: [{ id: "1.0", page: 1, type: "Comment", author: "Ada", date: "", text: "why", resolved: true, area: null, replies: [] }], open: null, reading: false, capped: false });
+
+  // A PDF's are in the panel, without a button.
+  const pdf = await mounted(false);
+  expect(button(pdf.host)).toBeNull();
+  expect(pdf.host.querySelector(".exav-viewer-comments")).not.toBeNull();
+  await pdf.end();
+
+  const { host, end } = await mounted(true);
+  expect(button(host)!.getAttribute("aria-pressed")).toBe("false");
+  expect(host.querySelector(".exav-viewer-comments")).toBeNull();
+  expect(following).toBe(0);
+  // Also with the panel folded.
+  await act(async () => host.querySelector<HTMLButtonElement>(".exav-viewer-tools button[aria-expanded]")!.click());
+  expect(host.querySelector(".exav-viewer-rail")).toBeNull();
+  await act(async () => button(host)!.click());
+  expect(button(host)!.getAttribute("aria-pressed")).toBe("true");
+  const entry = host.querySelector<HTMLElement>(".exav-viewer-comments .exav-viewer-comment-entry")!;
+  expect(host.querySelector(".exav-viewer-comments-title")!.textContent).toBe("Comments");
+  expect(entry.textContent).toBe("Ada why Resolved");
+  expect(entry.dataset.resolved).toBe("true");
+  expect(following).toBeGreaterThan(0);
+  await act(async () => button(host)!.click());
+  expect(host.querySelector(".exav-viewer-rail")).toBeNull();
+  expect(following).toBe(0);
+  await end();
+});
+
+it("a list of comments that waits to be asked for has a button, and says when there are none", async () => {
+  const state = writable<CommentsState>({ items: [], open: null, reading: false, capped: false, ask: true });
+  let asked = 0;
+  const comments = { ...state, open() {}, read: () => void asked++ };
+  const outline = { ...writable([1, 2].map((page) => ({ title: `S${page}`, page, depth: 0, offset: null }))), goTo() {} };
+  const commented: FormatPlugin = {
+    ...plugin,
+    load: async () => ({
+      mount(_host, c) {
+        c.controllers({ outline, comments });
+        c.status({ phase: "ready" });
+        return { controllers: { outline, comments }, destroy: () => {} };
+      },
+    }),
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <ViewerProvider plugins={[commented]}>
+        <ViewerBody file={file("n")} />
+      </ViewerProvider>,
+    ),
+  );
+  const list = () => host.querySelector(".exav-viewer-comments");
+  const button = list()!.querySelector("button")!;
+  expect(button.textContent).toBe("Show comments");
+  await act(async () => button.click());
+  expect(asked).toBe(1);
+  await act(async () => state.set({ items: [], open: null, reading: true, capped: false, asked: true }));
+  expect(list()?.textContent).toBe("Reading the comments…");
+  await act(async () => state.set({ items: [], open: null, reading: false, capped: false, asked: true }));
+  expect(list()?.textContent).toBe("This document has no comments.");
+  // A file held whole with no comments shows nothing, as before.
+  await act(async () => state.set({ items: [], open: null, reading: false, capped: false }));
+  expect(list()).toBeNull();
   await act(async () => root.unmount());
   host.remove();
 });

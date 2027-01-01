@@ -35,6 +35,11 @@ pub struct Limits {
     /// Links kept by a text extraction, whose label differs from their
     /// target. A further one is left out and the text says it was cut.
     pub max_links: u64,
+    /// Entries of one list the other bounds do not count: the cells of a table
+    /// row, the comments, merges or drawings of a sheet, the drawings of a
+    /// slide. Further ones are left out, and the conversion and the text say
+    /// so. `u64::MAX` is no limit.
+    pub max_items: u64,
 }
 
 impl Default for Limits {
@@ -49,6 +54,7 @@ impl Default for Limits {
             max_slides: 10_000,
             max_shapes: 1_000_000,
             max_links: exav_unpack::DEFAULT_MAX_PAGE_LINKS,
+            max_items: 1 << 20,
         }
     }
 }
@@ -77,9 +83,21 @@ impl Limits {
         self.max_shapes = n;
         self
     }
+
+    /// Defaults with another bound on the entries of one list.
+    pub fn with_max_items(mut self, n: u64) -> Self {
+        self.max_items = n;
+        self
+    }
 }
 
-/// Columns the formatting of empty cells may be checked over, in all.
+/// The sentence for what [`Budget::left_out`] names.
+pub(crate) fn not_read(what: &str) -> String {
+    format!("the document is not read whole: {what} are left out")
+}
+
+/// Columns the formatting of empty cells may be checked over, and cells the
+/// lines of Numbers and Keynote tables may be drawn along, in all.
 const MAX_SWEPT: u64 = 1 << 26;
 
 /// Merges a new merge may be compared with for an overlap, in all.
@@ -96,8 +114,12 @@ pub(crate) struct Budget {
     max_swept: u64,
     compared: u64,
     max_compared: u64,
+    /// The first thing left out for a limit, see [`Budget::cut`].
+    left_out: Option<String>,
     /// The slides to convert, by index; the others are counted only.
     wanted: std::ops::Range<usize>,
+    /// Tried on an encrypted workbook, before the default password.
+    pub(crate) passwords: Vec<String>,
 }
 
 impl Budget {
@@ -112,8 +134,16 @@ impl Budget {
             max_swept: MAX_SWEPT,
             compared: 0,
             max_compared: MAX_COMPARED,
+            left_out: None,
             wanted: 0..usize::MAX,
+            passwords: Vec::new(),
         }
+    }
+
+    /// Opens an encrypted workbook with one of `passwords`.
+    pub fn with_passwords(mut self, passwords: &[String]) -> Self {
+        self.passwords = passwords.to_vec();
+        self
     }
 
     /// Converts only the slides of `range`.
@@ -149,7 +179,7 @@ impl Budget {
         true
     }
 
-    /// Whether `columns` more may be checked, counting them if so.
+    /// Whether `columns` more may be passed over, counting them if so.
     pub fn sweep(&mut self, columns: u64) -> bool {
         let total = self.swept.saturating_add(columns);
         if total > self.max_swept {
@@ -157,6 +187,60 @@ impl Budget {
         }
         self.swept = total;
         true
+    }
+
+    /// Content was left out and the conversion goes on. The first reason is
+    /// kept: it becomes a warning of the conversion and makes the text cut.
+    pub fn cut(&mut self, reason: impl Into<String>) {
+        if self.left_out.is_none() {
+            self.left_out = Some(reason.into());
+        }
+    }
+
+    /// Content nested deeper than `depth`, which a reader follows, was left
+    /// out.
+    pub fn cut_deep(&mut self, what: &str, depth: usize) {
+        if self.left_out.is_none() {
+            self.left_out = Some(format!("{what} nested deeper than {depth}"));
+        }
+    }
+
+    /// Why content was left out, if any was.
+    pub fn left_out(&self) -> Option<&str> {
+        self.left_out.as_deref()
+    }
+
+    /// Whether a list of `have` entries may take one more. `what` names its
+    /// entries, for the reason kept when it may not.
+    pub fn item(&mut self, have: usize, what: &str) -> bool {
+        let max = self.limits.max_items;
+        if (have as u64) < max {
+            return true;
+        }
+        if self.left_out.is_none() {
+            self.left_out = Some(format!("{what} past the first {max}"));
+        }
+        false
+    }
+
+    /// Appends `entry` to `list` and counts its memory, or leaves it out past
+    /// the limit of [`Budget::item`].
+    pub fn push<T>(&mut self, list: &mut Vec<T>, entry: T, what: &str) -> Result<()> {
+        if self.item(list.len(), what) {
+            self.alloc(size_of::<T>() as u64)?;
+            list.push(entry);
+        }
+        Ok(())
+    }
+
+    /// The entries of `all` within the limit of [`Budget::item`].
+    pub fn first<T>(&mut self, mut all: impl Iterator<Item = T>, what: &str) -> Vec<T> {
+        let max = usize::try_from(self.limits.max_items).unwrap_or(usize::MAX);
+        let out: Vec<T> = all.by_ref().take(max).collect();
+        if all.next().is_some() {
+            self.item(out.len(), what);
+        }
+        out
     }
 
     /// `bytes` more held in memory.
@@ -214,6 +298,32 @@ mod tests {
         assert!(b.slide(1).is_ok());
         assert_eq!(b.slide(2), Err(Error::TooLarge("slides")));
         assert!(!b.wants(0) && b.wants(1) && b.wants(2) && !b.wants(3));
+    }
+
+    #[test]
+    fn a_list_past_its_bound_is_cut_and_the_first_reason_is_kept() {
+        let mut b = Budget::new(Limits::default().with_max_items(2));
+        let mut v = vec![];
+        for i in 0..2u32 {
+            b.push(&mut v, i, "notes").unwrap();
+        }
+        assert_eq!(b.first(0..2, "links"), [0, 1]);
+        assert_eq!((b.left_out(), b.used()), (None, 8));
+        b.push(&mut v, 2, "notes").unwrap();
+        assert_eq!(b.first(0..3, "links"), [0, 1]);
+        b.cut_deep("tables", 4);
+        assert_eq!(v, [0, 1]);
+        assert_eq!(b.left_out(), Some("notes past the first 2"));
+        assert_eq!(b.used(), 8);
+
+        let mut b = Budget::new(Limits::default().with_max_items(2));
+        assert_eq!(b.first(0..3, "links"), [0, 1]);
+        assert_eq!(b.left_out(), Some("links past the first 2"));
+
+        let mut b = Budget::new(Limits::default().with_max_items(u64::MAX));
+        assert!(b.item(usize::MAX, "notes") || usize::BITS == 64);
+        assert_eq!(b.first(0..3, "links"), [0, 1, 2]);
+        assert_eq!(b.left_out().is_some(), usize::BITS == 64);
     }
 
     #[test]

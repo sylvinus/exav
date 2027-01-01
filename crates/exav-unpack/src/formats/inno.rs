@@ -560,7 +560,8 @@ enum NoDecoder {
 }
 
 /// The decoder of a chunk's data, `size` bytes at `at`, of which `out` bytes
-/// are read at most, for a scan whose object limit is `max_buffer`.
+/// are read at most, for a scan whose object limit is `max_buffer`. What it
+/// reads of the installer is added to `read`.
 fn decoder<'a>(
     src: &'a dyn ByteSource,
     at: usize,
@@ -568,8 +569,13 @@ fn decoder<'a>(
     m: Method,
     out: u64,
     max_buffer: u64,
+    read: &'a std::cell::Cell<u64>,
 ) -> Result<Box<dyn Read + 'a>, NoDecoder> {
-    let raw = Reader::range(src, at, at.saturating_add(size));
+    let from = |skip: usize| {
+        let raw = Reader::range(src, at.saturating_add(skip), at.saturating_add(size));
+        crate::stream::Counted(raw, read)
+    };
+    let raw = from(0);
     Ok(match m {
         Method::Stored => Box::new(raw),
         Method::Zlib => Box::new(flate2::read::ZlibDecoder::new(raw)),
@@ -583,8 +589,7 @@ fn decoder<'a>(
             if !fits {
                 return Err(NoDecoder::Dictionary);
             }
-            let raw = Reader::range(src, at.saturating_add(5), at.saturating_add(size));
-            super::lzma::member_reader(raw, u64::MAX, props, dict).ok_or_else(unreadable)?
+            super::lzma::member_reader(from(5), u64::MAX, props, dict).ok_or_else(unreadable)?
         }
         Method::Lzma2 => {
             let prop = *src.window(at, 1).first().ok_or(NoDecoder::Unreadable)?;
@@ -601,8 +606,7 @@ fn decoder<'a>(
                 return Err(NoDecoder::Dictionary);
             }
             let lzma2 = lzma_rust2::Lzma2Stream::new(dict);
-            let raw = Reader::range(src, at.saturating_add(1), at.saturating_add(size));
-            Box::new(super::lzma::SansIo::new(raw, lzma2))
+            Box::new(super::lzma::SansIo::new(from(1), lzma2))
         }
     })
 }
@@ -934,6 +938,7 @@ pub(crate) fn walk(
         )
     };
     list.sort_by_key(|e| (chunk_of(e), e.file_offset, e.index));
+    let mut taken = crate::stream::Taken::of(src.len() as u64);
     let mut i = 0;
     while i < list.len() {
         let chunk = chunk_of(&list[i]);
@@ -941,8 +946,11 @@ pub(crate) fn walk(
             .iter()
             .position(|e| chunk_of(e) != chunk)
             .map_or(list.len(), |n| i + n);
-        if let Some(t) = walk_chunk(src, setup1, version, method, &list[i..end], budget, visit)? {
-            return Ok(Some(t));
+        let files = &list[i..end];
+        let taken = &mut taken;
+        let out = walk_chunk(src, setup1, version, method, files, taken, budget, visit)?;
+        if out.is_some() {
+            return Ok(out);
         }
         i = end;
     }
@@ -954,12 +962,14 @@ fn name(e: &Entry) -> String {
 }
 
 /// The files of one chunk, in the order they lie in it.
+#[allow(clippy::too_many_arguments)]
 fn walk_chunk(
     src: &dyn ByteSource,
     setup1: usize,
     version: Version,
     method: Method,
     files: &[Entry],
+    taken: &mut crate::stream::Taken,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
@@ -1018,11 +1028,14 @@ fn walk_chunk(
         .unwrap_or(0);
     let max_buffer = budget.limits().max_buffer_bytes;
     let size = usize::try_from(first.chunk_size).unwrap_or(usize::MAX);
-    let open =
-        || decoder(src, data_at, size, m, out, max_buffer).map(|d| Counted { inner: d, n: 0 });
+    let read = std::cell::Cell::new(0);
+    let open = || {
+        decoder(src, data_at, size, m, out, max_buffer, &read).map(|d| Counted { inner: d, n: 0 })
+    };
     let mut dec = open();
     for e in files {
         budget.count_entry()?;
+        taken.take(data_at as u64, read.take(), budget)?;
         let Some(d) = dec.as_mut().ok().filter(|d| d.n <= e.file_offset) else {
             // A file before the decoder's place (one that shares another's
             // data): the chunk again from its start.
@@ -1051,6 +1064,7 @@ fn walk_chunk(
             return Ok(Some(t));
         }
     }
+    taken.take(data_at as u64, read.take(), budget)?;
     Ok(None)
 }
 
@@ -1431,6 +1445,8 @@ mod tests {
         header_method: Option<u8>,
         /// Data entries the header counts, when not those there are.
         counted: Option<u32>,
+        /// The size every data entry gives, when not its file's.
+        said: Option<u64>,
         /// A second loader table in the stub, outside its resources.
         decoy: bool,
         /// The loader table of revision 2, with 64-bit offsets.
@@ -1452,6 +1468,7 @@ mod tests {
                 lzma_pb: 2,
                 header_method: None,
                 counted: None,
+                said: None,
                 decoy: false,
                 table2: false,
                 chunk_high: 0,
@@ -1523,7 +1540,8 @@ mod tests {
                 let chunk_off = u64::from(chunk_off) | self.chunk_high << 32;
                 e[8..12 + wide].copy_from_slice(&chunk_off.to_le_bytes()[..4 + wide]);
                 e[12 + wide..20 + wide].copy_from_slice(&file_off.to_le_bytes());
-                e[20 + wide..28 + wide].copy_from_slice(&(f.data.len() as u64).to_le_bytes());
+                let said = self.said.unwrap_or(f.data.len() as u64);
+                e[20 + wide..28 + wide].copy_from_slice(&said.to_le_bytes());
                 e[28 + wide..36 + wide].copy_from_slice(&chunk_size.to_le_bytes());
                 let mut flags = f.flags;
                 if f.method != Method::Stored {
@@ -2197,6 +2215,34 @@ mod tests {
         let (seen, end) = walked(&exe, limits);
         assert!(seen.len() < 30, "{}", seen.len());
         assert!(!end.unwrap_err().is_corrupt());
+    }
+
+    /// A chunk read again for each of the files that share a byte of it is
+    /// charged for what is read of it.
+    #[test]
+    fn a_chunk_read_again_for_a_byte_is_charged_for_what_is_read() {
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..70_001)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let run = |repeat: usize| {
+            // Each entry takes the first byte.
+            let mut setup = Setup::new((6, 4, 0, 1)).repeating(repeat);
+            setup.said = Some(1);
+            let exe = setup.build(&[spec(&noise, Method::Zlib)], false);
+            let limits = Limits {
+                max_scanned_bytes: 200_000,
+                ..Limits::default()
+            };
+            walked(&exe, limits)
+        };
+        let (seen, end) = run(4);
+        end.unwrap();
+        assert_eq!(seen.len(), 5);
+        assert!(!run(400).1.unwrap_err().is_corrupt());
     }
 
     /// A chunk whose data reaches back farther than the object limit is read

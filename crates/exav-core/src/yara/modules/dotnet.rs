@@ -19,9 +19,8 @@
 //! Only the fields listed in [`validate_access`] are implemented; any other
 //! `dotnet.*` field is an explicit compile error, so a rule that needs something
 //! missing is rejected and **counted** rather than silently evaluating against
-//! an undefined value. `dotnet.classes` is the notable gap: it needs the
-//! TypeDef/MethodDef/Param tables plus signature decoding, which is a piece of
-//! work in its own right.
+//! an undefined value. `dotnet.classes` and `dotnet.typelib` are in
+//! `dotnet_types.rs`.
 
 use std::rc::Rc;
 
@@ -30,6 +29,9 @@ use exav_pe_emu::pe::{Pe, Reading, RvaMap};
 use super::{Copies, FieldName, ModuleKind};
 use crate::yara::error::{Error, Result};
 use crate::yara::ir::{Fields, Value};
+
+#[path = "dotnet_types.rs"]
+mod types;
 
 /// `BSJB`, the metadata root signature.
 const METADATA_MAGIC: u32 = 0x424A_5342;
@@ -334,8 +336,8 @@ impl<'a> Meta<'a> {
             self.table_at[t] = at;
             at = at.saturating_add((self.rows[t] as usize).saturating_mul(self.row_size(t)));
         }
-        // Past ManifestResource no table gives a value.
-        self.stop = (0..=T_MANIFESTRESOURCE)
+        // Past GenericParam no table gives a value.
+        self.stop = (0..=T_GENERICPARAM)
             .find(|&t| !self.table_parses(t))
             .unwrap_or(MAX_TABLES);
     }
@@ -586,12 +588,17 @@ impl<'a> Meta<'a> {
     }
 
     /// A length-prefixed blob from `#Blob`, minus its prefix; `None` if the
-    /// index, the length or the blob is not in the heap. Empty once the
-    /// copies have used up their room.
-    fn blob(&self, i: u32) -> Option<Vec<u8>> {
+    /// index, the length or the blob is not in the heap.
+    fn raw_blob(&self, i: u32) -> Option<&'a [u8]> {
         let s = self.blobs.get(i as usize..)?;
         let (len, hdr) = compressed_uint(s)?;
-        let blob = s.get(hdr..hdr.checked_add(len as usize)?)?;
+        s.get(hdr..hdr.checked_add(len as usize)?)
+    }
+
+    /// A copy of [`Meta::raw_blob`], empty once the copies have used up their
+    /// room.
+    fn blob(&self, i: u32) -> Option<Vec<u8>> {
+        let blob = self.raw_blob(i)?;
         Some(if self.copies.take(blob.len()) {
             blob.to_vec()
         } else {
@@ -722,6 +729,10 @@ impl<'a> Meta<'a> {
             if let Some(name) = self.string(self.idx(r, 16 + self.blob_w(), self.str_w())) {
                 a.insert("name".into(), Value::Str(name));
             }
+            let culture = self.idx(r, 16 + self.blob_w() + self.str_w(), self.str_w());
+            if let Some(culture) = self.string(culture).filter(|c| !c.is_empty()) {
+                a.insert("culture".into(), Value::Str(culture));
+            }
             a.insert("version".into(), version_struct(r, 4));
             f.insert("assembly".into(), Value::Struct(Rc::new(a)));
         }
@@ -771,9 +782,14 @@ impl<'a> Meta<'a> {
 
         // Every row is a resource. The `offset` is the file offset of its data,
         // after the four bytes of its length, and only a resource held in this
-        // file (`Implementation` 0) and inside the resources directory of the CLI
-        // header has one.
+        // file (`Implementation` 0) whose length is inside the resources
+        // directory of the CLI header has one. It has a `length` when the data
+        // is inside it too.
         let resources_at = self.file_offset(self.resources_rva);
+        // The directory, as far as the file goes.
+        let area = resources_at
+            .and_then(|at| self.data.get(usize::try_from(at).ok()?..))
+            .map_or(&[][..], |d| &d[..d.len().min(self.resources_size as usize)]);
         let mut resources = Vec::new();
         for i in 0..self.value_rows(T_MANIFESTRESOURCE) {
             let Some(r) = self.row(T_MANIFESTRESOURCE, i) else {
@@ -781,11 +797,16 @@ impl<'a> Meta<'a> {
             };
             let mut m = Fields::new();
             let in_this_file = self.idx(r, 8 + self.str_w(), self.implementation()) == 0;
-            let start = u64::from(le_u32(r, 0)) + 4;
+            let at = le_u32(r, 0) as usize;
             if let (Some(base), true) = (resources_at, in_this_file)
-                && start <= u64::from(self.resources_size)
+                && let Some(data) = area.get(at..)
+                && data.len() >= 4
             {
-                m.insert("offset".into(), Value::Int(base + start as i64));
+                m.insert("offset".into(), Value::Int(base + at as i64 + 4));
+                let length = le_u32(data, 0);
+                if length as usize <= data.len() - 4 {
+                    m.insert("length".into(), Value::Int(i64::from(length)));
+                }
             }
             if let Some(name) = self.string(self.idx(r, 8, self.str_w())) {
                 m.insert("name".into(), Value::Str(name));
@@ -798,24 +819,16 @@ impl<'a> Meta<'a> {
         );
         f.insert("resources".into(), Value::Array(Rc::new(resources)));
 
-        // A TypeDef row is a class when its name can be read and is neither
-        // empty nor `<Module>`, the pseudo-type of the global functions and
-        // fields that is row 0 of every assembly.
-        let mut classes = 0;
-        for i in 0..self.value_rows(T_TYPEDEF) {
-            let Some(r) = self.row(T_TYPEDEF, i) else {
-                break;
-            };
-            if let Some(name) = self.string(self.idx(r, 4, self.str_w()))
-                && !name.is_empty()
-                && name != b"<Module>"
-            {
-                classes += 1;
-            }
+        if let Some(typelib) = types::typelib(self) {
+            f.insert("typelib".into(), Value::Str(typelib));
         }
-        f.insert("number_of_classes".into(), Value::Int(classes));
 
-        let _ = self.data;
+        // Last, so that the classes take what room for copies the other
+        // values leave.
+        let classes = types::classes(self);
+        f.insert("number_of_classes".into(), Value::Int(classes.len() as i64));
+        f.insert("classes".into(), Value::Array(Rc::new(classes)));
+
         Value::Struct(Rc::new(f))
     }
 }
@@ -900,6 +913,9 @@ pub(crate) fn validate_access(path: &[FieldName]) -> Result<()> {
             | "number_of_user_strings"
             | "number_of_constants"
             | "number_of_field_offsets"
+            | "number_of_generic_parameters"
+            | "typelib"
+            | "classes"
             | "streams"
             | "guids"
             | "constants"
@@ -921,10 +937,60 @@ pub(crate) fn validate_access(path: &[FieldName]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 const STREAM_FIELDS: &[&str] = &["name", "offset", "size"];
-const ASSEMBLY_FIELDS: &[&str] = &["name", "version"];
+const ASSEMBLY_FIELDS: &[&str] = &["name", "culture", "version"];
 const ASSEMBLY_REF_FIELDS: &[&str] = &["name", "version", "public_key_or_token"];
 const VERSION_FIELDS: &[&str] = &["major", "minor", "build_number", "revision_number"];
-const RESOURCE_FIELDS: &[&str] = &["offset", "name"];
+const RESOURCE_FIELDS: &[&str] = &["offset", "length", "name"];
+const CLASS_FIELDS: &[&str] = &[
+    "fullname",
+    "name",
+    "namespace",
+    "visibility",
+    "type",
+    "abstract",
+    "sealed",
+    "number_of_base_types",
+    "number_of_generic_parameters",
+    "number_of_methods",
+];
+const METHOD_FIELDS: &[&str] = &[
+    "name",
+    "visibility",
+    "abstract",
+    "static",
+    "virtual",
+    "final",
+    "return_type",
+    "number_of_generic_parameters",
+    "number_of_parameters",
+];
+const PARAM_FIELDS: &[&str] = &["name", "type"];
+/// The fields that are strings, or arrays of strings, in any struct of the
+/// module.
+const STRING_FIELDS: &[&str] = &[
+    "module_name",
+    "version",
+    "name",
+    "culture",
+    "typelib",
+    "public_key_or_token",
+    "fullname",
+    "namespace",
+    "visibility",
+    "type",
+    "return_type",
+    "guids",
+    "constants",
+    "user_strings",
+    "modulerefs",
+    "base_types",
+    "generic_parameters",
+];
+
+/// Whether the scalar that the field (or array) `name` gives is a string.
+pub(crate) fn is_string(name: &str) -> bool {
+    STRING_FIELDS.contains(&name)
+}
 
 /// Where a `dotnet.*` field-access chain currently sits, so the compiler can
 /// type each step without knowing the module's shape.
@@ -939,6 +1005,12 @@ pub(crate) enum Node {
     Version,
     ResourcesArray,
     Resource,
+    ClassesArray,
+    Class,
+    MethodsArray,
+    Method,
+    ParamsArray,
+    Param,
     /// An array whose elements are plain scalars (guids, constants, ...).
     ScalarArray,
     Scalar,
@@ -963,6 +1035,13 @@ impl Node {
             Node::AssemblyRef if ASSEMBLY_REF_FIELDS.contains(&name) => Node::Scalar,
             Node::Version if VERSION_FIELDS.contains(&name) => Node::Scalar,
             Node::Resource if RESOURCE_FIELDS.contains(&name) => Node::Scalar,
+            Node::Class if name == "methods" => Node::MethodsArray,
+            Node::Class if matches!(name, "base_types" | "generic_parameters") => Node::ScalarArray,
+            Node::Class if CLASS_FIELDS.contains(&name) => Node::Scalar,
+            Node::Method if name == "parameters" => Node::ParamsArray,
+            Node::Method if name == "generic_parameters" => Node::ScalarArray,
+            Node::Method if METHOD_FIELDS.contains(&name) => Node::Scalar,
+            Node::Param if PARAM_FIELDS.contains(&name) => Node::Scalar,
             _ => return Err(unsupported(name)),
         })
     }
@@ -972,6 +1051,9 @@ impl Node {
             Node::StreamsArray => Node::Stream,
             Node::AssemblyRefsArray => Node::AssemblyRef,
             Node::ResourcesArray => Node::Resource,
+            Node::ClassesArray => Node::Class,
+            Node::MethodsArray => Node::Method,
+            Node::ParamsArray => Node::Param,
             Node::ScalarArray => Node::Scalar,
             _ => return Err(Error::new("dotnet: value is not indexable")),
         })
@@ -982,6 +1064,9 @@ impl Node {
             Node::StreamsArray => (Node::Stream, 1),
             Node::AssemblyRefsArray => (Node::AssemblyRef, 1),
             Node::ResourcesArray => (Node::Resource, 1),
+            Node::ClassesArray => (Node::Class, 1),
+            Node::MethodsArray => (Node::Method, 1),
+            Node::ParamsArray => (Node::Param, 1),
             Node::ScalarArray => (Node::Scalar, 1),
             _ => return None,
         })
@@ -994,6 +1079,7 @@ fn root_field(name: &str) -> Result<Node> {
         "assembly" => Node::AssemblyStruct,
         "assembly_refs" => Node::AssemblyRefsArray,
         "resources" => Node::ResourcesArray,
+        "classes" => Node::ClassesArray,
         "guids" | "constants" | "user_strings" | "modulerefs" | "field_offsets" => {
             Node::ScalarArray
         }
@@ -1008,7 +1094,9 @@ fn root_field(name: &str) -> Result<Node> {
         | "number_of_modulerefs"
         | "number_of_user_strings"
         | "number_of_constants"
-        | "number_of_field_offsets" => Node::Scalar,
+        | "number_of_field_offsets"
+        | "number_of_generic_parameters"
+        | "typelib" => Node::Scalar,
         other => return Err(unsupported(other)),
     })
 }
@@ -1047,17 +1135,10 @@ mod tests {
 
     #[test]
     fn an_unimplemented_field_is_rejected_rather_than_left_undefined() {
-        // `dotnet.classes` needs the TypeDef/MethodDef/Param tables and
-        // signature decoding, and is not implemented. A rule that uses it has to
-        // be rejected — and counted, which is what the caller does with this
-        // error — because evaluating it against an undefined value silently
-        // changes what the rule matches instead of admitting the gap.
-        for n in ["classes", "typelib", "not_a_field"] {
-            assert!(
-                validate_access(&field(n)).is_err(),
-                "{n} is not implemented and must be rejected"
-            );
-        }
+        // A rule that uses an unknown field has to be rejected and counted,
+        // because evaluating it against an undefined value silently changes
+        // what the rule matches.
+        assert!(validate_access(&field("not_a_field")).is_err());
     }
 
     /// A PE32 of one section, a CLI header and metadata with a `ModuleRef`
@@ -1437,6 +1518,74 @@ mod tests {
         // From then on nothing is copied, whatever its size.
         assert_eq!(meta.blob(0), Some(Vec::new()));
         assert_eq!(meta.string(1), Some(Vec::new()));
+    }
+
+    /// A row past the rows that are read, named by another row, marks the scan
+    /// incomplete, though its table gives no value of its own.
+    #[test]
+    fn a_row_named_past_15000_marks_the_scan_incomplete() {
+        for (named, marks) in [(15_000u32, false), (15_001, true)] {
+            let mut tilde =
+                tilde_header((1 << T_TYPEREF) | (1 << T_MEMBERREF) | (1 << T_CUSTOMATTRIBUTE));
+            for rows in [15_001u32, 1, 1] {
+                tilde.extend(rows.to_le_bytes());
+            }
+            tilde.extend(vec![0u8; 15_001 * 6]);
+            // A `MemberRef` whose class is the `TypeRef` named, and an
+            // attribute of the assembly made by it.
+            tilde.extend(((named << 3) | 1).to_le_bytes());
+            tilde.extend([0u8; 4]);
+            // With that many `TypeRef` rows the attribute's parent is wide.
+            tilde.extend(((1u32 << 5) | 14).to_le_bytes());
+            for v in [(1u16 << 3) | 3, 0] {
+                tilde.extend(v.to_le_bytes());
+            }
+            let pe = assembly_with_tilde(&tilde, 4);
+            let want = marks.then(|| reason(ROWS_BOUND)).flatten();
+            assert_eq!(marked(&pe), (want, None), "row {named}");
+        }
+    }
+
+    /// The `GuidAttribute` of the assembly gives `typelib`, and the assembly
+    /// row its culture.
+    #[test]
+    fn typelib_and_culture_are_read() {
+        // One `TypeRef`, one `MemberRef` of it, one attribute of the assembly
+        // made by that member, and the assembly.
+        let mut tilde = tilde_header(
+            (1 << T_TYPEREF) | (1 << T_MEMBERREF) | (1 << T_CUSTOMATTRIBUTE) | (1 << T_ASSEMBLY),
+        );
+        for _ in 0..4 {
+            tilde.extend(1u32.to_le_bytes());
+        }
+        // TypeRef: scope, name, namespace. MemberRef: class, name, signature.
+        for v in [0u16, 1, 0, (1 << 3) | 1, 0, 0] {
+            tilde.extend(v.to_le_bytes());
+        }
+        // CustomAttribute: the assembly (tag 14), the member (tag 3), value.
+        for v in [(1u16 << 5) | 14, (1 << 3) | 3, 1] {
+            tilde.extend(v.to_le_bytes());
+        }
+        // Assembly: hash algorithm, version, flags, key, name, culture.
+        tilde.extend([0u8; 16]);
+        for v in [0u16, 1, 15] {
+            tilde.extend(v.to_le_bytes());
+        }
+        let strings: &[u8] = b"\0GuidAttribute\0fr\0";
+        let blobs: &[u8] = &[0, 6, 1, 0, 3, b'a', b'b', b'c'];
+        let pe = assembly_with_streams(
+            &tilde,
+            4,
+            &[(b"#Strings\0\0\0\0", strings), (b"#Blob\0\0\0", blobs)],
+        );
+        let Value::Struct(root) = build(&pe, &Copies::new(usize::MAX)) else {
+            panic!("no root");
+        };
+        assert!(matches!(root.get("typelib"), Some(Value::Str(s)) if s == b"abc"));
+        let Some(Value::Struct(assembly)) = root.get("assembly") else {
+            panic!("no assembly");
+        };
+        assert!(matches!(assembly.get("culture"), Some(Value::Str(s)) if s == b"fr"));
     }
 
     #[test]

@@ -12,6 +12,8 @@ export interface TableLimits {
   maxMemory: number;
 }
 
+export const tableWorker = (): Worker => new Worker(new URL("./table.worker.js", import.meta.url), { type: "module" });
+
 /**
  * The XLSX of a CSV or TSV, made by `convertTable` of exav_viewer_table.wasm
  * in a worker of its own for this one file, terminated when it is done: a
@@ -21,7 +23,7 @@ export interface TableLimits {
  * `signal` (the session's) stops it at once.
  */
 export async function convertTable(bytes: Uint8Array, limits: TableLimits, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ArrayBuffer> {
-  const host = createWorkerHost<TableRequest, ArrayBuffer>(() => new Worker(new URL("./table.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<TableRequest, ArrayBuffer>(tableWorker);
   const stop = () => host.destroy();
   options.signal?.addEventListener("abort", stop, { once: true });
   try {

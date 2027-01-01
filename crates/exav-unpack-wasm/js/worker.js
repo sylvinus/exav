@@ -12,13 +12,22 @@
 // This file is an RPC shim and nothing else. Every decision about archives is
 // in the wasm module; the only logic here is matching replies to requests.
 
-import init, { Archive } from "../pkg/exav_unpack_wasm.js";
+import init, { Archive, unpack } from "../pkg/exav_unpack_wasm.js";
 
 /** Open archives, by handle. A handle is dead only when the caller closes it. */
 const open = new Map();
 let nextHandle = 1;
 
-const ready = init();
+/** The module, loading. A load that failed is tried again by the next request. */
+let loading = null;
+function ready() {
+  if (!loading) {
+    loading = init();
+    loading.catch(() => (loading = null));
+  }
+  return loading;
+}
+void ready();
 
 /** Run one request, returning whatever should be sent back as `value`. */
 function dispatch(op, args) {
@@ -30,6 +39,8 @@ function dispatch(op, args) {
     // stay synchronous, as it is for an in-memory archive.
     return { handle, format: archive.format() };
   }
+  // The page's `unpack()`, once the page's own module has trapped.
+  if (op === "unpack") return unpack(args.data, args.passwords, args.limits);
 
   const archive = open.get(args.handle);
   if (!archive) {
@@ -58,12 +69,17 @@ function dispatch(op, args) {
 self.onmessage = async (event) => {
   const { id, op, args } = event.data;
   try {
-    await ready;
+    await ready();
     self.postMessage({ id, ok: true, value: dispatch(op, args) });
   } catch (e) {
     // An Error does not survive structured clone with its message intact in
     // every engine, and a caller that gets `{}` back cannot act on it. The
     // message is sent as a string and rebuilt on the other side.
-    self.postMessage({ id, ok: false, error: String((e && e.message) || e) });
+    //
+    // `trapped` (told as `inProcess` in index.js does): the page replaces this
+    // Worker, whose module cannot be trusted any more. Caught here, a trap
+    // never reaches the page's `onerror`.
+    const trapped = e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
+    self.postMessage({ id, ok: false, error: String((e && e.message) || e), trapped });
   }
 };

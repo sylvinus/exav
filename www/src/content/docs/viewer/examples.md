@@ -5,7 +5,7 @@ description: "The files of the @exav/viewer demo: what each is, who made it, whe
 
 <!-- Written by crates/exav-viewer/demo/examples/generate/make-attributions.mjs from examples.json. Do not edit. -->
 
-The [demo](/viewer/demo/) lists 233 example files, one or more for each format the viewer reads. Each is public domain, CC0,
+The [demo](/viewer/demo/) lists 238 example files, one or more for each format the viewer reads. Each is public domain, CC0,
 CC-BY, or an MIT, BSD or Apache test file, and its licence was read at the source page named below.
 Most are made for the demo by scripts of the repository and given to the public domain (CC0-1.0); the others
 are credited here and in the demo's licence notice. A file from a Zenodo or figshare record takes the licence that
@@ -14,6 +14,15 @@ the record states for all of its files. A file is downloaded only when it is ope
 The facts are in [`examples.json`](https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/examples.json)
 and [`NOTICE.md`](https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/NOTICE.md): the page
 that states each licence, the words read there, the SHA-256 of the file, and how it was made or fetched.
+
+## Documents
+
+| File | Format | Size | Author | Source | Licence |
+| --- | --- | ---: | --- | --- | --- |
+| `phantom-ct.dcm` | dicom | 433 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `studio-supplies.xml` | invoice | 4.8 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `workshop-credit-note.xml` | invoice | 3.5 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `fattura-due-documenti.xml` | invoice | 3.9 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
 ## PDF
 
@@ -38,9 +47,9 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 
 | File | Format | Size | Author | Source | Licence |
 | --- | --- | ---: | --- | --- | --- |
-| `handbook.docx` | docx | 25 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `workbook.xlsx` | xlsx | 23 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `deck.pptx` | pptx | 30 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `handbook.docx` | docx | 24 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `workbook.xlsx` | xlsx | 22 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `deck.pptx` | pptx | 29 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `docx4j-getting-started.docx` | docx | 153 KB | Jason Harrop and the docx4j contributors | [github.com](https://github.com/plutext/docx4j/blob/c95b55be6832ff716131ffdbd7006755db92f696/docs/Docx4j_GettingStarted.docx) | [Apache-2.0](https://spdx.org/licenses/Apache-2.0.html) |
 | `docx4j-two-charts.docx` | docx | 41 KB | Jason Harrop and the docx4j contributors | [github.com](https://github.com/plutext/docx4j/blob/c95b55be6832ff716131ffdbd7006755db92f696/docx4j-chart-render/src/test/resources/charts/render/office/p3-two-charts.docx) | [Apache-2.0](https://spdx.org/licenses/Apache-2.0.html) |
 | `gsa-policy-review-template.xlsx` | xlsx | 217 KB | U.S. General Services Administration and the agencies that wrote the documents (Section508.gov) | [github.com](https://github.com/GSA/Assets.Section508.gov/blob/c1d8f46b9cca483e744772229b91bbfcb8665381/assets/files/Policy%20Review%20Template.xlsx) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
@@ -56,12 +65,12 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 | `handbook.doc` | doc | 66 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `handbook.odt` | odt | 41 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `handbook.fodt` | fodt | 76 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `handbook.rtf` | rtf | 94 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `handbook.rtf` | rtf | 93 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `workbook.xls` | xls | 29 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `workbook.ods` | ods | 45 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `workbook.ods` | ods | 44 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `workbook.fods` | fods | 118 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `deck.ppt` | ppt | 480 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `deck.odp` | odp | 71 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `deck.odp` | odp | 70 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `deck.fodp` | fodp | 31 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `diagram.odg` | odg | 26 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `diagram.fodg` | fodg | 14 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
@@ -239,6 +248,7 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 | `arm.glb` | glb | 28 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `table.gltf` | gltf | 7.6 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `house.ifc` | ifc | 65 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `bracket.step` | step | 20 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `bsi-building-architecture-ifc2x3.ifc` | ifc | 90 KB | buildingSMART International Ltd. | [github.com](https://github.com/buildingSMART/Sample-Test-Files) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `bsi-building-architecture-ifc4x3.ifc` | ifc | 139 KB | buildingSMART International Ltd. | [github.com](https://github.com/buildingSMART/Sample-Test-Files) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `bsi-wall-with-opening-and-window-ifc4.ifc` | ifc | 12 KB | Peter Bonsma, RDF Ltd. (file header), distributed by buildingSMART International Ltd. | [github.com](https://github.com/buildingSMART/Sample-Test-Files) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |

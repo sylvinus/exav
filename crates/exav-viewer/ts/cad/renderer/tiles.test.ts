@@ -14,7 +14,7 @@ function row(n: number): Tile[] {
 const NO_MARGIN = 0
 
 describe('decodeTiles', () => {
-  it('reads the layout crates/exav-render/src/formats/dwg/tiles.rs writes', () => {
+  it('reads the layout crates/exav-render-cad/src/formats/dwg/tiles.rs writes', () => {
     const buf = new ArrayBuffer(TILE_BYTES)
     const v = new DataView(buf)
     v.setUint32(0, 7, true)
@@ -162,6 +162,7 @@ describe('visibleRanges', () => {
   it('produces ordered, disjoint ranges', () => {
     const tiles = row(50).filter((_, i) => i % 3 !== 1)
     const r = visibleRanges(tiles, 0, tiles.length, { minX: -1, minY: -1, maxX: 100, maxY: 100 }, 0)
+    expect(r.length).toBeGreaterThan(1)
     let end = -1
     for (const x of r) {
       expect(x.start).toBeGreaterThan(end)

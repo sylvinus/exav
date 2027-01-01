@@ -127,9 +127,12 @@ fn rels_of(z: &mut Zip, part: &str, budget: &mut Budget) -> Result<Vec<Rel>> {
     };
     let n = parse_part(&bytes, budget)?;
     let dir = dir_of(part);
-    Ok(n.nodes()
-        .filter(|r| local(&r.name) == "Relationship" && r.attr("TargetMode") != Some("External"))
-        .take(1 << 16)
+    let rels = n
+        .nodes()
+        .filter(|r| local(&r.name) == "Relationship" && r.attr("TargetMode") != Some("External"));
+    Ok(budget
+        .first(rels, "relationships of a part")
+        .into_iter()
         .filter_map(|r| {
             Some(Rel {
                 id: r.attr("Id")?.to_string(),
@@ -232,18 +235,14 @@ fn read_doc(n: &Node, budget: &mut Budget) -> Result<Doc> {
                 }
             }
             "FaceNames" => {
-                for f in c
-                    .nodes()
-                    .filter(|f| local(&f.name) == "FaceName")
-                    .take(65_536)
-                {
+                for f in c.nodes().filter(|f| local(&f.name) == "FaceName") {
                     d.faces
                         .push(f.attr("NameU").or(f.attr("Name")).unwrap_or("").to_string());
                 }
             }
             "StyleSheets" => {
                 for s in c.nodes().filter(|s| local(&s.name) == "StyleSheet") {
-                    let sheet = sheet::parse(s, &Rels(&empty), &mut count, 0);
+                    let sheet = sheet::parse(s, &Rels(&empty), &mut count, 0, budget);
                     d.styles.insert(sheet.id, sheet);
                 }
             }
@@ -316,7 +315,7 @@ fn read_pages(
         let sheet = pg
             .nodes()
             .find(|c| local(&c.name) == "PageSheet")
-            .map(|s| sheet::parse(s, &Rels(&rels), &mut count, 0))
+            .map(|s| sheet::parse(s, &Rels(&rels), &mut count, 0, budget))
             .unwrap_or_default();
         let rel = pg
             .nodes()
@@ -399,24 +398,26 @@ fn read_shapes(
         .filter(|c| local(&c.name) == "Shapes")
         .flat_map(|s| s.nodes())
         .filter(|s| local(&s.name) == "Shape")
-        .map(|s| sheet::parse(s, &Rels(&rels), &mut count, 0))
+        .map(|s| sheet::parse(s, &Rels(&rels), &mut count, 0, budget))
         .collect();
     budget.alloc(count as u64 * 512)?;
     Ok(shapes)
 }
 
-fn collect_masters(shapes: &[Sheet], ids: &mut Vec<u32>, depth: u32) {
-    if depth > 64 {
-        return;
-    }
+/// The masters of `shapes`, which nest no deeper than `sheet::parse` reads.
+fn collect_masters(shapes: &[Sheet], ids: &mut Vec<u32>, budget: &mut Budget) {
     for s in shapes {
         if let Some(m) = s.master
             && !ids.contains(&m)
-            && ids.len() < 4096
         {
-            ids.push(m);
+            // Each shape is searched among them all.
+            if ids.len() < 4096 {
+                ids.push(m);
+            } else {
+                budget.cut("masters past the first 4096");
+            }
         }
-        collect_masters(&s.shapes, ids, depth + 1);
+        collect_masters(&s.shapes, ids, budget);
     }
 }
 
@@ -430,7 +431,7 @@ fn load_masters(
     p: &mut Presentation,
 ) -> Result<()> {
     let mut want: Vec<u32> = vec![];
-    collect_masters(shapes, &mut want, 0);
+    collect_masters(shapes, &mut want, budget);
     let mut i = 0;
     while i < want.len() {
         let id = want[i];
@@ -442,7 +443,7 @@ fn load_masters(
             continue;
         };
         let shapes = read_shapes(z, part, "MasterContents", budget, p)?;
-        collect_masters(&shapes, &mut want, 0);
+        collect_masters(&shapes, &mut want, budget);
         masters.insert(id, MasterPart { shapes });
     }
     Ok(())
@@ -599,14 +600,14 @@ fn page_shapes(
     let tops = read_shapes(z, part, "PageContents", budget, p)?;
     load_masters(z, master_parts, &tops, masters, budget, p)?;
     let tree = resolve::Tree::build(doc, masters, &tops, budget)?;
-    let layers = convert::layers(&page.sheet);
+    let hidden_layers = convert::hidden_layers(&page.sheet);
     let mut conv = convert::Conv {
         t: &tree,
         p,
         budget,
         zip: z,
         media,
-        layers: &layers,
+        hidden_layers: &hidden_layers,
         slide_names: names,
         failed: None,
     };

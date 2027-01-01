@@ -7,6 +7,7 @@
 //! reached whatever the rest is. A panic is a finding; so is a text past its
 //! cap, more links than the bound, sections that are not in order inside the
 //! text, or a document read that `wants` did not announce.
+use exav_fuzz_support::alloc::bounded;
 use exav_render::text::{visible_text, wants};
 use exav_unpack::Limits;
 use libfuzzer_sys::fuzz_target;
@@ -51,7 +52,9 @@ fuzz_target!(|data: &[u8]| {
     limits.max_extracted_bytes = 16 << 20;
     limits.max_scanned_bytes = 32 << 20;
     let cap = 1 << 20;
-    if let Some(v) = visible_text(name, body, cap, &limits) {
+    // The parts extracted and the scan budget, held together, and some room.
+    let held = 192 << 20;
+    if let Some(v) = bounded(held, || visible_text(name, body, cap, &limits)) {
         assert!(v.text.len() <= cap, "{} bytes", v.text.len());
         assert!(v.links.len() <= 4096);
         assert!(wants(name, &body));

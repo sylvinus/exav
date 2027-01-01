@@ -218,6 +218,12 @@ fn plausible_zip_header(data: &[u8], off: usize) -> bool {
     }
 }
 
+/// The longest first header of a RAR 5 archive whose checksum is compared, the
+/// longest a RAR 4 one can be. A longer one counts as an archive without it,
+/// for the RAR reader to open or report: a file full of markers would otherwise
+/// have up to [`super::RAR5_MAX_HEADER`] bytes read for each.
+const RAR5_CHECKED_HEADER: usize = 1 << 16;
+
 /// Does a RAR archive header begin here, after the marker the match is? Both
 /// formats checksum their main header: RAR 5's is a CRC-32 over the size and
 /// the header, RAR 4's the low half of a CRC-32 over the header after its own
@@ -259,7 +265,9 @@ fn plausible_rar_header(data: &[u8], off: usize) -> bool {
                 return false;
             };
             vint(header, n).is_some_and(|(kind, _)| matches!(kind, 1 | 4))
-                && crc32fast::hash(header) == u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]])
+                && (len > RAR5_CHECKED_HEADER
+                    || crc32fast::hash(header)
+                        == u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]))
         }
         _ => false,
     }
@@ -292,11 +300,103 @@ fn find_archive_from(data: &[u8], from: usize) -> Option<(usize, &'static str)> 
     best
 }
 
-/// Where a self-extractor's archive starts, in an object of `len` bytes whose
-/// first [`crate::DETECT_HEAD`] bytes are `start`: the first archive magic
-/// past the stub's header in that start, else in the bytes after the
-/// executable's image, which `window` reads, else the cabinet in the `CABINET`
-/// resource of a PE. Detection and the reader find it so, and nowhere else.
+/// The most compound file headers opened in search of the one that holds an
+/// archive: a bound on the work a file full of headers asks for.
+#[cfg(feature = "ole")]
+const COMPOUND_TRIES: usize = 4;
+
+/// The bytes of `[base, base + len)` of what `window` reads, as a source.
+#[cfg(feature = "ole")]
+struct Windowed<'a, 'w> {
+    window: &'a exav_pe_emu::pe::Window<'w>,
+    base: usize,
+    len: usize,
+}
+
+#[cfg(feature = "ole")]
+impl crate::source::ByteSource for Windowed<'_, '_> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+        let off = off.min(self.len);
+        (self.window)(self.base + off, len.min(self.len - off))
+    }
+
+    fn identity(&self) -> (usize, usize) {
+        (std::ptr::from_ref(self) as usize, self.len)
+    }
+}
+
+/// The compound file (an MSI, say) one of whose streams starts with the
+/// archive at `at`, as where it starts and ends. The bytes from `at` on are
+/// then not the archive: a stream's sectors need not follow each other. Its
+/// header is looked for before `at` in `start`, which is already read, and at
+/// the end of the executable's image when that is past `start`, the outermost
+/// first.
+#[cfg(feature = "ole")]
+fn compound_around(
+    start: &[u8],
+    window: &exav_pe_emu::pe::Window,
+    len: usize,
+    at: usize,
+) -> Option<(usize, usize)> {
+    use super::cfb::{Compound, SIGNATURE};
+    let before = &start[..at.min(start.len())];
+    let appended = (at > start.len())
+        .then(|| {
+            crate::pe_image_end(window)
+                .or_else(|| crate::elf::image_end(window, len, crate::DETECT_HEAD))
+        })
+        .flatten()
+        .filter(|&end| end >= before.len() && end < at && window(end, 8)[..] == SIGNATURE);
+    memchr::memmem::find_iter(before, &SIGNATURE)
+        .chain(appended)
+        .filter(|&off| {
+            let sector = match window(off.saturating_add(30), 2)[..] {
+                [9, 0] => 512,
+                [12, 0] => 4096,
+                _ => return false,
+            };
+            let distance = at - off;
+            distance >= sector && distance.is_multiple_of(sector)
+        })
+        .take(COMPOUND_TRIES)
+        .find_map(|off| {
+            let src = Windowed {
+                window,
+                base: off,
+                len: len - off,
+            };
+            let doc = Compound::open_source(&src, crate::DETECT_HEAD as u64)?;
+            doc.stream_starts_at(at - off)
+                .then(|| (off, off + doc.extent()))
+        })
+}
+
+#[cfg(not(feature = "ole"))]
+fn compound_around(
+    _start: &[u8],
+    _window: &exav_pe_emu::pe::Window,
+    _len: usize,
+    _at: usize,
+) -> Option<(usize, usize)> {
+    None
+}
+
+/// What holds the archive found at `at`, as `[start, end)`: the compound file
+/// around it ([`compound_around`]), else the bytes from it on.
+fn holder(start: &[u8], window: &exav_pe_emu::pe::Window, len: usize, at: usize) -> (usize, usize) {
+    compound_around(start, window, len, at).unwrap_or((at, len))
+}
+
+/// Where a self-extractor's payload is, as `[start, end)` of an object of
+/// `len` bytes whose first [`crate::DETECT_HEAD`] bytes are `start`: the first
+/// archive magic past the stub's header in that start, else in the bytes after
+/// the executable's image, which `window` reads, else the cabinet in the
+/// `CABINET` resource of a PE; or the compound file that holds it
+/// ([`holder`]). Detection and the reader find it so, and nowhere else.
 ///
 /// A PE with a UPX header is searched after its image only: its sections hold
 /// compressed data, where the short magics turn up by chance, and the file is
@@ -306,13 +406,13 @@ pub(crate) fn payload_at(
     start: &[u8],
     window: &exav_pe_emu::pe::Window,
     len: usize,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let off = if start.starts_with(b"MZ") && crate::is_upx_start(start, len) {
         overlay_in(window, len, 0)?
     } else {
         archive_in(start, window, len)?
     };
-    (off > MIN_SFX_OFFSET).then_some(off)
+    (off > MIN_SFX_OFFSET).then(|| holder(start, window, len, off))
 }
 
 /// The first archive magic in the bytes after the executable's image (the end
@@ -328,9 +428,36 @@ fn overlay_in(window: &exav_pe_emu::pe::Window, len: usize, searched: usize) -> 
 /// magic in the start, else in the bytes after the image, else the cabinet in
 /// the `CABINET` resource, which is where IExpress keeps its payload.
 fn archive_in(start: &[u8], window: &exav_pe_emu::pe::Window, len: usize) -> Option<usize> {
+    // First: what the filesystem holds has archive magics of its own.
+    if let Some(at) = squashfs_after_elf(start, window, len) {
+        return Some(at);
+    }
     match find_embedded_archive(start) {
         Some((off, _)) => Some(off),
         None => overlay_in(window, len, start.len()).or_else(|| cabinet_resource(window)),
+    }
+}
+
+/// Where the SquashFS image starts that an ELF program carries right after its
+/// image, as an AppImage of type 2 does.
+#[cfg_attr(not(feature = "squashfs"), allow(unused_variables))]
+fn squashfs_after_elf(start: &[u8], window: &exav_pe_emu::pe::Window, len: usize) -> Option<usize> {
+    #[cfg(feature = "squashfs")]
+    {
+        if !start.starts_with(b"\x7fELF") {
+            return None;
+        }
+        [
+            crate::elf::image_end(window, len, crate::DETECT_HEAD),
+            crate::elf::sections_end(window, len),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&end| end < len && super::squashfs::is_squashfs(&window(end, 96)))
+    }
+    #[cfg(not(feature = "squashfs"))]
+    {
+        None
     }
 }
 
@@ -374,6 +501,7 @@ pub(crate) fn emit_payload(
     let Some(off) = found.filter(|&off| off > MIN_SFX_OFFSET) else {
         return Ok(None);
     };
+    let (off, end) = holder(&start, &window, len, off);
     crate::stream::stream_stored_ranges(
         src,
         budget,
@@ -381,7 +509,7 @@ pub(crate) fn emit_payload(
         crate::stream::Region::list(vec![(
             "sfx-payload".to_string(),
             off as u64,
-            (len - off) as u64,
+            (end - off) as u64,
         )]),
     )
 }
@@ -412,21 +540,21 @@ pub(crate) fn walk(
 /// The payload `[off, end)` of the self-extractor `src`, where [`payload_at`]
 /// finds it, as detection does.
 fn regions(src: &dyn crate::source::ByteSource) -> Vec<(String, u64, u64)> {
-    match stub_len(src) {
-        Some(off) => vec![(
-            "sfx-payload".to_string(),
-            off as u64,
-            (src.len() - off) as u64,
-        )],
+    match payload(src) {
+        Some((off, end)) => vec![("sfx-payload".to_string(), off as u64, (end - off) as u64)],
         None => Vec::new(),
     }
 }
 
-/// The length of the stub of the self-extractor `src`: where its payload starts.
-pub(crate) fn stub_len(src: &dyn crate::source::ByteSource) -> Option<usize> {
+fn payload(src: &dyn crate::source::ByteSource) -> Option<(usize, usize)> {
     let len = src.len();
     let start = src.window(0, len.min(crate::DETECT_HEAD));
     payload_at(&start, &|o, n| src.window(o, n), len)
+}
+
+/// The length of the stub of the self-extractor `src`: where its payload starts.
+pub(crate) fn stub_len(src: &dyn crate::source::ByteSource) -> Option<usize> {
+    payload(src).map(|(off, _)| off)
 }
 
 #[cfg(test)]
@@ -443,6 +571,77 @@ pub(crate) mod tests {
         out.resize(payload_at, 0);
         out.extend_from_slice(payload);
         out
+    }
+
+    /// A cabinet holding `body`, stored.
+    #[cfg(all(feature = "ole", feature = "cab"))]
+    fn stored_cab(body: &[u8]) -> Vec<u8> {
+        let mut builder = ::cab::CabinetBuilder::new();
+        builder
+            .add_folder(::cab::CompressionType::None)
+            .add_file("a.bin");
+        let mut writer = builder.build(std::io::Cursor::new(Vec::new())).unwrap();
+        while let Some(mut file) = writer.next_file().unwrap() {
+            std::io::Write::write_all(&mut file, body).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// The cabinet of an MSI is read through the MSI: a stream's sectors need
+    /// not follow each other in the file. What lies after the compound file is
+    /// no part of the payload.
+    #[cfg(all(feature = "ole", feature = "cab"))]
+    #[test]
+    fn a_cabinet_in_a_compound_file_is_read_through_it() {
+        use crate::{Budget, Format, Limits, extract};
+        let body: Vec<u8> = (0..8000u32).map(|i| (i % 251) as u8).collect();
+        let cab = stored_cab(&body);
+        let contiguous = crate::formats::cfb::build(&[("c", &cab)]);
+        // Sectors 1 and 2 of the stream change places, and the FAT follows.
+        let mut fragmented = contiguous.clone();
+        let (one, two) = fragmented[1024..2048].split_at_mut(512);
+        one.swap_with_slice(two);
+        let fat = (u32::from_le_bytes(contiguous[76..80].try_into().unwrap()) as usize + 1) * 512;
+        for (entry, next) in [(0, 2u32), (2, 1), (1, 3)] {
+            fragmented[fat + 4 * entry..][..4].copy_from_slice(&next.to_le_bytes());
+        }
+        for compound in [contiguous, fragmented] {
+            let file = mz_stub(&[&compound[..], b"after it"].concat(), 1024);
+            assert_eq!(crate::detect(&file), Some(Format::Sfx));
+            assert_eq!(super::stub_len(&file), Some(1024));
+            let mut budget = Budget::new(Limits::default());
+            let got = extract(Format::Sfx, &file, &mut budget).unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].data, compound);
+            let streams = extract(Format::Ole, &got[0].data, &mut budget).unwrap();
+            let stream = streams.iter().find(|s| s.data == cab).expect("the stream");
+            let files = extract(Format::Cab, &stream.data, &mut budget).unwrap();
+            assert_eq!(files[0].data, body);
+        }
+    }
+
+    /// A compound file appended to an image longer than the start that is
+    /// read is found where the image ends.
+    #[cfg(all(feature = "ole", feature = "cab"))]
+    #[test]
+    fn a_compound_file_after_a_long_image_is_found() {
+        let cab = stored_cab(&[3u8; 5000]);
+        let mut file =
+            crate::pe_resource::tests::pe_with_resource(crate::DETECT_HEAD + 512, 10, 1, b"x");
+        let end = file.len();
+        file.extend(crate::formats::cfb::build(&[("c", &cab)]));
+        assert_eq!(super::stub_len(&file), Some(end));
+    }
+
+    /// An archive appended to a compound file is not one of its streams, and is
+    /// the payload itself.
+    #[cfg(all(feature = "ole", feature = "cab"))]
+    #[test]
+    fn a_cabinet_after_a_compound_file_is_its_own_payload() {
+        let compound = crate::formats::cfb::build(&[("c", &[7u8; 5000])]);
+        let cab = stored_cab(b"appended");
+        let file = mz_stub(&[&compound[..], &cab].concat(), 1024);
+        assert_eq!(super::stub_len(&file), Some(1024 + compound.len()));
     }
 
     /// A ZIP local file header of a stored entry named `name`, as a writer
@@ -903,6 +1102,13 @@ pub(crate) mod tests {
         };
         assert!(plausible_rar_header(&with_size(2 << 20), 0));
         assert!(!plausible_rar_header(&with_size((2 << 20) + 1), 0));
+        // A wrong checksum is seen up to the size that is checked, and a longer
+        // header is an archive for its reader to report.
+        for (size, plausible) in [(1 << 16, false), ((1 << 16) + 1, true)] {
+            let mut h = with_size(size);
+            h[8] ^= 1;
+            assert_eq!(plausible_rar_header(&h, 0), plausible, "{size}");
+        }
     }
 
     /// The payload is found in the executable's start, or in the bytes after
@@ -922,7 +1128,7 @@ pub(crate) mod tests {
             let reader = regions(&cache);
             assert_eq!(held, !reader.is_empty());
             let start = cache.window(0, crate::DETECT_HEAD);
-            payload_at(&start, &|o, n| cache.window(o, n), blob.len())
+            payload_at(&start, &|o, n| cache.window(o, n), blob.len()).map(|(off, _)| off)
         };
         // In the start.
         assert_eq!(found(&mz_stub(zip, 4096)), Some(4096));
@@ -968,5 +1174,23 @@ pub(crate) mod tests {
         for input in [b"".as_slice(), b"M", b"MZ", &[0x60], b"PK\x03\x04"] {
             let _ = extract(Format::Sfx, &input, &mut budget).unwrap();
         }
+    }
+
+    #[cfg(feature = "squashfs")]
+    #[test]
+    fn the_filesystem_of_an_appimage_is_found() {
+        let mut image = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(
+                &include_bytes!("../../tests/fixtures/fs/squashfs_gzip.img.gz")[..],
+            ),
+            &mut image,
+        )
+        .unwrap();
+        let file = [&elf_of_image(4096)[..], &image].concat();
+        assert_eq!(crate::detect(&file), Some(Format::Sfx));
+        let got = extract(Format::Sfx, &file, &mut Budget::new(Limits::default())).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, image);
     }
 }

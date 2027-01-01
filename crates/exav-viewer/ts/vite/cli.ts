@@ -3,15 +3,15 @@
  * `exav-viewer-assets <dir> [--root <project>] [--external-converter
  * <package>] [--frame <frame dir>
  * [--format <format>]... [--frame-origin <origin>] [--media-origin
- * <origin>]... [--connect-origin <origin>]...]`: copies the engines' runtime
- * files and `manifest.json` into `<dir>`, which the host serves as the
- * viewer's `assetBase`, and with `--frame` the sandboxed frame app into
+ * <origin>]... [--connect-origin <origin>]...]`: writes `manifest.json` into
+ * `<dir>`, which the host serves as the viewer's `assetBase`, with the files of
+ * an external converter, and with `--frame` the sandboxed frame app into
  * `<frame dir>`. `--format`: the formats the frame opens, only the
  * files of their engines then being copied (all by default); `--frame-origin`:
  * where it is served from, for Safari; `--media-origin`, `--connect-origin`:
  * what its policy allows besides (see `frameCsp`). `--external-converter`: the
- * name of an installed package that is an external converter, copied beside
- * the assets (and into the frame app). For bundlers other than Vite;
+ * name of an installed package that is an external converter, copied into
+ * `<dir>` (and into the frame app). For bundlers other than Vite;
  * `@exav/viewer/vite` does the same on its own.
  */
 import fs from "node:fs";

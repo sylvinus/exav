@@ -20,6 +20,62 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
 }
 
+/// Checks that `doc` read within `limits` says, as a conversion and as a text,
+/// that `what` was left out, and gives the text.
+fn left_out(doc: &[u8], f: Format, limits: &Limits, what: &str) -> Text {
+    let c = convert(doc, f, limits).unwrap();
+    assert!(c.warnings[0].contains(what), "{:?}", c.warnings);
+    let t = text(doc, f, limits, CAP).unwrap();
+    assert!(t.truncated);
+    assert!(t.cut.as_deref().unwrap().contains(what), "{:?}", t.cut);
+    t
+}
+
+fn rtf_row(cells: usize) -> Vec<u8> {
+    let mut s = String::from(r"{\rtf1\ansi\trowd");
+    for i in 1..=cells {
+        s += &format!(r"\cellx{}", i * 500);
+    }
+    s += r"\pard\intbl";
+    for i in 1..=cells {
+        s += &format!(r" c{i}\cell");
+    }
+    s += r"\row\pard end\par}";
+    s.into_bytes()
+}
+
+#[test]
+fn a_long_rtf_row_keeps_its_cells_or_says_it_does_not() {
+    let row = rtf_row(70);
+    let c = convert(&row, Format::Rtf, &Limits::default()).unwrap();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    let d = part(&c.docx, "word/document.xml");
+    assert_eq!(d.matches(r#"<w:gridCol w:w="500"/>"#).count(), 70, "{d}");
+    let t = extract(&row, Format::Rtf);
+    assert!(!t.truncated && t.cut.is_none());
+    let limits = Limits::default().with_max_items(3);
+    let what = "cells of a table row past the first 3";
+    let t = left_out(&rtf_row(5), Format::Rtf, &limits, what);
+    assert!(t.text.contains("c5"), "{}", t.text);
+}
+
+#[test]
+fn lists_nested_too_deep_are_said() {
+    let nested = |n: usize| {
+        let open = "<text:list><text:list-item>".repeat(n);
+        let close = "</text:list-item></text:list>".repeat(n);
+        format!(
+            r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.text"><office:body><office:text>{open}<text:p>deep</text:p>{close}</office:text></office:body></office:document>"#
+        )
+        .into_bytes()
+    };
+    let t = extract(&nested(3), Format::Fodt);
+    assert!(t.text.contains("deep") && !t.truncated, "{t:?}");
+    let what = "nested deeper than 24";
+    let t = left_out(&nested(60), Format::Fodt, &Limits::default(), what);
+    assert!(!t.text.contains("deep"), "{t:?}");
+}
+
 fn extract(input: &[u8], f: Format) -> Text {
     text(input, f, &Limits::default(), CAP).unwrap_or_else(|e| panic!("{f:?}: {e}"))
 }

@@ -41,6 +41,37 @@ fn buffer(conditions: &[&str]) -> Vec<u8> {
     buf
 }
 
+/// The names a per-format setting takes are the registry's ids.
+#[test]
+fn a_format_name_is_its_registry_id() {
+    use exav_core::unpack::Format;
+    let registry = registry();
+    let mut named = std::collections::BTreeSet::new();
+    for f in registry["formats"].as_array().unwrap() {
+        let id = f["id"].as_str().unwrap();
+        let Some(variant) = f["unpack"]["format"].as_str() else {
+            assert_eq!(Format::from_name(id), None, "{id}");
+            assert_eq!(Format::read_as(id), None, "{id}");
+            continue;
+        };
+        if matches!(variant, "Encrypted" | "Unread") {
+            continue;
+        }
+        let fmt = Format::from_name(id)
+            .or_else(|| Format::read_as(id))
+            .unwrap_or_else(|| panic!("{id} names no format"));
+        assert_eq!(format!("{fmt:?}"), variant, "{id}");
+        if fmt.name() == id {
+            named.insert(variant.to_string());
+        }
+    }
+    for fmt in Format::ALL {
+        if !matches!(fmt, Format::Encrypted | Format::Unread) {
+            assert!(named.contains(&format!("{fmt:?}")), "{fmt:?}");
+        }
+    }
+}
+
 #[test]
 fn the_magic_of_a_format_is_typed_as_that_format() {
     let registry = registry();
@@ -607,6 +638,7 @@ const FIXTURES: &[(&str, &[&str])] = &[
     ("onenote", &["exav-unpack/tests/fixtures/detect/notes.one"]),
     ("xdp", &["exav-unpack/tests/fixtures/detect/tiny.xdp"]),
     ("email", &["exav-unpack/tests/fixtures/detect/tiny.eml"]),
+    ("p7m", &["exav-unpack/tests/fixtures/detect/tiny.p7m"]),
     // The formats exav-render tells in the viewer: the registry's magic is
     // held against a file of each (the demo examples, the camera files).
     (
@@ -660,6 +692,10 @@ const FIXTURES: &[(&str, &[&str])] = &[
         &["exav-render/tests/fixtures/raw/canon-o1.cr3"],
     ),
     ("ifc", &["exav-viewer/demo/examples/files/ifc/house.ifc"]),
+    (
+        "step",
+        &["exav-viewer/demo/examples/files/step/bracket.step"],
+    ),
     (
         "ply",
         &["exav-viewer/demo/examples/files/models/terrain.ply"],

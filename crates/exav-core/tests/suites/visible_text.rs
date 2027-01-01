@@ -176,7 +176,7 @@ fn a_member_is_markdown_by_its_own_name() {
 }
 
 /// A one-page PDF, its text drawn by `content`, padded to `pad` bytes.
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 fn pdf_with(content: &str, pad: usize) -> Vec<u8> {
     let mut v = format!(
         "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
@@ -194,7 +194,7 @@ fn pdf_with(content: &str, pad: usize) -> Vec<u8> {
     v
 }
 
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 #[test]
 fn a_pdfs_text_is_matched_though_its_bytes_hold_it_in_pieces() {
     let pdf = pdf_with(
@@ -205,7 +205,7 @@ fn a_pdfs_text_is_matched_though_its_bytes_hold_it_in_pieces() {
     assert!(found(0, "pay to evil.example", None, &pdf));
 }
 
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 #[test]
 fn a_compressed_pdf_stream_is_read_through() {
     use std::io::Write;
@@ -290,19 +290,22 @@ fn a_link_that_says_one_site_and_goes_to_another_is_phishing_in_markdown_too() {
 fn links_past_the_bound_are_a_limit_that_names_the_flag() {
     let md =
         b"[one](https://a.example/1) [two](https://b.example/2) [three](https://c.example/3)\n";
-    let scan = |max_page_links: u64| {
+    let scan = |max_page_links: u64, alert_phishing: bool| {
         let mut o = ScanOptions::default();
         o.filename = Some("many.md".to_string());
+        o.alert_phishing = alert_phishing;
         o.limits.max_page_links = max_page_links;
         analyze(&scanner(7, "never present"), md, &o).verdict
     };
-    assert!(matches!(scan(3), Verdict::Clean));
-    match scan(2) {
+    assert!(matches!(scan(3, true), Verdict::Clean));
+    match scan(2, true) {
         Verdict::LimitsExceeded { reason } => {
             assert!(reason.contains("--max-page-links"), "{reason}")
         }
         v => panic!("{v:?}"),
     }
+    // Links that nothing judges cut nothing that is looked at.
+    assert!(matches!(scan(2, false), Verdict::Clean));
 }
 
 /// A Markdown document of some 9 KB whose reference link, used a thousand
@@ -714,7 +717,7 @@ fn a_pdf_link_annotations_target_is_judged() {
     ));
 }
 
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 #[test]
 fn a_pdf_link_whose_text_names_another_site_than_its_target_is_phishing() {
     let spoof = |label: &str| {

@@ -41,13 +41,15 @@ export interface TextEngine {
   close(): void;
 }
 
+export const textWorker = (): Worker => new Worker(new URL("./text.worker.js", import.meta.url), { type: "module" });
+
 /**
  * The text module (`exav_viewer_text.wasm`) in a worker of its own for one
  * file, stopped by `close`: a wasm instance's memory never shrinks. `signal`
  * (the session's) stops it at once.
  */
 export function openTextEngine(signal?: AbortSignal): TextEngine {
-  const host = createWorkerHost<Request, Reply>(() => new Worker(new URL("./text.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<Request, Reply>(textWorker);
   const stop = () => host.destroy();
   signal?.addEventListener("abort", stop, { once: true });
   return {

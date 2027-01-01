@@ -13,10 +13,11 @@
 use super::apxl::Pkg;
 use super::text::ps_font;
 use crate::formats::office::common::xml::Node;
+use crate::formats::office::slides::cost::{geometry_bytes, paragraph_bytes, run_bytes};
 use crate::formats::office::slides::error::{Error, Result};
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const PT: f64 = 12700.0;
 
@@ -66,7 +67,7 @@ pub(crate) fn read<'a>(root: &'a Node, pkg: Pkg<'a>, budget: &mut Budget) -> Res
     }
     let mut masters: HashMap<&str, (usize, &Node)> = HashMap::new();
     if let Some(list) = theme.child("master-slides") {
-        for m in list.all("master-slide").take(4096) {
+        for m in budget.first(list.all("master-slide"), "master slides") {
             let id = m.attr("id").unwrap_or("");
             let mi = r.master(m, budget)?;
             masters.entry(id).or_insert((mi, m));
@@ -402,15 +403,24 @@ impl<'a> Reader<'a> {
         out: &mut Vec<Shape>,
         budget: &mut Budget,
     ) -> Result<()> {
-        for n in list.nodes().take(10_000) {
+        let mut filled = HashSet::new();
+        for n in budget.first(list.nodes(), "drawings of a slide") {
             let shape = match n.name.as_str() {
                 "title" | "body" => match slide {
-                    Some(s) => self.placeholder(n, s, master, budget)?,
-                    None => None,
+                    // Each shows all the bullets of the slide: one of each.
+                    Some(s) if filled.insert(n.name.as_str()) => {
+                        budget.shape(0)?;
+                        self.placeholder(n, s, master, budget)?
+                    }
+                    _ => None,
                 },
                 "shape" => {
                     budget.shape(0)?;
-                    self.shape(n)
+                    let shape = self.shape(n);
+                    if let Some(ShapeKind::Sp(sp)) = shape.as_ref().map(|s| &s.kind) {
+                        budget.alloc(geometry_bytes(&sp.geom))?;
+                    }
+                    shape
                 }
                 "line" => {
                     budget.shape(0)?;
@@ -627,7 +637,7 @@ impl<'a> Reader<'a> {
         let protos = master.and_then(|m| m.child("prototype-bullets"));
         let indents = geo("bullet-indentation").map(nums).unwrap_or_default();
         let mut frames: Vec<(&Node, u32, &Node)> = vec![];
-        for b in bullets.all("bullet").take(1 << 16) {
+        for b in bullets.all("bullet") {
             let level = b
                 .attr("level")
                 .and_then(|l| l.trim().parse::<u32>().ok())
@@ -651,7 +661,8 @@ impl<'a> Reader<'a> {
         let mut body = None;
         for &(frame, level, own) in &frames {
             let proto = protos.and_then(|p| {
-                p.all("bullet").find(|p| {
+                // One for each level.
+                p.all("bullet").take(64).find(|p| {
                     p.attr("level").and_then(|l| l.trim().parse::<u32>().ok()) == Some(level)
                 })
             });
@@ -715,6 +726,7 @@ impl<'a> Reader<'a> {
             let chain: Vec<&Node> = [Some(c), defaults].into_iter().flatten().collect();
             let bp = self.para_props(&chain, &marker, level);
             let base = self.run_props(&chain);
+            budget.alloc(paragraph_bytes(&base))?;
             let mut cur = Paragraph {
                 props: bp.clone(),
                 runs: vec![],
@@ -722,25 +734,24 @@ impl<'a> Reader<'a> {
             };
             // Text, and spans that change the character attributes; a new
             // line starts a paragraph.
-            let mut pieces: Vec<(String, RunProps)> = vec![];
             for k in &c.children {
-                match k {
-                    Child::Text(t) => pieces.push((t.clone(), base.clone())),
+                let (text, rp) = match k {
+                    Child::Text(t) => (t.clone(), base.clone()),
                     Child::Node(n) if n.name == "span" => {
                         let mut sc = vec![n];
                         sc.extend(&chain);
-                        pieces.push((flat_text(n), self.run_props(&sc)));
+                        (flat_text(n), self.run_props(&sc))
                     }
-                    _ => {}
-                }
-            }
-            budget.alloc(pieces.iter().map(|p| p.0.len() as u64).sum::<u64>() * 16)?;
-            for (text, rp) in pieces {
+                    _ => continue,
+                };
+                let run = run_bytes(&RunKind::Break, &rp);
                 let mut lines = text.split('\n');
                 if let Some(first) = lines.next() {
+                    budget.alloc(run + first.len() as u64)?;
                     push_text(&mut cur.runs, first, &rp);
                 }
                 for line in lines {
+                    budget.alloc(run + line.len() as u64 + paragraph_bytes(&base))?;
                     paras.push(std::mem::replace(
                         &mut cur,
                         Paragraph {

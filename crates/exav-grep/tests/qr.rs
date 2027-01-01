@@ -52,6 +52,55 @@ fn a_codes_payload_is_searched_with_qr_only() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+/// A JPEG and a TIFF are containers (of their thumbnail, of their pages) and
+/// pictures too.
+#[test]
+fn the_code_of_a_picture_that_is_a_container_is_read() {
+    let jpeg = include_bytes!("fixtures/code.jpg");
+    for (name, bytes) in [
+        ("code.jpg", jpeg.to_vec()),
+        ("code.tif", tiff(&pgm(&["EXAV JPEG"]))),
+    ] {
+        let file = scratch(name, name, &bytes);
+        let o = run(&["--qr", "JPEG"], &file);
+        assert_eq!(o.status.code(), Some(0), "{name}: {o:?}");
+        let o = Command::new(QR).arg(&file).output().unwrap();
+        assert_eq!(
+            stdout(&o),
+            format!("{}:1:EXAV JPEG\n", file.display()),
+            "{name}: {o:?}"
+        );
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+}
+
+/// The greyscale image `pgm` as a TIFF of one strip.
+fn tiff(pgm: &[u8]) -> Vec<u8> {
+    let mut lines = pgm.splitn(4, |&b| b == b'\n').skip(1);
+    let size = std::str::from_utf8(lines.next().unwrap()).unwrap();
+    let (width, height) = size.split_once(' ').unwrap();
+    let pixels = lines.nth(1).unwrap();
+    let tags: [(u16, u32); 8] = [
+        (256, width.parse().unwrap()),
+        (257, height.parse().unwrap()),
+        (258, 8),
+        (259, 1),
+        (262, 1),
+        (273, 8 + 2 + 8 * 12 + 4),
+        (278, height.parse().unwrap()),
+        (279, pixels.len() as u32),
+    ];
+    let mut out = b"II*\0\x08\0\0\0\x08\0".to_vec();
+    for (tag, value) in tags {
+        out.extend(tag.to_le_bytes());
+        out.extend([4, 0, 1, 0, 0, 0]);
+        out.extend(value.to_le_bytes());
+    }
+    out.extend([0; 4]);
+    out.extend(pixels);
+    out
+}
+
 /// A greyscale image (PGM) of codes for `payloads` side by side, four pixels
 /// to a module, each with its quiet zone.
 fn pgm(payloads: &[&str]) -> Vec<u8> {
@@ -967,14 +1016,16 @@ mod drawn {
         );
         let one = scratch("drawn-one", "one.pdf", &pages_pdf(&[squares()], ""));
         // (flag, variable, the file, a value that cuts the search, a value
-        // that does not, what the cut says)
-        for (flag, var, file, short, enough, said) in [
+        // that does not, the exit code of the cut, what it says). The last two
+        // cut the close-up of the code: the page drawn whole still shows it.
+        for (flag, var, file, short, enough, cut, said) in [
             (
                 "--max-qr-pages",
                 "EXAV_MAX_QR_PAGES",
                 &three,
                 "2",
                 "3",
+                3,
                 "--max-qr-pages",
             ),
             (
@@ -983,6 +1034,7 @@ mod drawn {
                 &one,
                 "100",
                 "100000",
+                0,
                 "--max-qr-draw-ops",
             ),
             (
@@ -991,15 +1043,17 @@ mod drawn {
                 &one,
                 "1000",
                 "4000",
+                0,
                 "--max-qr-grid-cells",
             ),
         ] {
             let o = exav_qr(&[flag, short], file);
-            assert_eq!(o.status.code(), Some(3), "{flag}: {o:?}");
+            assert_eq!(o.status.code(), Some(cut), "{flag}: {o:?}");
             assert!(stderr(&o).contains(said), "{flag}: {o:?}");
             for within in [enough, "off", "0"] {
                 let o = exav_qr(&[flag, within], file);
                 assert_eq!(o.status.code(), Some(0), "{flag} {within}: {o:?}");
+                assert!(!stderr(&o).contains(said), "{flag} {within}: {o:?}");
             }
             let o = exav_qr(&[flag, "many"], file);
             assert_eq!(o.status.code(), Some(2), "{flag}: {o:?}");
@@ -1011,12 +1065,10 @@ mod drawn {
                     .output()
                     .unwrap()
             };
-            assert_eq!(env(&[], short).status.code(), Some(3), "{var}");
-            assert_eq!(
-                env(&[flag, enough], short).status.code(),
-                Some(0),
-                "{var} and {flag}"
-            );
+            assert!(stderr(&env(&[], short)).contains(said), "{var}");
+            let o = env(&[flag, enough], short);
+            assert_eq!(o.status.code(), Some(0), "{var} and {flag}: {o:?}");
+            assert!(!stderr(&o).contains(said), "{var} and {flag}: {o:?}");
             // exav-grep takes the same flags.
             let o = run(&["--qr", flag, short, "no such payload"], file);
             assert_ne!(o.status.code(), Some(0), "{flag}: {o:?}");

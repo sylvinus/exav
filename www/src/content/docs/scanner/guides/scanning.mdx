@@ -32,15 +32,16 @@ a temporary file past 16 MiB), then gets the same scan as a file. See
 
 ### Scanning over HTTP
 
-The server must answer range requests, or the scan fails. An object up to
-`--max-object-bytes` is read once, in full; a larger one is read in ranges as
-the scan needs them, and costs about twice its size in transfer (see
+An object up to `--max-object-bytes` is read once, in full; a larger one is
+read in ranges as the scan needs them, and costs more than its size in
+transfer. A server that does not answer range requests has the object
+downloaded whole, to a temporary file past `--max-object-bytes` (see
 [HTTP sources](/scanner/concepts/streaming-memory/#http-sources) for the
 measurements and what is not checked, and
 [the block cache](/scanner/concepts/streaming-memory/#past-it-through-a-block-cache)).
 
 To pay in disk instead of transfer (metered egress, a slow link, per-request
-billing), download the object and scan the file:
+billing), add `--http-spill`, or download the object and scan the file:
 
 ```console
 curl -fsSO https://host/obj.zip && exav obj.zip
@@ -81,11 +82,14 @@ on every result that has any, with or without `-v`:
 
 ```console
 $ exav --json /data
-{"file":"/data/file","method":"pattern","offset":1234,"signature":"Win.Trojan.Agent-1234","status":"FOUND"}
+{"file":"/data/mail.zip","location":"invoices/file.exe","method":"pattern","offset":1234,"signature":"Win.Trojan.Agent-1234","status":"FOUND"}
 {"file":"/data/clean.txt","findings":[{"detail":"ASCII text","label":"type"}],"status":"OK"}
 {"category":"LIMITS-EXCEEDED","file":"/data/huge.bin","findings":[{"detail":"ASCII text","label":"type"}],"reason":"file size 9663676416 exceeds max-input-bytes 4294967296; scanned first 4294967296 bytes only","status":"PARTIAL"}
 {"summary":{"data_scanned_bytes":4294972634,"elapsed_secs":0.042,"errors":0,"infected":1,"partial":1,"scanned":3}}
 ```
+
+`location` is the member of an archive or document that the detection is in; it is
+absent when the file itself matched.
 
 `status` is on every result object and is the word the human line ends with.
 `category` only appears on a `PARTIAL`, so filter on `status`:

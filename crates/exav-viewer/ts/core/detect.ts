@@ -117,6 +117,8 @@ const OFFICE_PLUGINS: Readonly<Record<string, FormatId>> = { docx: "docx", xlsx:
 
 /** The content type exav's detection gives a ZIP. */
 const ZIP_TYPE = "application/zip";
+/** The one it gives an electronic invoice (`sniff/content.rs`). */
+const INVOICE_TYPE = "application/x-invoice+xml";
 
 /** No engine: the bytes say nothing. */
 const none: Sniffer = async () => "";
@@ -157,6 +159,12 @@ export function createDetector(
     if (info.kind === "link") return null;
     const type = (info.type ?? "").toLowerCase().split(";")[0]!.trim();
     const path = (info.path ?? info.name ?? "").toLowerCase();
+
+    // A gzip's extension can say more than its type: a `.stpz`.
+    if (type === "application/gzip" || type === "application/x-gzip") {
+      const wrapped = entries.find((e) => e.match.extensionOverrides?.includes(type) && e.match.extensions?.some((ext) => path.endsWith(ext)));
+      if (wrapped) return wrapped.id;
+    }
 
     for (const e of entries) if (e.match.types?.includes(type)) return e.id;
 
@@ -251,7 +259,8 @@ export function createDetector(
     // The bytes say nothing the viewer opens: the name and the type do.
     if (!type) return named;
     // As if the host had sent the type the bytes give.
-    const byBytes = detect({ ...info, type });
+    // An invoice is XML: where no plugin takes invoices, what the name says stands.
+    const byBytes = detect({ ...info, type }) ?? (type === INVOICE_TYPE ? named : null);
     const found = byBytes === named || (named !== null && canBe(named, type)) ? named : byBytes;
     // A ZIP no name claims for another format is what its members say.
     if (found !== "archive" || type !== ZIP_TYPE || !tail || (named !== null && named !== "archive")) return found;

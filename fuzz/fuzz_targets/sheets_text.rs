@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
         _ => Format::Sylk,
     };
     let limits = sheets_check::limits();
-    if let Ok(c) = convert(doc, format, &limits) {
+    if let Ok(c) = sheets_check::held(&limits, || convert(doc, format, &limits)) {
         sheets_check::xlsx(&c.xlsx, &limits);
     }
 });

@@ -1620,11 +1620,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 25180,
-      "sha256": "46c4fb53949dbd25cfc8b1fecbbd282d470b767d16c1fea426394872fcffc95d"
+      "bytes": 24840,
+      "sha256": "c614b1c4c227c455e69e28daa6714dda0e816a6e4d85f5e451ffd0d64aa93eb7"
     },
     {
       "file": "workbook.xlsx",
@@ -1644,11 +1644,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 23363,
-      "sha256": "3e3e0247bde87b6fa1c6f9b06f0561f2eae8bc326925b4b28ba2d7d3b8c12792"
+      "bytes": 22827,
+      "sha256": "a7888a1d98b6a6c86e7b6ee10ddfc43680c129d6236f197853804481f42202eb"
     },
     {
       "file": "deck.pptx",
@@ -1668,11 +1668,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 30490,
-      "sha256": "160962428c7f1d15c8865d51fef7e74ebc8ccc6782f60ea4bf08ed0a805a7edb"
+      "bytes": 29823,
+      "sha256": "0ca1fdad9d6056c113b69beb966e39df89af4b9099ebdc2f42a6409bf47202eb"
     },
     {
       "file": "handbook-tagged.pdf",
@@ -1692,11 +1692,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
       "bytes": 192239,
-      "sha256": "c88a1434c1cbf8a8af467325bb413463276bbe70c84b5f88760638ff5975773d"
+      "sha256": "5f2b5eabd5c08c059648592b5a67ed5984b1eff72bcb8d749d828c127f1bad1b"
     },
     {
       "file": "handbook.doc",
@@ -1716,7 +1716,7 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
       "bytes": 67584,
@@ -1740,11 +1740,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 42008,
-      "sha256": "d28f2667008ebd0e9456f7900eb4af8dbbd10b5af7490a059d6868d468c475ce"
+      "bytes": 41848,
+      "sha256": "436caef456c346a039f2105f25ef07216984cf1826560b7ce645df5eb0d7e12a"
     },
     {
       "file": "handbook.fodt",
@@ -1786,11 +1786,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 95772,
-      "sha256": "04eea9909d09ed87fb621459f1ac6e024b094eb767c1d0f7d536dd76f0b82e43"
+      "bytes": 95691,
+      "sha256": "b3414616f9653a3f0341e806157f931eb05d192aedca75a620f63a2e73b3e8aa"
     },
     {
       "file": "workbook.xls",
@@ -1810,7 +1810,7 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
       "bytes": 29696,
@@ -1834,11 +1834,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 45583,
-      "sha256": "32b0cf2984ddef9c2209d4cdb874866a65217d0b6bcdd3417264982ef07d660a"
+      "bytes": 45035,
+      "sha256": "bc6c5077a42964f1e76edbde73c0ace89bdd867c6b7e435000b1e341f4d939f1"
     },
     {
       "file": "workbook.fods",
@@ -1880,7 +1880,7 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
       "bytes": 491520,
@@ -1904,11 +1904,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 72325,
-      "sha256": "e194842a5abfb245477c00eee30736ef7f8460606b62b887bf8392283b41dd07"
+      "bytes": 72052,
+      "sha256": "2b89ca7a2eddee171da74c8c370c4c7791766daa2e17477f30a813b947eb43fd"
     },
     {
       "file": "deck.fodp",
@@ -1950,11 +1950,11 @@
         "script": "generate/make-office.py",
         "args": [],
         "tools": [
-          "soffice"
+          "an office converter"
         ]
       },
-      "bytes": 26758,
-      "sha256": "8c80d0ef2e536db14a7e5a92fc0092ab4f0976c87a091875899d3a7655f5b56e"
+      "bytes": 26614,
+      "sha256": "fdb577719bc83d49f33a4142dba8a9107e8919a4d0d7241244e45cf09fbe996e"
     },
     {
       "file": "diagram.fodg",
@@ -3158,6 +3158,111 @@
       },
       "bytes": 66945,
       "sha256": "d65c93ae607a5b03316662719f5995f9de3bfd94366383ab683838bbccfa4731"
+    },
+    {
+      "file": "bracket.step",
+      "group": "3d",
+      "family": "step",
+      "title": "Bracket assembly (STEP AP214)",
+      "features": "a plate with two holes, two pins of one product, a knob made of a cone and a ball in a sub-assembly, colours",
+      "path": "step/bracket.step",
+      "committed": true,
+      "author": "exav project",
+      "source": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-step.py",
+      "evidence": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-step.py",
+      "evidence_quote": "Output: CC0-1.0, a public domain dedication by the exav project.",
+      "licence": "CC0-1.0",
+      "attribution": "",
+      "generated": {
+        "script": "generate/make-step.py",
+        "args": []
+      },
+      "bytes": 20277,
+      "sha256": "39825b4db4e859901c6268b5f00d479656899ff46d17fe7eeffd83f5aee8e4fc"
+    },
+    {
+      "file": "phantom-ct.dcm",
+      "group": "documents",
+      "family": "dicom",
+      "title": "CT phantom (DICOM, 6 slices)",
+      "features": "16-bit signed values with a rescale, two windows, a frame slider, made-up patient data",
+      "path": "dicom/phantom-ct.dcm",
+      "committed": true,
+      "author": "exav project",
+      "source": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-dicom.py",
+      "evidence": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-dicom.py",
+      "evidence_quote": "Output: CC0-1.0, a public domain dedication by the exav project.",
+      "licence": "CC0-1.0",
+      "attribution": "",
+      "generated": {
+        "script": "generate/make-dicom.py",
+        "args": []
+      },
+      "bytes": 442896,
+      "sha256": "a1bdd721dfa4a2e3c8986685e8ad583160c180364d21e17930f598d39a8ca95b"
+    },
+    {
+      "file": "studio-supplies.xml",
+      "group": "documents",
+      "family": "invoice",
+      "title": "Electronic invoice (UBL, EN 16931)",
+      "features": "parties, two lines, taxes, totals, a SEPA transfer and a CSV file attached",
+      "path": "invoice/studio-supplies.xml",
+      "committed": true,
+      "author": "exav project",
+      "source": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-invoice.py",
+      "evidence": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-invoice.py",
+      "evidence_quote": "Output: CC0-1.0, a public domain dedication by the exav project.",
+      "licence": "CC0-1.0",
+      "attribution": "",
+      "generated": {
+        "script": "generate/make-invoice.py",
+        "args": []
+      },
+      "bytes": 4917,
+      "sha256": "dcd2a902701d5feb6aab0c0526c64fd8115eb7ef5241301e790dd44362925de2"
+    },
+    {
+      "file": "workshop-credit-note.xml",
+      "group": "documents",
+      "family": "invoice",
+      "title": "Electronic credit note (Cross Industry Invoice)",
+      "features": "the CII syntax of XRechnung and Factur-X",
+      "path": "invoice/workshop-credit-note.xml",
+      "committed": true,
+      "author": "exav project",
+      "source": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-invoice.py",
+      "evidence": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-invoice.py",
+      "evidence_quote": "Output: CC0-1.0, a public domain dedication by the exav project.",
+      "licence": "CC0-1.0",
+      "attribution": "",
+      "generated": {
+        "script": "generate/make-invoice.py",
+        "args": []
+      },
+      "bytes": 3630,
+      "sha256": "ab4632116c0cc407e376bae1aad505561da4f6cdbda50a993b90c7912914d6f5"
+    },
+    {
+      "file": "fattura-due-documenti.xml",
+      "group": "documents",
+      "family": "invoice",
+      "title": "FatturaPA file of two invoices",
+      "features": "two invoices in one file, one with a text file attached",
+      "path": "invoice/fattura-due-documenti.xml",
+      "committed": true,
+      "author": "exav project",
+      "source": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-invoice.py",
+      "evidence": "https://github.com/sylvinus/exav/blob/main/crates/exav-viewer/demo/examples/generate/make-invoice.py",
+      "evidence_quote": "Output: CC0-1.0, a public domain dedication by the exav project.",
+      "licence": "CC0-1.0",
+      "attribution": "",
+      "generated": {
+        "script": "generate/make-invoice.py",
+        "args": []
+      },
+      "bytes": 4002,
+      "sha256": "698ccbcc93a022530fdc4139f38af0b55fad9e6caeac807178042cb4fd45d87f"
     },
     {
       "file": "canon-eos-40d-sraw.cr2",

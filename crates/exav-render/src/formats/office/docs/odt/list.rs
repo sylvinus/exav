@@ -205,6 +205,38 @@ impl Odt<'_> {
         Some(id)
     }
 
+    /// An instance of the list `num`, of list style `style`, that numbers
+    /// `level` from `start`: for an item that restarts it.
+    pub(crate) fn list_restart(
+        &mut self,
+        style: &str,
+        num: u32,
+        level: u32,
+        start: u32,
+    ) -> Option<u32> {
+        let abstract_id = self
+            .doc
+            .numbering
+            .nums
+            .get(num.checked_sub(1)? as usize)?
+            .abstract_id;
+        let overrides = vec![(level.min(8), Some(i64::from(start)), None)];
+        self.b.alloc(num_bytes(&overrides)).ok()?;
+        let id = self.doc.numbering.nums.len() as u32 + 1;
+        self.doc.numbering.nums.push(Num {
+            id,
+            abstract_id,
+            overrides,
+        });
+        // A list that continues goes on from here.
+        if let Some(last) = self.last_num.get_mut(style)
+            && *last == num
+        {
+            *last = id;
+        }
+        Some(id)
+    }
+
     /// The numbering of headings, when the outline style numbers any level.
     pub(crate) fn outline_num_id(&mut self) -> Option<u32> {
         if self.outline_num.is_none() {
@@ -233,6 +265,25 @@ mod tests {
         assert_eq!(num_fmt(""), "none");
         assert_eq!(bullet_char('\u{E00A}'), "\u{2022}");
         assert_eq!(bullet_char('-'), "-");
+    }
+
+    /// The two places a list level writes its indents: one is negated, the other
+    /// is a sum.
+    #[test]
+    fn a_list_indent_of_any_size_is_read() {
+        use crate::formats::office::docs::limits::{Budget, Limits};
+        for level in [
+            r#"<style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:margin-left="1in" fo:text-indent="-99999999999in"/></style:list-level-properties>"#,
+            r#"<style:list-level-properties text:space-before="99999999999in" text:min-label-width="99999999999in"/>"#,
+        ] {
+            let fodt = format!(
+                r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles><text:list-style style:name="L"><text:list-level-style-number text:level="1" style:num-format="1">{level}</text:list-level-style-number></text:list-style></office:automatic-styles><office:body><office:text><text:list text:style-name="L"><text:list-item><text:p>x</text:p></text:list-item></text:list></office:text></office:body></office:document>"#
+            );
+            let mut b = Budget::new(Limits::default());
+            let doc = super::super::read_fodt(fodt.as_bytes(), &mut b).unwrap();
+            let first = &doc.numbering.abstracts[0].levels[0];
+            assert!(first.ppr.ind_hanging.is_some_and(|h| h > 1440), "{level}");
+        }
     }
 
     /// Each list style a list uses is nine levels in the model, and each list

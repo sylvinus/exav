@@ -78,15 +78,30 @@
 //! A limit that prevents a full scan is reported as `ERROR` carrying
 //! `LIMITS-EXCEEDED`, never a silent `OK` (exav's core invariant).
 
+#[cfg(unix)]
+mod front;
+mod gate;
+#[cfg(feature = "http-listen")]
+pub(crate) mod http;
+#[cfg(unix)]
+pub(crate) mod stop;
+pub(crate) mod thumbnail;
+
+#[cfg(feature = "icap")]
+pub(crate) use gate::Serving;
+
 use std::cell::Cell;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::coded::Coded;
+#[cfg(unix)]
+use crate::coded::Range;
 use exav_core::unpack::tree::path_bytes;
 use exav_core::{
     AllMatchOutcome, ScanOptions, ScanReport, Scanner, Verdict, VerdictCategory, analyze_all_path,
@@ -99,11 +114,28 @@ use walkdir::WalkDir;
 /// when they work.
 static SHUTDOWN_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set from `--allow-reload`: whether the `RELOAD` command reloads. A signal,
+/// the watch on the database and the updater reload whatever it says.
+static RELOAD_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set [`RELOAD_ALLOWED`], before any listener starts or child is forked.
+pub(crate) fn set_allow_reload(allow: bool) {
+    RELOAD_ALLOWED.store(allow, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The `VERSIONCOMMANDS` reply: the version, then the verbs this daemon honours.
-fn versioncommands(version: &str, shutdown: bool, scanurl: bool) -> String {
+fn versioncommands(version: &str, reload: bool, shutdown: bool, scanurl: bool) -> String {
     format!(
         "{version}| COMMANDS: SCAN CONTSCAN MULTISCAN ALLMATCHSCAN INSTREAM EXINSTREAM FILDES \
-         STATS VERSION VERSIONCOMMANDS RELOAD{} PING IDSESSION SESSION END{}",
+         STATS VERSION VERSIONCOMMANDS{}{}{} PING IDSESSION SESSION END{}",
+        // Listed when pictures are offered, so a client can tell before it
+        // asks.
+        if thumbnail::settings().is_some() {
+            " EXTHUMBNAIL"
+        } else {
+            ""
+        },
+        if reload { " RELOAD" } else { "" },
         if shutdown { " SHUTDOWN QUIT" } else { "" },
         if cfg!(feature = "http-scan") && scanurl {
             " SCANURL"
@@ -401,6 +433,10 @@ impl SetReadTimeout for AncillaryReader<'_> {
     fn set_read_timeout(&self, wait: Duration) -> io::Result<()> {
         self.stream.set_read_timeout(Some(wait))
     }
+
+    fn input_fd(&self) -> Option<i32> {
+        Some(std::os::fd::AsRawFd::as_raw_fd(self.stream))
+    }
 }
 
 /// The client's `FILDES` request: the command, then the descriptor with one
@@ -541,7 +577,7 @@ pub(crate) struct Reads {
 impl Reads {
     /// Each read bounded by [`DEFAULT_IDLE`], a command by `command`, and
     /// nothing else.
-    #[cfg(any(test, feature = "fuzzing"))]
+    #[cfg(any(test, feature = "_fuzzing"))]
     pub(crate) fn with_command(command: Option<Duration>) -> Self {
         Reads {
             idle: DEFAULT_IDLE,
@@ -678,13 +714,11 @@ fn accept_loop<S>(
     }
 }
 
-/// Runs `job`, which owns one accepted connection and was counted in `conns`,
-/// on a thread of its own. When no thread can be had the connection is dropped,
-/// as at capacity, and its count given back: `std::thread::spawn` would panic
-/// the listener's thread instead.
-fn spawn_conn(conns: &Arc<std::sync::atomic::AtomicUsize>, job: impl FnOnce() + Send + 'static) {
+/// Runs `job`, which owns one accepted connection, on a thread of its own. When
+/// no thread can be had the connection is dropped, and its slot with it:
+/// `std::thread::spawn` would panic the listener's thread instead.
+fn spawn_conn(job: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().spawn(job) {
-        conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         eprintln!("exav: no thread for a new connection, dropping it: {e}");
     }
 }
@@ -782,7 +816,7 @@ impl SetWriteTimeout for &std::os::unix::net::UnixStream {
 }
 
 /// Memory has no socket to wait on.
-#[cfg(any(test, feature = "fuzzing"))]
+#[cfg(any(test, feature = "_fuzzing"))]
 impl SetWriteTimeout for &mut Vec<u8> {
     fn write_wait(&self) -> io::Result<Option<Duration>> {
         Ok(None)
@@ -824,14 +858,20 @@ impl<W: SetWriteTimeout> Replies<W> {
             spent: Duration::ZERO,
         })
     }
+
+    /// A reply begins: its writes have the whole budget. The socket gets its own
+    /// write timeout back, which a pool worker that wrote the last reply through
+    /// a descriptor of its own may have shortened: the worker that writes the
+    /// next one takes what it finds for the socket's.
+    pub(crate) fn start_reply(&mut self) {
+        if self.budget.is_some() {
+            let _ = self.inner.set_write_wait(self.per_write);
+        }
+        self.spent = Duration::ZERO;
+    }
 }
 
 impl<W> Replies<W> {
-    /// A reply begins: its writes have the whole budget.
-    pub(crate) fn start_reply(&mut self) {
-        self.spent = Duration::ZERO;
-    }
-
     fn not_reading() -> io::Error {
         io::Error::new(io::ErrorKind::TimedOut, ClientNotReading)
     }
@@ -875,17 +915,33 @@ impl<W: Write + SetWriteTimeout> Write for Replies<W> {
 /// A transport whose wait for the next bytes can be changed between reads.
 pub(crate) trait SetReadTimeout {
     fn set_read_timeout(&self, wait: Duration) -> io::Result<()>;
+
+    /// The descriptor the reads wait on, for a stop to end the wait for a
+    /// command's first byte.
+    fn input_fd(&self) -> Option<i32> {
+        None
+    }
 }
 
 impl SetReadTimeout for std::net::TcpStream {
     fn set_read_timeout(&self, wait: Duration) -> io::Result<()> {
         std::net::TcpStream::set_read_timeout(self, Some(wait))
     }
+
+    #[cfg(unix)]
+    fn input_fd(&self) -> Option<i32> {
+        Some(std::os::fd::AsRawFd::as_raw_fd(self))
+    }
 }
 
 impl SetReadTimeout for &TcpListenerStream {
     fn set_read_timeout(&self, wait: Duration) -> io::Result<()> {
         self.0.set_read_timeout(Some(wait))
+    }
+
+    #[cfg(unix)]
+    fn input_fd(&self) -> Option<i32> {
+        Some(std::os::fd::AsRawFd::as_raw_fd(&self.0))
     }
 }
 
@@ -955,19 +1011,6 @@ impl ReadClock {
         self.fired.get()
     }
 
-    /// Runs `work`, the server's own time between two reads of one command,
-    /// without charging it to the client.
-    #[cfg(any(test, feature = "icap"))]
-    pub(crate) fn excluding<T>(&self, work: impl FnOnce() -> T) -> T {
-        let from = Instant::now();
-        let out = work();
-        if let Some(end) = self.end.get() {
-            self.end
-                .set(Some(end.checked_add(from.elapsed()).unwrap_or(end)));
-        }
-        out
-    }
-
     fn expired(&self) -> io::Error {
         self.fired.set(true);
         io::Error::new(io::ErrorKind::TimedOut, CommandTooSlow)
@@ -981,6 +1024,18 @@ impl ReadClock {
 
     fn lifetime_error() -> io::Error {
         io::Error::new(io::ErrorKind::TimedOut, SessionOver)
+    }
+}
+
+/// A read made again when a signal cuts it. The kernel does not restart the
+/// read of a socket that has a timeout, and the log rotation's `SIGHUP` must
+/// not cost a client its connection.
+fn read_through_signals<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            read => return read,
+        }
     }
 }
 
@@ -1001,11 +1056,36 @@ impl<'a, R> Clocked<'a, R> {
     }
 }
 
+impl<R: Read + SetReadTimeout> Clocked<'_, R> {
+    /// The read itself, which waits up to `wait`. Before a command's first
+    /// byte a stop ends it as the end of the stream.
+    fn transport(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
+        #[cfg(unix)]
+        if !self.clock.begun.get()
+            && stop::drain_fd() >= 0
+            && let Some(fd) = self.inner.input_fd()
+        {
+            match stop::await_input(fd, wait) {
+                stop::Input::Ready => {}
+                stop::Input::Stopping => return Ok(0),
+                stop::Input::TimedOut => return Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = wait;
+        read_through_signals(&mut self.inner, buf)
+    }
+}
+
 impl<R: Read + SetReadTimeout> Read for Clocked<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let clock = self.clock;
         if clock.limit.is_none() && clock.session_end.is_none() {
-            return self.inner.read(buf);
+            let n = self.transport(buf, clock.per_read)?;
+            if n > 0 {
+                clock.begun.set(true);
+            }
+            return Ok(n);
         }
         // The wait of this read: what is left of the command's time, or before
         // its first byte what is left of the connection's lifetime, when that
@@ -1036,7 +1116,7 @@ impl<R: Read + SetReadTimeout> Read for Clocked<'_, R> {
             }
         }
         self.inner.set_read_timeout(wait)?;
-        match self.inner.read(buf) {
+        match self.transport(buf, wait) {
             Ok(n) => {
                 if n > 0 && !clock.begun.get() {
                     clock.begun.set(true);
@@ -1087,15 +1167,6 @@ fn is_benign_disconnect(e: &io::Error) -> bool {
         )
 }
 
-/// RAII counter: decrements the live-connection count when the handler thread
-/// exits (normally or via panic).
-struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// The database the thread-model listeners share, swapped whole on a reload.
 /// A connection or request already in progress keeps the one it started with.
 pub struct SharedDb(std::sync::RwLock<Arc<Scanner>>);
@@ -1144,9 +1215,18 @@ pub fn arm_supervisor_signals() -> SupervisorSignals {
     SupervisorSignals(())
 }
 
+/// Whether a stop has begun.
+pub(crate) fn stopping() -> bool {
+    #[cfg(unix)]
+    return stop::draining();
+    #[cfg(not(unix))]
+    false
+}
+
 /// The thread model's supervisor: reload `db` on `RELOAD`, `SIGUSR2`, or a
 /// change to the watched signature source, and reopen the `--log` file on
-/// `SIGHUP`, as clamd does. A failed reload keeps the database in use. Never
+/// `SIGHUP`, as clamd does. A failed reload keeps the database in use. A stop
+/// ([`stop::start_in_process`]) ends the process from another thread. Never
 /// returns.
 pub fn supervise(
     _signals: SupervisorSignals,
@@ -1160,7 +1240,7 @@ pub fn supervise(
         #[cfg(not(unix))]
         std::thread::sleep(SUPERVISOR_TICK);
         let disk_changed = watch.as_mut().is_some_and(Watch::changed);
-        if RELOAD_REQUESTED.swap(false, Ordering::Relaxed) || disk_changed {
+        if (RELOAD_REQUESTED.swap(false, Ordering::Relaxed) || disk_changed) && !stopping() {
             match reload_db() {
                 Ok(new_db) => {
                     eprintln!(
@@ -1179,15 +1259,18 @@ pub fn supervise(
 /// One clamd address to serve, with the settings of its own address.
 pub struct ClamdListener {
     pub addr: ListenAddr,
-    /// Concurrent connections accepted here (`?max-connections=`). Only the
-    /// thread model counts them: the pool is bounded by its worker count.
+    /// Connections served here at once (`?max-connections=`).
     pub max_connections: usize,
+    /// How long a connection past that waits for one to close, and, under the
+    /// pool, a command for a worker (`?queue-secs=`, `None` for as long as it
+    /// takes).
+    pub queue: Option<Duration>,
     pub reads: Reads,
 }
 
 /// Run the daemon until a listener errors (e.g. the process is killed).
-/// `allow_shutdown` controls whether the `SHUTDOWN` command stops the daemon
-/// (here it exits the process; the thread model has no supervisor to unwind).
+/// `allow_shutdown` controls whether the `SHUTDOWN` command stops the daemon,
+/// as a first `SIGTERM` does.
 /// `allow_http_scan` controls whether the exav-only `SCANURL` command fetches,
 /// off by default, since it lets any client that can reach the socket make the
 /// daemon fetch a URL.
@@ -1245,13 +1328,89 @@ fn serve_listener(
     allow_shutdown: bool,
     allow_http_scan: bool,
 ) -> io::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let ClamdListener {
         addr,
         max_connections,
+        queue,
         reads,
     } = listener;
-    let conns = Arc::new(AtomicUsize::new(0));
+    let gate = gate::Gate::start(max_connections, queue, move |conn, slot| {
+        let (db, opts) = (db.current(), Arc::clone(&opts));
+        spawn_conn(move || {
+            let _slot = slot;
+            // Thread model: no per-job kill, so there is no per-command timer;
+            // `reads` is what bounds a stalled client. A command is armed for
+            // the stop, which answers what it does not wait for.
+            #[cfg(unix)]
+            let (fd, stopped) = (conn.raw_fd(), Arc::<[u8]>::from(STOPPED_REPLY));
+            let arm = || {
+                #[cfg(unix)]
+                stop::owe(fd, &stopped);
+            };
+            let disarm = || {
+                #[cfg(unix)]
+                stop::settle(fd);
+            };
+            let shutdown = || {
+                if allow_shutdown {
+                    #[cfg(unix)]
+                    stop::request();
+                    #[cfg(not(unix))]
+                    std::process::exit(0);
+                }
+                allow_shutdown
+            };
+            let served = match conn {
+                #[cfg(unix)]
+                gate::Conn::Unix(stream) => {
+                    let _ = stream.set_read_timeout(Some(reads.idle));
+                    let _ = stream.set_write_timeout(Some(reads.idle));
+                    // The fd-capturing reader handles FILDES; the writer is a
+                    // second borrow of the same stream (full-duplex socket).
+                    let served = handle_conn(
+                        AncillaryReader::new(&stream),
+                        &stream,
+                        &db,
+                        &opts,
+                        &arm,
+                        &disarm,
+                        &request_reload,
+                        &shutdown,
+                        allow_http_scan,
+                        reads,
+                    );
+                    disarm();
+                    served
+                }
+                gate::Conn::Tcp(tcp) => {
+                    let _ = tcp.set_read_timeout(Some(reads.idle));
+                    let _ = tcp.set_write_timeout(Some(reads.idle));
+                    let stream = TcpListenerStream(tcp);
+                    let served = handle_conn(
+                        &stream,
+                        &stream,
+                        &db,
+                        &opts,
+                        &arm,
+                        &disarm,
+                        &request_reload,
+                        &shutdown,
+                        allow_http_scan,
+                        reads,
+                    );
+                    disarm();
+                    served
+                }
+            };
+            if let Err(e) = served
+                && !is_benign_disconnect(&e)
+            {
+                eprintln!("exav: connection error: {e}");
+            }
+        });
+    })?;
+    // Nothing is accepted while as many connections wait as are served.
+    let room = || while !gate.has_room(Duration::from_millis(100)) && !stopping() {};
 
     match addr {
         #[cfg(unix)]
@@ -1262,89 +1421,40 @@ fn serve_listener(
                 path.display()
             ));
             accept_loop(
-                || listener.accept().map(|(stream, _)| stream),
-                |stream| {
-                    let _ = stream.set_read_timeout(Some(reads.idle));
-                    let _ = stream.set_write_timeout(Some(reads.idle));
-                    if conns.fetch_add(1, Ordering::Relaxed) >= max_connections {
-                        conns.fetch_sub(1, Ordering::Relaxed);
-                        return; // at capacity: drop the connection
-                    }
-                    let (db, opts, c) = (db.current(), Arc::clone(&opts), Arc::clone(&conns));
-                    spawn_conn(&conns, move || {
-                        let _guard = ConnGuard(c);
-                        // The fd-capturing reader handles FILDES; the writer is a
-                        // second borrow of the same stream (full-duplex socket).
-                        let reader = AncillaryReader::new(&stream);
-                        // Thread model: no per-job kill, so the per-command timer is a
-                        // no-op; `reads` is what bounds a stalled client.
-                        let shutdown = || {
-                            if allow_shutdown {
-                                std::process::exit(0)
-                            } else {
-                                false
-                            }
-                        };
-                        if let Err(e) = handle_conn(
-                            reader,
-                            &stream,
-                            &db,
-                            &opts,
-                            &|| {},
-                            &|| {},
-                            &request_reload,
-                            &shutdown,
-                            allow_http_scan,
-                            reads,
-                        ) && !is_benign_disconnect(&e)
-                        {
-                            eprintln!("exav: connection error: {e}");
-                        }
-                    });
+                || {
+                    room();
+                    accept_or_stop(std::os::fd::AsRawFd::as_raw_fd(&listener), &gate);
+                    listener.accept().map(|(stream, _)| stream)
                 },
+                |stream| gate.admit(gate::Conn::Unix(stream)),
             )
         }
         ListenAddr::Tcp(addr) => {
             let listener = TcpListener::bind(&addr)?;
             announce_tcp(&listener, &addr);
             accept_loop(
-                || listener.accept().map(|(tcp, _)| tcp),
-                |tcp| {
-                    let _ = tcp.set_read_timeout(Some(reads.idle));
-                    let _ = tcp.set_write_timeout(Some(reads.idle));
-                    let stream = TcpListenerStream(tcp);
-                    if conns.fetch_add(1, Ordering::Relaxed) >= max_connections {
-                        conns.fetch_sub(1, Ordering::Relaxed);
-                        return; // at capacity: drop the connection
-                    }
-                    let (db, opts, c) = (db.current(), Arc::clone(&opts), Arc::clone(&conns));
-                    spawn_conn(&conns, move || {
-                        let _guard = ConnGuard(c);
-                        let shutdown = || {
-                            if allow_shutdown {
-                                std::process::exit(0)
-                            } else {
-                                false
-                            }
-                        };
-                        if let Err(e) = handle_conn(
-                            &stream,
-                            &stream,
-                            &db,
-                            &opts,
-                            &|| {},
-                            &|| {},
-                            &request_reload,
-                            &shutdown,
-                            allow_http_scan,
-                            reads,
-                        ) && !is_benign_disconnect(&e)
-                        {
-                            eprintln!("exav: connection error: {e}");
-                        }
-                    });
+                || {
+                    room();
+                    #[cfg(unix)]
+                    accept_or_stop(std::os::fd::AsRawFd::as_raw_fd(&listener), &gate);
+                    listener.accept().map(|(tcp, _)| tcp)
                 },
+                |tcp| gate.admit(gate::Conn::Tcp(tcp)),
             )
+        }
+    }
+}
+
+/// Wait for a connection to accept on `listener`. A stop refuses those to come,
+/// turns away those that wait, and never returns: the stopping thread ends the
+/// process.
+#[cfg(unix)]
+fn accept_or_stop(listener: std::os::fd::RawFd, gate: &gate::Gate) {
+    if !await_new_work(listener, -1) {
+        stop::refuse_new(listener);
+        gate.stop();
+        loop {
+            std::thread::park();
         }
     }
 }
@@ -1361,11 +1471,11 @@ fn serve_listener(
 //   * Workers `fork()` from the parent *after* the DB is loaded and warmed, so
 //     the (large, read-only) signature DB is shared via copy-on-write: no
 //     re-load, low memory.
-//   * They inherit the listening socket and `accept()` on it directly, so the
-//     full clamd protocol (incl. `FILDES` fd-passing via `SCM_RIGHTS`) is
-//     handled in the worker with zero parent relay. They accept on one more
-//     socket, private to the pool, where ICAP's child hands over its scans (see
-//     "scans handed to the pool by a front" below).
+//   * The protocols' connections are held by fronts, children of their own,
+//     which hand each command that scans to a worker on a socket private to the
+//     pool (see "scans handed to the pool by a front" below). The workers
+//     accept on that socket alone; a clamd client's descriptor goes with its
+//     command, so the worker writes the replies to it directly.
 //   * Limits are enforced by the kernel, the only layer that can stop a stuck
 //     call inside a dependency: `RLIMIT_AS` fails the allocation past the
 //     memory cap, a per-job soft `RLIMIT_CPU` raises `SIGXCPU`, and a per-job
@@ -1406,21 +1516,8 @@ pub struct PoolConfig {
     pub allow_http_scan: bool,
     /// Between the supervisor's scan-totals lines (zero: none).
     pub metrics_interval: std::time::Duration,
-}
-
-/// A bound listening socket the workers share across `fork()`, with how long
-/// the clients of its address may take to send and to take their replies
-/// ([`Reads`]). The job's own timer starts after the command line has been
-/// read, so these also cover the line; it also covers the writes, unless
-/// `max_scan_time` is off.
-#[cfg(unix)]
-struct PoolListener {
-    socket: BoundListener,
-    reads: Reads,
-    /// The pool's private socket, where the fronts hand over their scans:
-    /// served by [`serve_front`] and by nothing else, and no other listener
-    /// serves that.
-    front: bool,
+    /// The longest a stop waits for what is being served (zero: no wait).
+    pub shutdown_wait: std::time::Duration,
 }
 
 #[cfg(unix)]
@@ -1693,11 +1790,6 @@ fn sweep_stale_sockets(base: &std::path::Path, mine: &std::path::Path) {
     }
 }
 
-/// Set to true by the parent's SIGTERM/SIGINT handler so the supervisor loop
-/// tears the pool down instead of respawning.
-#[cfg(unix)]
-static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Set to true when a DB reload is requested: by SIGUSR2 (which a worker raises
 /// on a `RELOAD` command, and which the CLI's background updater raises after a
 /// successful download), as clamd does. The supervisor drains it each tick.
@@ -1707,14 +1799,6 @@ static RELOAD_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// children: each reopens its own `--log` handle.
 #[cfg(unix)]
 static HUP_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// SIGTERM and SIGINT in the supervisor: stop. Async-signal-safe: an atomic
-/// and [`wake`].
-#[cfg(unix)]
-extern "C" fn on_shutdown(_sig: libc::c_int) {
-    SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
-    wake();
-}
 
 /// SIGUSR2: reload the signatures. Async-signal-safe: an atomic and [`wake`].
 #[cfg(unix)]
@@ -1738,21 +1822,60 @@ extern "C" fn on_sighup_child(_sig: libc::c_int) {
     crate::LOG_REOPEN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Block or unblock `SIGTERM` in the calling thread.
+#[cfg(unix)]
+fn hold_sigterm(hold: bool) {
+    let how = if hold {
+        libc::SIG_BLOCK
+    } else {
+        libc::SIG_UNBLOCK
+    };
+    // SAFETY: `set` is initialised by `sigemptyset` before it is read, and no
+    // old mask is asked for.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(how, &set, std::ptr::null_mut());
+    }
+}
+
+/// `fork`, with `SIGTERM` held until the child has dropped the supervisor's
+/// handlers ([`child_signals`]): caught by those, it would be lost, and the
+/// shutdown waiting for the child would never end.
+///
+/// # Safety
+///
+/// As `fork`.
+#[cfg(unix)]
+unsafe fn fork_child() -> libc::pid_t {
+    hold_sigterm(true);
+    // SAFETY: the caller's.
+    let pid = unsafe { libc::fork() };
+    if pid != 0 {
+        // Leaves `errno`, which the caller reads when the fork failed.
+        hold_sigterm(false);
+    }
+    pid
+}
+
 /// The dispositions every child of the pool starts from: the supervisor's
 /// flag-setting handlers must not fire in it, its SIGTERM is the default until
-/// the child installs its own, and a SIGUSR2 sent to the whole process group is
-/// the supervisor's to act on.
+/// the child installs its own, and a SIGINT or SIGUSR2 sent to the whole process
+/// group (Ctrl-C) is the supervisor's to act on.
 #[cfg(unix)]
 fn child_signals() {
     // SAFETY: sets this process's own dispositions, right after `fork`.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         libc::signal(libc::SIGUSR2, libc::SIG_IGN);
     }
     // SAFETY: `on_sighup_child` is async-signal-safe, as its doc says.
     unsafe { install_restarting_handler(libc::SIGHUP, on_sighup_child) };
+    // One sent since the fork arrives now, with its default action.
+    hold_sigterm(false);
 }
 
 /// Wakes the supervisor so a worker exit is reaped at once. Async-signal-safe:
@@ -1845,6 +1968,8 @@ pub(crate) const SUPERVISOR_TICK: std::time::Duration = std::time::Duration::fro
 struct Retiring {
     /// The name of the side listener this child served, `None` for a worker.
     name: Option<String>,
+    /// It hands scans to the workers.
+    scans: bool,
     since: std::time::Instant,
     /// Sent SIGTERM for outliving its grace.
     stopped: bool,
@@ -1852,9 +1977,10 @@ struct Retiring {
 
 #[cfg(unix)]
 impl Retiring {
-    fn new(name: Option<String>, since: std::time::Instant) -> Self {
+    fn new(name: Option<String>, scans: bool, since: std::time::Instant) -> Self {
         Self {
             name,
+            scans,
             since,
             stopped: false,
         }
@@ -1971,22 +2097,10 @@ fn nap(d: std::time::Duration) {
 /// clients. Async-signal-safe: an atomic, `write` and `_exit`.
 #[cfg(unix)]
 extern "C" fn on_sigalrm(_sig: libc::c_int) {
-    let fd = CURRENT_CONN_FD.load(std::sync::atomic::Ordering::Relaxed);
-    if fd >= 0 {
-        // SAFETY: `write` (async-signal-safe) reads `TIMEOUT_REPLY.len()`
-        // bytes of a static. By the invariant of `CURRENT_CONN_FD`, `fd` is
-        // the open connection.
-        unsafe {
-            libc::write(
-                fd,
-                TIMEOUT_REPLY.as_ptr() as *const libc::c_void,
-                TIMEOUT_REPLY.len(),
-            );
-        }
-    }
+    last_words(TIMEOUT_REPLY, 0);
     // SAFETY: `_exit` (async-signal-safe) has no memory precondition; it ends
     // the process without running destructors, which a handler may not run.
-    unsafe { libc::_exit(EXIT_TIMEOUT) }
+    unsafe { libc::_exit(exit_code(EXIT_TIMEOUT)) }
 }
 
 /// The job used its CPU budget (see [`arm_cpu_limit`]): answered as
@@ -1994,19 +2108,20 @@ extern "C" fn on_sigalrm(_sig: libc::c_int) {
 /// Async-signal-safe: an atomic, `write` and `_exit`.
 #[cfg(unix)]
 extern "C" fn on_sigxcpu(_sig: libc::c_int) {
-    let fd = CURRENT_CONN_FD.load(std::sync::atomic::Ordering::Relaxed);
-    if fd >= 0 {
-        // SAFETY: as in `on_sigalrm`.
-        unsafe {
-            libc::write(
-                fd,
-                TIMEOUT_REPLY.as_ptr() as *const libc::c_void,
-                TIMEOUT_REPLY.len(),
-            );
-        }
-    }
+    last_words(TIMEOUT_REPLY, 0);
     // SAFETY: as in `on_sigalrm`.
-    unsafe { libc::_exit(EXIT_CPU) }
+    unsafe { libc::_exit(exit_code(EXIT_CPU)) }
+}
+
+/// The code a handler ends the worker with: its own, or [`EXIT_DRAWING`] once
+/// the verdict is out and only the picture is lost. Async-signal-safe.
+#[cfg(unix)]
+fn exit_code(scanning: libc::c_int) -> libc::c_int {
+    if DRAWING.load(Ordering::Relaxed) {
+        EXIT_DRAWING
+    } else {
+        scanning
+    }
 }
 
 /// Exit code a worker uses when a job runs out of CPU time.
@@ -2025,6 +2140,36 @@ const TIMEOUT_REPLY: &[u8] = b": scan exceeded --max-scan-secs LIMITS-EXCEEDED E
 #[cfg(unix)]
 static CURRENT_CONN_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// The connection to the front while a clamd job runs, when
+/// [`CURRENT_CONN_FD`] is the client's. `-1` otherwise.
+// Safety invariant: as `CURRENT_CONN_FD`'s.
+#[cfg(unix)]
+static CURRENT_FRONT_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Answer the job in progress with `reply` from a signal handler, and tell the
+/// front of a clamd job that it was answered: a front that hears nothing
+/// answers the client itself. `flags` are `send`'s. Async-signal-safe: atomics
+/// and `send`.
+#[cfg(unix)]
+fn last_words(reply: &'static [u8], flags: libc::c_int) {
+    const TOLD: &[u8] = b"GONE\0";
+    for (fd, words) in [(&CURRENT_CONN_FD, reply), (&CURRENT_FRONT_FD, TOLD)] {
+        let fd = fd.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            // SAFETY: `send` reads `words.len()` bytes of a static. By the
+            // invariant of both, `fd` is an open connection.
+            unsafe {
+                libc::send(
+                    fd,
+                    words.as_ptr() as *const libc::c_void,
+                    words.len(),
+                    flags,
+                );
+            }
+        }
+    }
+}
+
 /// Reply terminator the abort handler emits. Both framings end a reply the
 /// client will accept; NUL is what `z`-prefixed commands use and a trailing NUL
 /// after a newline is harmless to a line-framed client.
@@ -2040,26 +2185,16 @@ const ABORT_REPLY: &[u8] = b": scan aborted (out of memory) ERROR\n\0";
 /// recorded as clean by the client.
 ///
 /// `SIGABRT` (Rust's allocation-failure path) is catchable, so those can be
-/// reported. A `SIGKILL` from the OOM killer cannot be, which is why the client
-/// must ALSO treat a silent close as an error. The two fixes are complementary,
-/// not alternatives.
+/// reported here. A `SIGKILL` from the OOM killer cannot be: the front sees the
+/// worker go without a word and answers in its place ([`run_client`],
+/// [`run_job`]).
 ///
-/// Async-signal-safe: only `write` and `_exit`, no allocation, no locks.
+/// Async-signal-safe: only `send` and `_exit`, no allocation, no locks.
 #[cfg(unix)]
 extern "C" fn on_sigabrt(_sig: libc::c_int) {
-    let fd = CURRENT_CONN_FD.load(std::sync::atomic::Ordering::Relaxed);
-    if fd >= 0 {
-        // SAFETY: as in `on_sigalrm`, for `ABORT_REPLY`.
-        unsafe {
-            libc::write(
-                fd,
-                ABORT_REPLY.as_ptr() as *const libc::c_void,
-                ABORT_REPLY.len(),
-            );
-        }
-    }
+    last_words(ABORT_REPLY, 0);
     // SAFETY: as in `on_sigalrm`.
-    unsafe { libc::_exit(EXIT_ABORTED) }
+    unsafe { libc::_exit(exit_code(EXIT_ABORTED)) }
 }
 
 /// Whether the worker is inside a job: between `arm` and `disarm`.
@@ -2073,23 +2208,69 @@ const STOPPED_REPLY: &[u8] = b": scan stopped before it finished ERROR\n\0";
 /// A worker told to stop (a shutdown, its supervisor gone, or a retired
 /// generation past its grace) answers the job it is in, as [`on_sigalrm`]
 /// does. Between jobs it just exits: a line written then would be read as the
-/// answer to the client's next command. Async-signal-safe: atomics, `write`
+/// answer to the client's next command. A client that does not read gets no
+/// answer rather than holding the exit. Async-signal-safe: atomics, `send`
 /// and `_exit`.
 #[cfg(unix)]
 extern "C" fn on_sigterm(_sig: libc::c_int) {
-    let fd = CURRENT_CONN_FD.load(std::sync::atomic::Ordering::Relaxed);
-    if fd >= 0 && IN_JOB.load(std::sync::atomic::Ordering::Relaxed) {
-        // SAFETY: as in `on_sigalrm`, for `STOPPED_REPLY`.
-        unsafe {
-            libc::write(
-                fd,
-                STOPPED_REPLY.as_ptr() as *const libc::c_void,
-                STOPPED_REPLY.len(),
-            );
-        }
+    if IN_JOB.load(std::sync::atomic::Ordering::Relaxed) {
+        last_words(STOPPED_REPLY, libc::MSG_DONTWAIT);
     }
     // SAFETY: as in `on_sigalrm`.
     unsafe { libc::_exit(EXIT_STOPPED) }
+}
+
+/// The connection of the running job when it is dropped with that connection
+/// ([`cancel_if_closed`]), else -1.
+// Safety invariant: as `CURRENT_CONN_FD`'s.
+#[cfg(unix)]
+static CANCEL_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Exit code for a worker whose job's front closed.
+#[cfg(unix)]
+const EXIT_CANCELLED: libc::c_int = 93;
+
+/// From now until [`CANCEL_FD`] is cleared, end this worker once the front
+/// closes `front`, the running job's connection: the supervisor replaces it.
+/// The request is the closing of that one connection, so it cannot reach a
+/// worker that has moved to another job.
+#[cfg(unix)]
+fn cancel_if_closed(front: std::os::fd::RawFd) {
+    CANCEL_FD.store(front, Ordering::Relaxed);
+    // SAFETY: `fcntl` with these commands takes integers, no pointer. A
+    // failure leaves the scan to run to its end.
+    unsafe {
+        libc::fcntl(front, libc::F_SETOWN, libc::getpid());
+        let flags = libc::fcntl(front, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(front, libc::F_SETFL, flags | libc::O_ASYNC);
+        }
+    }
+    // A front that closed before the signal was asked for sends none.
+    on_sigio(libc::SIGIO);
+}
+
+/// Something happened on the job's connection. Async-signal-safe: atomics,
+/// `poll` and `_exit`.
+#[cfg(unix)]
+extern "C" fn on_sigio(_sig: libc::c_int) {
+    let fd = CANCEL_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    let mut front = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd` for the duration of the call, and `_exit` has
+    // no memory precondition.
+    unsafe {
+        if libc::poll(&mut front, 1, 0) > 0 && front.revents & (libc::POLLHUP | libc::POLLERR) != 0
+        {
+            libc::_exit(EXIT_CANCELLED)
+        }
+    }
 }
 
 /// Exit code for a worker stopped by [`on_sigterm`].
@@ -2143,6 +2324,34 @@ unsafe fn install_restarting_handler(sig: libc::c_int, handler: extern "C" fn(li
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = libc::SA_RESTART;
         libc::sigaction(sig, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Raise the soft limit on open files to the hard one. A request of many files
+/// holds a descriptor for each that spilled, and the children forked after this
+/// inherit the limit. Where the hard one is refused (macOS takes no more than
+/// `OPEN_MAX`), 10240, that value there.
+#[cfg(unix)]
+pub(crate) fn raise_open_files() {
+    const MACOS_OPEN_MAX: libc::rlim_t = 10240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes the local `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let soft = limit.rlim_cur;
+    for want in [limit.rlim_max, limit.rlim_max.min(MACOS_OPEN_MAX)] {
+        if want <= soft {
+            return;
+        }
+        limit.rlim_cur = want;
+        // SAFETY: `setrlimit` reads the local `limit`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+            return;
+        }
     }
 }
 
@@ -2258,12 +2467,19 @@ pub(crate) fn fit_limits_to_job_memory(opts: &mut ScanOptions, job_memory: u64) 
         *v = (*v).min(max);
     };
     cap(&mut opts.limits.max_buffer_bytes, job_memory / 4);
+    let mut largest = opts.limits.max_buffer_bytes;
+    for own in opts.limits.per_format.values_mut() {
+        if let Some(b) = &mut own.max_buffer_bytes {
+            cap(b, job_memory / 4);
+            largest = largest.max(*b);
+        }
+    }
     cap(&mut opts.limits.max_bytecode_memory_bytes, job_memory / 4);
     // The cache of an object read in place, and one HTTP request held while it
     // is read, each an eighth of the job's memory at most.
     cap(&mut opts.object_cache_bytes, job_memory / 8);
     cap(&mut opts.http_request_bytes, job_memory / 8);
-    let object = opts.limits.max_buffer_bytes;
+    let object = largest;
     cap(
         &mut opts.limits.max_extracted_bytes,
         job_memory.saturating_sub(2 * object + exav_core::LOWERCASE_COPY_MAX + job_memory / 10),
@@ -2465,42 +2681,82 @@ fn pool_memory_line(total: u64, db_bytes: u64, workers: usize, job_bytes: u64) -
     })
 }
 
-/// What the one-shot run has found so far, kept where the alarm's handler can
+/// The exit code of the one-shot run so far, kept where the alarm's handler can
 /// read it: an atomic is the only state an async-signal-safe handler may read.
 #[cfg(unix)]
-static ONESHOT_INFECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(unix)]
-static ONESHOT_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ONESHOT_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// The exit code of a run that ran out of time and had found nothing else:
 /// what `--partial-as` gives a `LIMITS-EXCEEDED`.
 #[cfg(unix)]
 static ONESHOT_TIMEOUT_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
 
-/// The run's detections and errors so far, for the exit code of a run the alarm
-/// ends. Cheap enough to call after every file.
-pub(crate) fn note_run(infected: u64, errors: u64) {
+/// The exit code the run has earned so far, for a run the alarm ends. Cheap
+/// enough to call after every file.
+pub(crate) fn note_run(exit_code: u8) {
     #[cfg(unix)]
-    {
-        use std::sync::atomic::Ordering::Relaxed;
-        ONESHOT_INFECTED.store(infected > 0, Relaxed);
-        ONESHOT_ERRORS.store(errors > 0, Relaxed);
-    }
+    ONESHOT_EXIT.store(exit_code.into(), std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(unix))]
-    let _ = (infected, errors);
+    let _ = exit_code;
+}
+
+/// While set, the alarm of a one-shot run only notes that the time is up, for
+/// a folder scan of several files at once to print what is done.
+static ALARM_DEFERRED: AtomicBool = AtomicBool::new(false);
+static TIME_UP: AtomicBool = AtomicBool::new(false);
+/// Results printed by the folder scan, and how many there were when the alarm
+/// last rang: an output that no longer moves ends the run.
+static REPORTED: AtomicU64 = AtomicU64::new(0);
+static REPORTED_AT_ALARM: AtomicU64 = AtomicU64::new(0);
+/// How often the alarm rings again once the time is up.
+#[cfg(unix)]
+const STALL_SECS: libc::c_uint = 5;
+
+/// Put off the end of a one-shot run until the guard is dropped or
+/// [`time_up`] is acted on.
+pub(crate) fn defer_alarm() -> AlarmDeferred {
+    ALARM_DEFERRED.store(true, Ordering::SeqCst);
+    AlarmDeferred
+}
+
+pub(crate) struct AlarmDeferred;
+
+impl Drop for AlarmDeferred {
+    fn drop(&mut self) {
+        ALARM_DEFERRED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether the time limit was reached while the alarm was deferred.
+pub(crate) fn time_up() -> bool {
+    TIME_UP.load(Ordering::SeqCst)
+}
+
+/// One more result of the folder scan is out.
+pub(crate) fn note_reported() {
+    REPORTED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Whether what a run cut short exits with is the error code, 2.
+pub(crate) fn timeout_is_error() -> bool {
+    #[cfg(unix)]
+    return ONESHOT_TIMEOUT_EXIT.load(Ordering::Relaxed) == 2;
+    #[cfg(not(unix))]
+    false
 }
 
 /// The exit code a one-shot run ends with when the alarm cuts it short, by the
-/// same precedence as a run that finished: a detection, then an error, then the
-/// file that ran out of time as `--partial-as` says.
+/// same precedence as a run that finished: a detection (1), an error (2), a
+/// partial file (3), of what was reported and of the file that ran out of time
+/// as `--partial-as` says.
 #[cfg(unix)]
-fn oneshot_exit_code() -> i32 {
+pub(crate) fn oneshot_exit_code() -> i32 {
     use std::sync::atomic::Ordering::Relaxed;
-    if ONESHOT_INFECTED.load(Relaxed) {
-        1
-    } else if ONESHOT_ERRORS.load(Relaxed) {
-        2
-    } else {
-        ONESHOT_TIMEOUT_EXIT.load(Relaxed)
+    match (
+        ONESHOT_EXIT.load(Relaxed),
+        ONESHOT_TIMEOUT_EXIT.load(Relaxed),
+    ) {
+        (0, code) | (code, 0) => code,
+        (a, b) => a.min(b),
     }
 }
 
@@ -2509,11 +2765,22 @@ fn oneshot_exit_code() -> i32 {
 /// Separate from [`on_sigalrm`], which serves a pool worker that a parent will
 /// reap and report on. Here nobody is watching, so the handler has to say what
 /// happened itself, through `write(2)`, the only output an async-signal-safe
-/// handler may use. Async-signal-safe: atomics, `write` and `_exit`.
+/// handler may use. While the alarm is deferred it rings again instead, for as
+/// long as results keep coming out. Async-signal-safe: atomics, `alarm`,
+/// `write` and `_exit`.
 #[cfg(unix)]
 extern "C" fn on_oneshot_alarm(_sig: libc::c_int) {
     const MSG: &[u8] =
         b"exav: scan exceeded --max-scan-secs; the files after it were not scanned\n";
+    if ALARM_DEFERRED.load(Ordering::SeqCst) {
+        let first = !TIME_UP.swap(true, Ordering::SeqCst);
+        let reported = REPORTED.load(Ordering::SeqCst);
+        if REPORTED_AT_ALARM.swap(reported, Ordering::SeqCst) != reported || first {
+            // SAFETY: `alarm` (async-signal-safe) takes a number of seconds.
+            unsafe { libc::alarm(STALL_SECS) };
+            return;
+        }
+    }
     // SAFETY: `write` (async-signal-safe) reads `MSG.len()` bytes of a static
     // into descriptor 2, which needs no precondition: a closed one fails.
     // `_exit` (async-signal-safe) ends the process without running
@@ -2619,8 +2886,8 @@ pub struct SideListener {
     /// Named in the supervisor's log when the child exits.
     pub name: String,
     /// Whether the child hands scans to the workers. The supervisor then opens
-    /// the pool's private socket, which the workers also accept on and only
-    /// such a child is told the path of ([`SideEnv::pool`]).
+    /// the pool's private socket, which the workers accept on and only such a
+    /// child is told the path of ([`SideEnv::pool`]).
     pub scans: bool,
     /// Serves the listener it captured, in the forked child. Once its
     /// generation is retired ([`SideEnv::retire`]) the child finishes what it
@@ -2634,15 +2901,12 @@ pub struct SideListener {
 pub struct SideEnv {
     /// The generation's database, shared copy-on-write.
     pub db: Arc<Scanner>,
-    /// The scan options, fitted to the memory a job is granted. Read by ICAP
-    /// alone.
-    #[cfg_attr(not(feature = "icap"), allow(dead_code))]
+    /// The scan options, fitted to the memory a job is granted.
     pub opts: Arc<ScanOptions>,
     /// The child's generation: see [`await_connection`].
     pub retire: std::os::fd::RawFd,
     /// The pool's private socket, for a listener with
     /// [`scans`](SideListener::scans).
-    #[cfg_attr(not(feature = "icap"), allow(dead_code))]
     pub pool: Option<std::path::PathBuf>,
 }
 
@@ -2712,6 +2976,13 @@ pub(crate) fn await_connection(listener: std::os::fd::RawFd, retire: std::os::fd
     await_any(&[listener], 0, retire).is_some()
 }
 
+/// [`await_connection`] for a listener that takes scans, which a stop ends as a
+/// retirement does. `retire` is -1 where there are no generations.
+#[cfg(unix)]
+pub(crate) fn await_new_work(listener: std::os::fd::RawFd, retire: std::os::fd::RawFd) -> bool {
+    await_until(&[listener], 0, &[retire, stop::drain_fd()]).is_some()
+}
+
 /// Block until one of `listeners` has a connection to accept, and return its
 /// index, or until the generation `retire` belongs to has been retired
 /// (`None`). Of the ones ready, the first from index `first` on, wrapping: a
@@ -2723,15 +2994,22 @@ pub(crate) fn await_any(
     first: usize,
     retire: std::os::fd::RawFd,
 ) -> Option<usize> {
+    await_until(listeners, first, &[retire])
+}
+
+/// [`await_any`], until one of `ends` is readable. A negative one never is.
+#[cfg(unix)]
+fn await_until(
+    listeners: &[std::os::fd::RawFd],
+    first: usize,
+    ends: &[std::os::fd::RawFd],
+) -> Option<usize> {
     let poll_in = |fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
-    let mut fds: Vec<libc::pollfd> = std::iter::once(retire)
-        .chain(listeners.iter().copied())
-        .map(poll_in)
-        .collect();
+    let mut fds: Vec<libc::pollfd> = ends.iter().chain(listeners).copied().map(poll_in).collect();
     loop {
         // SAFETY: `fds` is `fds.len()` valid `pollfd` for the duration of the
         // call.
@@ -2743,12 +3021,12 @@ pub(crate) fn await_any(
             // Let the accept that follows report the failure.
             return Some(first % listeners.len());
         }
-        if fds[0].revents != 0 {
+        if fds[..ends.len()].iter().any(|f| f.revents != 0) {
             return None;
         }
         let ready = (0..listeners.len())
             .map(|i| (first + i) % listeners.len())
-            .find(|&i| fds[1 + i].revents != 0);
+            .find(|&i| fds[ends.len() + i].revents != 0);
         if ready.is_some() {
             return ready;
         }
@@ -2765,6 +3043,9 @@ pub(crate) fn await_any(
 /// served by a child of its own, forked, reaped and reloaded exactly as the
 /// workers are. `updater`, the `--auto-update` child, is reaped and forked
 /// again when it dies, and kept through the reloads.
+///
+/// A stop ([`stop`]) returns the exit code: 0, or 128 plus the signal when a
+/// second one cut it short.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_prefork(
@@ -2776,7 +3057,7 @@ pub fn run_prefork(
     reload_db: &dyn Fn() -> Result<Scanner, String>,
     side: &[SideListener],
     mut updater: Option<Updater>,
-) -> io::Result<()> {
+) -> io::Result<u8> {
     use std::sync::atomic::Ordering;
     // Same SIGPIPE rationale as `run`.
     // SAFETY: `signal` with `SIG_IGN` installs no handler and has no memory
@@ -2787,55 +3068,37 @@ pub fn run_prefork(
 
     // The listeners that scan through the workers have no clamd address of
     // their own to list: ICAP alone is a pool.
-    let fronts = side.iter().any(|s| s.scans);
-    if listeners.is_empty() && !fronts {
+    if listeners.is_empty() && !side.iter().any(|s| s.scans) {
         return Err(io::Error::other("no scan address to serve"));
     }
-    // Every address is bound here, before any fork, and every worker waits on
-    // all of them. `max_connections` is not read: a worker serves one
-    // connection at a time, so the worker count bounds them across addresses.
-    //
-    // Workers wait in `await_any`, not in `accept`: several may wake for one
-    // connection, and the ones that lose the race must not block in accept.
-    let mut listeners = listeners
+    // Every address is bound here, before any fork. The clamd ones are the
+    // front's. It waits in `await_connection`, not in `accept`: the front of a
+    // retired generation shares the socket for a while.
+    let clamd = listeners
         .iter()
         .map(|l| {
             let socket = bind_listener(&l.addr)?;
             socket.set_nonblocking()?;
-            Ok(PoolListener {
+            Ok(front::Front {
                 socket,
                 reads: l.reads,
-                front: false,
+                max_connections: l.max_connections,
+                queue: l.queue,
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    // The workers also accept on a socket only the fronts can reach, which is
-    // where they take the scans the fronts hand them.
-    let private = if fronts {
-        let (socket, private) = PrivateSocket::bind().map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot open the pool's private socket in {} (TMPDIR): {e}",
-                    std::env::temp_dir().display()
-                ),
-            )
-        })?;
-        listeners.push(PoolListener {
-            socket: BoundListener::Unix(socket),
-            reads: Reads {
-                idle: DEFAULT_IDLE,
-                command: None,
-                session: None,
-                reply: None,
-            },
-            front: true,
-        });
-        Some(private)
-    } else {
-        None
-    };
-    let pool_path = private.as_ref().map(PrivateSocket::path);
+    // The workers accept on a socket only the fronts can reach.
+    let (jobs, private) = PrivateSocket::bind().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cannot open the pool's private socket in {} (TMPDIR): {e}",
+                std::env::temp_dir().display()
+            ),
+        )
+    })?;
+    jobs.set_nonblocking(true)?;
+    let pool_path = Some(private.path());
 
     // Warm every lazily-initialised structure BEFORE forking, so all workers
     // share them read-only via COW rather than each building its own copy on
@@ -2868,6 +3131,21 @@ pub fn run_prefork(
 
     let mut db = db;
 
+    // The clamd front is a child like the others that serve a listener, and
+    // is re-forked with them on a reload.
+    let front = (!clamd.is_empty()).then(|| {
+        front::side_listener(
+            clamd,
+            front::Settings {
+                allow_shutdown: cfg.allow_shutdown,
+                allow_http_scan: cfg.allow_http_scan,
+                // The uploads it holds in memory take what one scan may.
+                upload_ram: cfg.max_memory_bytes,
+            },
+        )
+    });
+    let side: Vec<&SideListener> = front.iter().chain(side).collect();
+
     // Bound the POOL, not just each worker.
     //
     // `RLIMIT_AS` is per process, so N workers at a B-byte budget permit N*B in
@@ -2898,10 +3176,12 @@ pub fn run_prefork(
     DAEMON_MAX_WORKERS.store(cfg.workers.max(1), Ordering::Relaxed);
 
     arm_wakeup()?;
+    // Before the first fork, so that every child sees a stop begin.
+    stop::arm(cfg.shutdown_wait)?;
     // SAFETY: these handlers are async-signal-safe, as their docs say.
     unsafe {
-        install_handler(libc::SIGTERM, on_shutdown);
-        install_handler(libc::SIGINT, on_shutdown);
+        install_handler(libc::SIGTERM, stop::on_stop_signal);
+        install_handler(libc::SIGINT, stop::on_stop_signal);
         install_handler(libc::SIGHUP, on_sighup);
         install_handler(libc::SIGUSR2, on_sigusr2);
         install_handler(libc::SIGCHLD, on_sigchld);
@@ -2918,32 +3198,43 @@ pub fn run_prefork(
     let mut reporter = crate::metrics::Reporter::new(cfg.metrics_interval);
     let mut r#gen = Generation::new()?;
     let mut children = std::collections::HashSet::new();
-    for _ in 0..cfg.workers {
-        children.insert(spawn_worker(&listeners, &db, &opts, &cfg, &r#gen)?);
-    }
-    let mut side_pids: Vec<Option<libc::pid_t>> = Vec::with_capacity(side.len());
-    for s in side {
-        side_pids.push(Some(spawn_side(
-            s,
-            &db,
-            &opts,
-            &r#gen,
-            pool_path.as_deref(),
-        )?));
-    }
+    let mut side_pids: Vec<Option<libc::pid_t>> = vec![None; side.len()];
+    // Fork what the pool lacks. While stopping, the workers only: a listener
+    // that is gone has finished.
+    let fill = |children: &mut std::collections::HashSet<libc::pid_t>,
+                side_pids: &mut [Option<libc::pid_t>],
+                db: &Arc<Scanner>,
+                r#gen: &Generation,
+                listeners: bool|
+     -> io::Result<()> {
+        while children.len() < cfg.workers {
+            children.insert(spawn_worker(&jobs, db, &opts, &cfg, r#gen)?);
+        }
+        for (slot, s) in side_pids.iter_mut().zip(&side) {
+            if slot.is_none() && listeners {
+                *slot = Some(spawn_side(s, db, &opts, r#gen, pool_path.as_deref())?);
+            }
+        }
+        Ok(())
+    };
+    fill(&mut children, &mut side_pids, &db, &r#gen, true)?;
+    // When a stop stops waiting, once one has begun. `Some(None)`: a wait past
+    // the range of the clock.
+    let mut stop_end: Option<Option<std::time::Instant>> = None;
+    // Whether the last attempt at it failed.
+    let mut short = false;
     // Children of retired generations, still finishing their last job. They
     // are reaped but not replaced, and stopped once their grace has passed.
     let mut retiring: std::collections::HashMap<libc::pid_t, Retiring> =
         std::collections::HashMap::new();
     let grace = retire_grace(cfg.max_scan_time);
 
-    // Supervisor: reap exited workers and respawn to keep the count constant,
-    // reload signatures on request, until a shutdown signal arrives.
-    loop {
-        if SHUTDOWN.load(Ordering::Relaxed) {
-            break;
-        }
+    // A reload asked for and not yet made, and whether its wait was logged.
+    let (mut reload_wanted, mut wait_said) = (false, false);
 
+    // Supervisor: reap exited workers and respawn to keep the count constant,
+    // reload signatures on request, until a stop has nothing left to wait for.
+    loop {
         // Reap any exited children without blocking, so we can also service
         // reloads and the data-dir poll in this loop.
         loop {
@@ -2971,27 +3262,48 @@ pub fn run_prefork(
                     children.remove(&pid);
                 }
             }
-            log_child_exit(
-                pid,
-                status,
-                which.map_or("worker", |i| side[i].name.as_str()),
-                false,
-            );
-            if !SHUTDOWN.load(Ordering::Relaxed) {
-                match which {
-                    Some(i) => {
-                        side_pids[i] = Some(spawn_side(
-                            &side[i],
-                            &db,
-                            &opts,
-                            &r#gen,
-                            pool_path.as_deref(),
-                        )?);
-                    }
-                    None => {
-                        children.insert(spawn_worker(&listeners, &db, &opts, &cfg, &r#gen)?);
-                    }
+            // A listener that is done while stopping is not news.
+            if which.is_none() || status != 0 || stop::requests() == 0 {
+                log_child_exit(
+                    pid,
+                    status,
+                    which.map_or("worker", |i| side[i].name.as_str()),
+                    false,
+                );
+            }
+        }
+
+        if stop::requests() > 0 {
+            let end = *stop_end.get_or_insert_with(|| {
+                eprintln!(
+                    "exav: stopping: waiting up to {}s for what is being served",
+                    cfg.shutdown_wait.as_secs()
+                );
+                std::time::Instant::now().checked_add(cfg.shutdown_wait)
+            });
+            let listening = side_pids
+                .iter()
+                .zip(&side)
+                .any(|(pid, s)| s.scans && pid.is_some())
+                || retiring.values().any(|r| r.scans);
+            if stop::requests() > 1
+                || !listening
+                || end.is_some_and(|end| std::time::Instant::now() >= end)
+            {
+                break;
+            }
+        }
+        let stopping = stop_end.is_some();
+
+        // A fork that fails (the limit on processes, no memory) is tried again:
+        // the children there are go on serving.
+        match fill(&mut children, &mut side_pids, &db, &r#gen, !stopping) {
+            Ok(()) => short = false,
+            Err(e) => {
+                if !short {
+                    eprintln!("exav: cannot fork a child of the pool, trying again: {e}");
                 }
+                short = true;
             }
         }
 
@@ -3013,9 +3325,33 @@ pub fn run_prefork(
         // Reload trigger: an explicit RELOAD/SIGUSR2, or the data dir changed on
         // disk (a sidecar wrote it). Coalesce both into one reload per tick.
         let disk_changed = datadir.as_mut().is_some_and(Watch::changed);
-        if RELOAD_REQUESTED.swap(false, Ordering::Relaxed) || disk_changed {
-            match reload_db() {
-                Ok(new_db) => {
+        reload_wanted |= RELOAD_REQUESTED.swap(false, Ordering::Relaxed) || disk_changed;
+        // Two generations at most: with a retired child still alive the reload
+        // waits, and all that is asked meanwhile is that one. The child's exit
+        // (SIGCHLD) wakes this loop. A stop drops it.
+        reload_wanted &= !stopping;
+        if reload_wanted && !retiring.is_empty() {
+            if !wait_said {
+                eprintln!("exav: a reload waits for the previous generation to finish");
+                wait_said = true;
+            }
+        } else if reload_wanted {
+            (reload_wanted, wait_said) = (false, false);
+            stop::reload_begins();
+            let loaded = reload_db().and_then(|new_db| {
+                let next = Generation::new().map_err(|e| e.to_string())?;
+                Ok((new_db, next))
+            });
+            // A stop that began during the load has been waiting since.
+            if let Some(left) = stop::reload_ends() {
+                stop_end = Some(std::time::Instant::now().checked_add(left));
+            }
+            if stop::requests() > 0 {
+                eprintln!("exav: stopping: the reload is dropped");
+                continue;
+            }
+            match loaded {
+                Ok((new_db, next)) => {
                     eprintln!(
                         "exav: reloading signatures ({} known)",
                         new_db.signature_count()
@@ -3029,25 +3365,22 @@ pub fn run_prefork(
                     // write end. The side listener goes with them, which is the
                     // whole of its signature swap: it comes back forked from
                     // the new database.
-                    r#gen = Generation::new()?;
+                    r#gen = next;
                     let since = std::time::Instant::now();
                     retiring.extend(
                         children
                             .drain()
-                            .map(|pid| (pid, Retiring::new(None, since))),
+                            .map(|pid| (pid, Retiring::new(None, false, since))),
                     );
-                    for (slot, s) in side_pids.iter_mut().zip(side) {
+                    for (slot, s) in side_pids.iter_mut().zip(&side) {
                         retiring.extend(
-                            slot.take()
-                                .map(|pid| (pid, Retiring::new(Some(s.name.clone()), since))),
+                            slot.take().map(|pid| {
+                                (pid, Retiring::new(Some(s.name.clone()), s.scans, since))
+                            }),
                         );
                     }
-                    for _ in 0..cfg.workers {
-                        children.insert(spawn_worker(&listeners, &db, &opts, &cfg, &r#gen)?);
-                    }
-                    for (slot, s) in side_pids.iter_mut().zip(side) {
-                        *slot = Some(spawn_side(s, &db, &opts, &r#gen, pool_path.as_deref())?);
-                    }
+                    // The new children, at once.
+                    continue;
                 }
                 Err(e) => {
                     eprintln!("exav: signature reload failed, keeping current DB: {e}");
@@ -3060,7 +3393,12 @@ pub fn run_prefork(
         // the old signatures it serves, alive indefinitely.
         let now = std::time::Instant::now();
         let mut tick = SUPERVISOR_TICK;
-        if let Some(wait) = updater.as_mut().and_then(|u| u.due(&r#gen)) {
+        if short {
+            tick = tick.min(Duration::from_secs(1));
+        }
+        if let Some(Some(end)) = stop_end {
+            tick = tick.min(end.saturating_duration_since(now));
+        } else if let Some(wait) = updater.as_mut().and_then(|u| u.due(&r#gen)) {
             tick = tick.min(wait);
         }
         if let Some(r) = reporter.as_mut() {
@@ -3090,15 +3428,46 @@ pub fn run_prefork(
         nap(tick);
     }
 
-    // Graceful teardown: signal every child, then reap them.
-    let all: Vec<libc::pid_t> = children
+    // Teardown. The listeners that scan go first, those that are still there,
+    // so that each answers the requests it holds before the workers scanning
+    // them are stopped. The health listener goes last: it answers until then.
+    let side_children = |scans: bool| -> Vec<libc::pid_t> {
+        let current = side_pids
+            .iter()
+            .zip(&side)
+            .filter(|(_, s)| s.scans == scans)
+            .filter_map(|(pid, _)| *pid);
+        let old = retiring
+            .iter()
+            .filter(|(_, r)| r.name.is_some() && r.scans == scans)
+            .map(|(&pid, _)| pid);
+        current.chain(old).collect()
+    };
+    stop_children(&side_children(true));
+    let others: Vec<libc::pid_t> = children
         .iter()
         .copied()
-        .chain(side_pids.iter().flatten().copied())
-        .chain(retiring.keys().copied())
+        .chain(
+            retiring
+                .iter()
+                .filter(|(_, r)| r.name.is_none())
+                .map(|(&pid, _)| pid),
+        )
         .chain(updater.as_mut().and_then(Updater::take))
         .collect();
-    for &pid in &all {
+    stop_children(&others);
+    stop_children(&side_children(false));
+    Ok(if stop::requests() > 1 {
+        stop::forced_exit_code()
+    } else {
+        0
+    })
+}
+
+/// Send each child `SIGTERM`, then reap them all.
+#[cfg(unix)]
+fn stop_children(pids: &[libc::pid_t]) {
+    for &pid in pids {
         // SAFETY: `kill` has no memory precondition. `pid` is a child of this
         // process that has not been reaped, so the number cannot have been
         // reused.
@@ -3106,14 +3475,14 @@ pub fn run_prefork(
             libc::kill(pid, libc::SIGTERM);
         }
     }
-    for &pid in &all {
+    for &pid in pids {
         let mut status: libc::c_int = 0;
+        // Another child's `SIGCHLD` interrupts the wait.
         // SAFETY: `waitpid` writes the local `status`.
-        unsafe {
-            libc::waitpid(pid, &mut status, 0);
-        }
+        while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
     }
-    Ok(())
 }
 
 /// Ask the kernel to kill this process when its parent goes.
@@ -3179,7 +3548,7 @@ fn spawn_side(
     // which does not say whether that is still the process that forked it.
     let supervisor = std::process::id() as libc::pid_t;
     // SAFETY: as in `spawn_worker`.
-    let pid = unsafe { libc::fork() };
+    let pid = unsafe { fork_child() };
     match pid {
         -1 => Err(io::Error::last_os_error()),
         0 => {
@@ -3258,7 +3627,7 @@ impl Updater {
         // A fork that fails is tried again no sooner than one that dies.
         self.since = Instant::now();
         // SAFETY: as in `spawn_worker`.
-        let pid = unsafe { libc::fork() };
+        let pid = unsafe { fork_child() };
         match pid {
             -1 => Err(io::Error::last_os_error()),
             0 => {
@@ -3337,7 +3706,7 @@ impl Drop for Updater {
 
 #[cfg(unix)]
 fn spawn_worker(
-    listeners: &[PoolListener],
+    jobs: &std::os::unix::net::UnixListener,
     db: &Arc<Scanner>,
     opts: &Arc<ScanOptions>,
     cfg: &PoolConfig,
@@ -3353,21 +3722,21 @@ fn spawn_worker(
     // in the child of a process that has one thread. The supervisor starts
     // none: `--auto-update`'s periodic check is a child of its own
     // ([`Updater`]).
-    let pid = unsafe { libc::fork() };
+    let pid = unsafe { fork_child() };
     match pid {
         -1 => Err(io::Error::last_os_error()),
-        0 => worker_main(listeners, db, opts, cfg, supervisor, r#gen.enter()), // never returns
+        0 => worker_main(jobs, db, opts, cfg, supervisor, r#gen.enter()), // never returns
         n => Ok(n),
     }
 }
 
-/// A worker process: bound by the kernel limits, it accepts and serves
-/// connections one at a time until it hits its job limit or its generation
-/// `retire` is retired (then exits cleanly, and the supervisor replaces it in
-/// the first case only). Never returns.
+/// A worker process: bound by the kernel limits, it takes the fronts' jobs one
+/// at a time until it hits its job limit or its generation `retire` is retired
+/// (then exits cleanly, and the supervisor replaces it in the first case only).
+/// Never returns.
 #[cfg(unix)]
 fn worker_main(
-    listeners: &[PoolListener],
+    jobs: &std::os::unix::net::UnixListener,
     db: &Scanner,
     opts: &ScanOptions,
     cfg: &PoolConfig,
@@ -3400,6 +3769,8 @@ fn worker_main(
         install_handler(libc::SIGXCPU, on_sigxcpu);
         // Report an allocation failure to the client instead of dying silently.
         install_handler(libc::SIGABRT, on_sigabrt);
+        // Before anything asks for the signal, whose default ends the process.
+        install_restarting_handler(libc::SIGIO, on_sigio);
     }
     // Replace the handlers inherited from the supervisor, so its flag-setting
     // handlers don't fire here.
@@ -3420,138 +3791,51 @@ fn worker_main(
         set_timer(std::time::Duration::ZERO);
         IN_JOB.store(false, std::sync::atomic::Ordering::Relaxed);
     };
-    // A `RELOAD` command reaches a worker, not the supervisor; forward it by
-    // signalling the parent, which owns the pool and does the re-fork.
-    let reload = || {
-        let parent = std::os::unix::process::parent_id() as libc::pid_t;
-        // SAFETY: `kill` has no memory precondition.
-        unsafe { libc::kill(parent, libc::SIGUSR2) };
-    };
-    // `SHUTDOWN` likewise forwards to the supervisor (SIGTERM → graceful
-    // teardown of the whole pool). Disabled → report it wasn't honoured.
-    let allow_shutdown = cfg.allow_shutdown;
-    SHUTDOWN_ALLOWED.store(allow_shutdown, Ordering::Relaxed);
-    let allow_http_scan = cfg.allow_http_scan;
-    let shutdown = move || -> bool {
-        if allow_shutdown {
-            let parent = std::os::unix::process::parent_id() as libc::pid_t;
-            // SAFETY: `kill` has no memory precondition.
-            unsafe { libc::kill(parent, libc::SIGTERM) };
-            true
-        } else {
-            false
-        }
-    };
-
-    let mut jobs = 0u64;
-    let fds: Vec<std::os::fd::RawFd> = listeners.iter().map(|l| l.socket.as_raw_fd()).collect();
-    // Where the next wait starts looking, moved on after each wake so that no
-    // address is left behind another that always has a connection waiting.
-    let mut turn = 0usize;
+    let mut served = 0u64;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(jobs);
     // Out of descriptors or memory, which the connections closing give back:
     // the worker waits and accepts again, as the in-process listener does,
     // rather than exit and cost a fork.
     let mut backoff = AcceptBackoff::default();
     loop {
-        let Some(ready) = await_any(&fds, turn, retire) else {
+        if !await_connection(fd, retire) {
             // SAFETY: `_exit` has no memory precondition; it ends this child
             // without running the destructors of the frames it inherited.
             unsafe { libc::_exit(0) }
+        }
+        let stream = match jobs.accept() {
+            Ok((stream, _)) => stream,
+            // Another worker took the connection this one woke for, or a
+            // transient failure.
+            Err(e) if backoff.again_after(&e, lost_accept_race(&e)) => continue,
+            Err(e) => {
+                eprintln!("exav: worker accept error: {e}");
+                // SAFETY: as at the top of the loop.
+                unsafe { libc::_exit(1) }
+            }
         };
-        turn = ready + 1;
-        let reads = listeners[ready].reads;
+        backoff.reset();
         // The listener is non-blocking, and on some systems an accepted socket
         // inherits that; a job's reads are written for a blocking one.
-        let outcome: io::Result<()> = match &listeners[ready].socket {
-            BoundListener::Unix(l) => match l.accept() {
-                Ok((stream, _)) => {
-                    backoff.reset();
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(reads.idle));
-                    let _ = stream.set_write_timeout(Some(reads.idle));
-                    // Record the fd so `on_sigabrt` can answer on this connection
-                    // if the scan aborts, instead of closing without a word.
-                    CURRENT_CONN_FD.store(
-                        std::os::fd::AsRawFd::as_raw_fd(&stream),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let r = if listeners[ready].front {
-                        serve_front(&stream, db, opts, &arm, &disarm)
-                    } else {
-                        let reader = AncillaryReader::new(&stream);
-                        handle_conn(
-                            reader,
-                            &stream,
-                            db,
-                            opts,
-                            &arm,
-                            &disarm,
-                            &reload,
-                            &shutdown,
-                            allow_http_scan,
-                            reads,
-                        )
-                    };
-                    CURRENT_CONN_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
-                    disarm(); // ensure the timer is off between connections
-                    r
-                }
-                // Another worker took the connection this one woke for, or a
-                // transient failure.
-                Err(e) if backoff.again_after(&e, lost_accept_race(&e)) => continue,
-                Err(e) => {
-                    eprintln!("exav: worker accept error: {e}");
-                    // SAFETY: as at the top of the loop.
-                    unsafe { libc::_exit(1) }
-                }
-            },
-            BoundListener::Tcp(l) => match l.accept() {
-                Ok((stream, _)) => {
-                    backoff.reset();
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(reads.idle));
-                    let _ = stream.set_write_timeout(Some(reads.idle));
-                    // As on the Unix path: without the fd, `on_sigabrt` has
-                    // nowhere to send its last word and an aborted scan closes
-                    // the connection in silence. TCP is the transport a
-                    // containerised daemon serves on, which is where an
-                    // unexplained silence costs the most.
-                    CURRENT_CONN_FD.store(
-                        std::os::fd::AsRawFd::as_raw_fd(&stream),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let s = TcpListenerStream(stream);
-                    let r = handle_conn(
-                        &s,
-                        &s,
-                        db,
-                        opts,
-                        &arm,
-                        &disarm,
-                        &reload,
-                        &shutdown,
-                        allow_http_scan,
-                        reads,
-                    );
-                    CURRENT_CONN_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
-                    disarm();
-                    r
-                }
-                Err(e) if backoff.again_after(&e, lost_accept_race(&e)) => continue,
-                Err(e) => {
-                    eprintln!("exav: worker accept error: {e}");
-                    // SAFETY: as at the top of the loop.
-                    unsafe { libc::_exit(1) }
-                }
-            },
-        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(DEFAULT_IDLE));
+        let _ = stream.set_write_timeout(Some(DEFAULT_IDLE));
+        // Record the fd so `on_sigabrt` can answer on this connection if the
+        // scan aborts, instead of closing without a word.
+        CURRENT_CONN_FD.store(
+            std::os::fd::AsRawFd::as_raw_fd(&stream),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let outcome = serve_job(&stream, db, opts, cfg.allow_http_scan, &arm, &disarm);
+        CURRENT_CONN_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
+        disarm(); // ensure the timer is off between jobs
         if let Err(e) = outcome
             && !is_benign_disconnect(&e)
         {
             eprintln!("exav: connection error: {e}");
         }
-        jobs += 1;
-        if cfg.max_jobs != 0 && jobs >= cfg.max_jobs {
+        served += 1;
+        if cfg.max_jobs != 0 && served >= cfg.max_jobs {
             // Recycle: the supervisor respawns from a clean parent.
             // SAFETY: as at the top of the loop.
             unsafe { libc::_exit(0) }
@@ -3561,27 +3845,39 @@ fn worker_main(
 
 // ──────────────── scans handed to the pool by a front (Unix) ────────────────
 //
-// A protocol whose connections are long-lived (ICAP) is held by a child of its
-// own, which receives each object and hands the scan to a worker as a job. The
-// job travels on a socket only the pool's processes can reach (the workers
-// accept on it beside their clamd addresses), one connection per job, so the
+// A protocol's connections are held by a child of its own (a front), for clamd
+// and for ICAP, which receives each object or command and hands the scan to a
+// worker as a job. The job travels on a socket only the pool's processes can
+// reach, which is all the workers accept on, one connection per job, so the
 // worker that takes it serves that scan and no other, under the limits of any
 // other job, and `--max-jobs-per-worker` counts scans.
 //
-//   front -> worker   zEXJOB <header>\0    with the body's descriptor attached
-//                                          (SCM_RIGHTS) when the header says `fd`
+//   front -> worker   zEXJOB <header>\0    then, for a clamd command, one byte
+//                                          carrying the client's descriptor
 //   worker -> front   STARTED\0            the job is a worker's, scanning begins
-//   front -> worker   <u32 len><data>…<u32 0>   the body, when it is not a descriptor
-//   worker -> front   {"v":1,"status":…}\0 the verdict, in EXINSTREAM's words
+//   front -> worker   the payloads         what the command or object is made of
+//   worker -> front   one record           the answer
 //
-// The header is one JSON object ([`JobHeader`]). `STARTED` is what lets the
-// front tell a job that waits for a worker (the connection is accepted by the
-// kernel whether or not one is free) from one that is being scanned.
+// The header is one JSON object: an ICAP object ([`JobHeader`]) or a clamd
+// command ([`ClientJob`]). A payload is a byte `0`, a `<u64 len>` and the
+// bytes, or a byte `1` carrying a descriptor. For an ICAP object the answer is
+// the verdict in EXINSTREAM's words; for a clamd command the worker writes the
+// replies to the client itself and answers `DONE`, `GONE` when it could not
+// (or a limit stopped it, and it said so to the client), or [`UNREAD`] and why
+// when it wrote nothing because the command did not reach it.
+// `STARTED` is what lets the front tell a job that waits for a worker (the
+// connection is accepted by the kernel whether or not one is free) from one
+// that is being scanned.
 
 /// The verb of a front's job. Served on the pool's private socket only: no
 /// other listener has it, and the private socket serves nothing else.
 #[cfg(unix)]
 const JOB_VERB: &str = "EXJOB";
+
+/// How a worker's answer starts when it could not read a clamd command from
+/// its front.
+#[cfg(unix)]
+const UNREAD: &str = "the scan job could not be read:";
 
 /// The object a worker is told to scan for a front.
 #[cfg(unix)]
@@ -3596,22 +3892,47 @@ struct JobHeader {
     unread: bool,
     /// Why the front holds only part of the object, when it does.
     short: Option<String>,
-    /// The head of a preview, scanned for an early verdict and not counted as
-    /// a scan of its own.
-    early: bool,
-    /// The body is the descriptor passed with the header, and not the chunks
-    /// that follow it.
-    fd: bool,
+    /// The content coding the object's HTTP message says it is in.
+    coded: Coded,
+    /// The answer goes to the client as it is: the worker applies
+    /// `--partial-as`, and the name is a label only.
+    as_exinstream: bool,
+    /// The scan is dropped if the front closes the job's connection, which it
+    /// does when its client leaves.
+    cancel_on_close: bool,
+    /// After the verdict record, the worker draws the object and sends the
+    /// picture ([`thumbnail::send`]).
+    thumbnail: Option<thumbnail::Size>,
+    /// The object is not scanned: only its picture is wanted.
+    picture_only: bool,
 }
 
 #[cfg(unix)]
 impl JobHeader {
-    fn parse(arg: &[u8]) -> Result<Self, String> {
-        let v: serde_json::Value =
-            serde_json::from_slice(arg).map_err(|e| format!("the job header is not JSON: {e}"))?;
+    fn read(v: &serde_json::Value) -> Result<Self, String> {
         let text = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
         let flag = |key: &str| v.get(key).and_then(|x| x.as_bool()).unwrap_or(false);
+        let range = match v.get("range").and_then(|x| x.as_str()) {
+            Some("start") => Some(Range::FromStart),
+            Some("later") => Some(Range::Later),
+            _ => None,
+        };
+        let mut coded = Coded::listing(&text("encoding").unwrap_or_default(), range);
+        if let Some(listed) = v.get("listed").and_then(|x| x.as_u64()) {
+            coded.listed = usize::try_from(listed).unwrap_or(usize::MAX);
+        }
+        coded.form = v
+            .get("form")
+            .filter(|f| !f.is_null())
+            .map(|f| crate::coded::Form {
+                boundary: f
+                    .get("boundary")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string),
+                repeated: f.get("repeated").and_then(|x| x.as_bool()).unwrap_or(false),
+            });
         Ok(Self {
+            coded,
             name: text("name"),
             size: v
                 .get("size")
@@ -3619,16 +3940,20 @@ impl JobHeader {
                 .ok_or_else(|| "the job header has no size".to_string())?,
             unread: flag("unread"),
             short: text("short"),
-            early: flag("early"),
-            fd: match v.get("body").and_then(|x| x.as_str()) {
-                Some("fd") => true,
-                Some("stream") => false,
-                _ => return Err("the job header does not say how the body comes".to_string()),
+            as_exinstream: flag("as_exinstream"),
+            cancel_on_close: flag("cancel_on_close"),
+            thumbnail: match v.get("thumbnail").filter(|t| !t.is_null()) {
+                None => None,
+                Some(t) => Some(
+                    t.as_str()
+                        .and_then(thumbnail::Size::parse)
+                        .ok_or_else(|| "the job header has a bad thumbnail size".to_string())?,
+                ),
             },
+            picture_only: flag("picture_only"),
         })
     }
 
-    #[cfg(feature = "icap")]
     fn to_json(&self) -> String {
         serde_json::json!({
             "v": 1,
@@ -3636,8 +3961,20 @@ impl JobHeader {
             "size": self.size,
             "unread": self.unread,
             "short": self.short,
-            "early": self.early,
-            "body": if self.fd { "fd" } else { "stream" },
+            "as_exinstream": self.as_exinstream,
+            "cancel_on_close": self.cancel_on_close,
+            "thumbnail": self.thumbnail.map(|s| format!("{}x{}", s.width, s.height)),
+            "picture_only": self.picture_only,
+            "encoding": self.coded.names(),
+            "listed": self.coded.listed,
+            "range": self.coded.range.map(|r| match r {
+                Range::FromStart => "start",
+                Range::Later => "later",
+            }),
+            "form": self.coded.form.as_ref().map(|f| serde_json::json!({
+                "boundary": f.boundary,
+                "repeated": f.repeated,
+            })),
         })
         .to_string()
     }
@@ -3647,18 +3984,325 @@ impl JobHeader {
 #[cfg(unix)]
 const UNNAMED_OBJECT: &str = "<icap object>";
 
-/// Serve one front's job on the private socket: read it, say `STARTED`, scan
-/// the object under the job's limits, and answer with the verdict.
-///
-/// The verdict is [`verdict_json`]'s, as `EXINSTREAM` gives it, except that
-/// `--partial-as` is not applied: the front applies it, because what it does
-/// with a partial (pass it with a note, block it) depends on what the front
-/// still holds of the object.
+/// The [`Work`] a clamd front hands to a worker, and how to answer the client.
 #[cfg(unix)]
-fn serve_front(
+#[derive(Debug, PartialEq)]
+struct ClientJob {
+    kind: ClientKind,
+    /// The command's id in an `IDSESSION`.
+    id: Option<u64>,
+    delim: Delim,
+    /// `?reply-secs=`, what the writes of the reply may wait.
+    reply: Option<Duration>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum ClientKind {
+    Line,
+    Stream,
+    Located,
+    Files { count: usize, truncated: bool },
+    Fildes,
+}
+
+/// Ask the supervisor, this process's parent, to reload the signatures.
+#[cfg(unix)]
+fn request_reload_of_parent() {
+    let parent = std::os::unix::process::parent_id() as libc::pid_t;
+    // SAFETY: `kill` has no memory precondition.
+    unsafe { libc::kill(parent, libc::SIGUSR2) };
+}
+
+#[cfg(unix)]
+impl ClientJob {
+    fn new(work: &Work, id: Option<u64>, delim: Delim, reply: Option<Duration>) -> Self {
+        let kind = match work {
+            Work::Line(_) => ClientKind::Line,
+            Work::Stream(_) => ClientKind::Stream,
+            Work::Located(_) => ClientKind::Located,
+            Work::Files { files, truncated } => ClientKind::Files {
+                count: files.len(),
+                truncated: *truncated,
+            },
+            Work::Fildes(_) => ClientKind::Fildes,
+            // Not sent as a clamd job: the front answers it
+            // ([`picture_for_client`]).
+            Work::Thumbnail { .. } => ClientKind::Located,
+        };
+        Self {
+            kind,
+            id,
+            delim,
+            reply,
+        }
+    }
+
+    /// The reply that says the work was not done, in the form of its command's.
+    fn error(&self, why: &str) -> String {
+        match self.kind {
+            ClientKind::Located | ClientKind::Files { .. } => json_error(why),
+            ClientKind::Stream => format!("stream: {why} ERROR"),
+            ClientKind::Line | ClientKind::Fildes => format!("{why} ERROR"),
+        }
+    }
+
+    fn read(v: &serde_json::Value) -> Result<Self, String> {
+        let number = |key: &str| v.get(key).and_then(|x| x.as_u64());
+        let kind = match v.get("work").and_then(|x| x.as_str()) {
+            Some("line") => ClientKind::Line,
+            Some("stream") => ClientKind::Stream,
+            Some("located") => ClientKind::Located,
+            Some("files") => ClientKind::Files {
+                count: number("count")
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "the job header has no file count".to_string())?,
+                truncated: v.get("truncated").and_then(|x| x.as_bool()) == Some(true),
+            },
+            Some("fildes") => ClientKind::Fildes,
+            _ => return Err("the job header names no work".to_string()),
+        };
+        Ok(Self {
+            kind,
+            id: number("id"),
+            delim: match v.get("delim").and_then(|x| x.as_str()) {
+                Some("n") => Delim::Newline,
+                _ => Delim::Null,
+            },
+            reply: number("reply_ms").map(Duration::from_millis),
+        })
+    }
+
+    fn to_json(&self) -> String {
+        let (work, count, truncated) = match self.kind {
+            ClientKind::Line => ("line", None, false),
+            ClientKind::Stream => ("stream", None, false),
+            ClientKind::Located => ("located", None, false),
+            ClientKind::Files { count, truncated } => ("files", Some(count), truncated),
+            ClientKind::Fildes => ("fildes", None, false),
+        };
+        serde_json::json!({ "clamd": {
+            "work": work,
+            "count": count,
+            "truncated": truncated,
+            "id": self.id,
+            "delim": match self.delim {
+                Delim::Newline => "n",
+                Delim::Null => "z",
+            },
+            "reply_ms": self.reply.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }})
+        .to_string()
+    }
+}
+
+/// What a job header asks for.
+#[cfg(unix)]
+enum Assignment {
+    Object(JobHeader),
+    Client(ClientJob),
+}
+
+#[cfg(unix)]
+impl Assignment {
+    fn parse(arg: &[u8]) -> Result<Self, String> {
+        let v: serde_json::Value =
+            serde_json::from_slice(arg).map_err(|e| format!("the job header is not JSON: {e}"))?;
+        match v.get("clamd") {
+            Some(client) => ClientJob::read(client).map(Assignment::Client),
+            None => JobHeader::read(&v).map(Assignment::Object),
+        }
+    }
+}
+
+/// What a front sends for one part of a job.
+#[cfg(unix)]
+enum Payload {
+    Bytes(Vec<u8>),
+    File(File),
+}
+
+#[cfg(unix)]
+const PAYLOAD_BYTES: u8 = 0;
+#[cfg(unix)]
+const PAYLOAD_FILE: u8 = 1;
+
+#[cfg(unix)]
+fn send_bytes(mut stream: &std::os::unix::net::UnixStream, bytes: &[u8]) -> io::Result<()> {
+    let mut head = vec![PAYLOAD_BYTES];
+    head.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    stream.write_all(&head)?;
+    stream.write_all(bytes)
+}
+
+#[cfg(unix)]
+fn send_file(stream: &std::os::unix::net::UnixStream, file: &File) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    send_fd_command(stream, &[PAYLOAD_FILE], &[file.as_fd()])
+}
+
+/// A payload held by a front: its file when it spilled, its bytes otherwise.
+#[cfg(unix)]
+fn send_payload(
+    stream: &std::os::unix::net::UnixStream,
+    payload: &StreamPayload,
+) -> io::Result<()> {
+    match payload {
+        StreamPayload::Mem(v) => send_bytes(stream, v),
+        StreamPayload::Disk(tmp, _) => send_file(stream, &tmp.reopen()?),
+        StreamPayload::Passed(f, _) => send_file(stream, &rewound(f)?),
+    }
+}
+
+/// The front's payloads, read unbuffered and by their exact lengths, so that a
+/// descriptor is taken with the byte that carries it.
+#[cfg(unix)]
+type JobReader<'a> = BufReader<AncillaryReader<'a>>;
+
+#[cfg(unix)]
+fn read_payload(reader: &mut JobReader<'_>) -> io::Result<Payload> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+    let mut tag = [0u8; 1];
+    reader.read_exact(&mut tag)?;
+    match tag[0] {
+        PAYLOAD_BYTES => {
+            let mut len = [0u8; 8];
+            reader.read_exact(&mut len)?;
+            let len = u64::from_be_bytes(len);
+            // The front holds this many: growing to them would take twice that.
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))?;
+            (&mut *reader).take(len).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(Payload::Bytes(bytes))
+        }
+        PAYLOAD_FILE => match reader.get_mut().take_held() {
+            Passed::One(file) => Ok(Payload::File(file)),
+            _ => Err(bad("the job's payload came without its file descriptor")),
+        },
+        _ => Err(bad("the job's payload is not framed")),
+    }
+}
+
+/// `payload` as the worker scans it.
+#[cfg(unix)]
+fn held_of(payload: Payload, short: Option<String>) -> io::Result<Held> {
+    let payload = match payload {
+        Payload::Bytes(bytes) => StreamPayload::Mem(bytes),
+        Payload::File(file) => {
+            let len = file.metadata()?.len();
+            StreamPayload::Passed(file, len)
+        }
+    };
+    Ok(Held { payload, short })
+}
+
+#[cfg(unix)]
+fn upload_json(name: Option<&str>, upload: &Upload) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "total": upload.total,
+        "unread": upload.rest == Rest::Unread,
+        "cut": upload.cut,
+        "short": upload.held.short,
+    })
+}
+
+#[cfg(unix)]
+fn send_upload(
+    stream: &std::os::unix::net::UnixStream,
+    name: Option<&str>,
+    upload: &Upload,
+) -> io::Result<()> {
+    send_bytes(stream, upload_json(name, upload).to_string().as_bytes())?;
+    send_payload(stream, &upload.held.payload)
+}
+
+/// One upload as [`send_upload`] wrote it, and its name when it has one.
+#[cfg(unix)]
+fn read_upload(reader: &mut JobReader<'_>) -> io::Result<(String, Upload)> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the job's upload is not described",
+        )
+    };
+    let Payload::Bytes(meta) = read_payload(reader)? else {
+        return Err(bad());
+    };
+    let v: serde_json::Value = serde_json::from_slice(&meta).map_err(|_| bad())?;
+    let flag = |key: &str| v.get(key).and_then(|x| x.as_bool()).unwrap_or(false);
+    let text = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let total = v.get("total").and_then(|x| x.as_u64()).ok_or_else(bad)?;
+    let held = held_of(read_payload(reader)?, text("short"))?;
+    let upload = Upload {
+        held,
+        total,
+        rest: match flag("unread") {
+            true => Rest::Unread,
+            false => Rest::Read,
+        },
+        cut: flag("cut"),
+        _ram: RamCharge::default(),
+    };
+    Ok((text("name").unwrap_or_default(), upload))
+}
+
+/// Send what a clamd command is made of.
+#[cfg(unix)]
+fn send_work(stream: &std::os::unix::net::UnixStream, work: &Work) -> io::Result<()> {
+    match work {
+        Work::Line(line) => send_bytes(stream, line),
+        Work::Stream(u) | Work::Located(u) => send_upload(stream, None, u),
+        Work::Files { files, .. } => files
+            .iter()
+            .try_for_each(|(name, u)| send_upload(stream, Some(name), u)),
+        Work::Fildes(file) => send_file(stream, file),
+        Work::Thumbnail { .. } => Err(io::Error::other("a picture is not a clamd job")),
+    }
+}
+
+/// The [`Work`] of a job, as [`send_work`] wrote it.
+#[cfg(unix)]
+fn receive_work(kind: &ClientKind, reader: &mut JobReader<'_>) -> io::Result<Work> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "the job's payload is wrong");
+    Ok(match *kind {
+        ClientKind::Line => match read_payload(reader)? {
+            Payload::Bytes(line) => Work::Line(line),
+            Payload::File(_) => return Err(bad()),
+        },
+        ClientKind::Stream => Work::Stream(read_upload(reader)?.1),
+        ClientKind::Located => Work::Located(read_upload(reader)?.1),
+        ClientKind::Files { count, truncated } => {
+            let mut files = Vec::new();
+            for _ in 0..count {
+                files.push(read_upload(reader)?);
+            }
+            Work::Files { files, truncated }
+        }
+        ClientKind::Fildes => match read_payload(reader)? {
+            Payload::File(file) => Work::Fildes(file),
+            Payload::Bytes(_) => return Err(bad()),
+        },
+    })
+}
+
+/// Serve one front's job on the private socket: read it, say `STARTED`, do it
+/// under the job's limits, and answer.
+///
+/// An object's verdict is [`verdict_json`]'s, as `EXINSTREAM` gives it, except
+/// that `--partial-as` is not applied: the front applies it, because what it
+/// does with a partial (pass it with a note, block it) depends on what the
+/// front still holds of the object. A clamd command's replies are written to
+/// the client's descriptor.
+#[cfg(unix)]
+fn serve_job(
     stream: &std::os::unix::net::UnixStream,
     db: &Scanner,
     opts: &ScanOptions,
+    allow_http_scan: bool,
     arm: &dyn Fn(),
     disarm: &dyn Fn(),
 ) -> io::Result<()> {
@@ -3679,63 +4323,173 @@ fn serve_front(
     if !cmd.word.eq_ignore_ascii_case(JOB_VERB) {
         return refuse(&mut writer, format!("UNKNOWN COMMAND {} ERROR", cmd.word));
     }
-    let header = match JobHeader::parse(cmd.arg) {
-        Ok(h) => h,
+    let assignment = match Assignment::parse(cmd.arg) {
+        Ok(a) => a,
         Err(why) => return refuse(&mut writer, json_error(&why)),
     };
-    // The descriptor comes with the header, in one message. `take_fd` would
-    // read on for one that did not, and a stream's chunks are not its to
-    // take.
-    let passed = match (header.fd, reader.get_mut().take_held()) {
-        (true, Passed::One(file)) => Some(file),
-        (true, _) => {
-            return refuse(
-                &mut writer,
-                json_error("the job came without its file descriptor"),
-            );
+    // A client's descriptor comes after the header, on a byte of its own.
+    let client = match &assignment {
+        Assignment::Client(_) => {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte)?;
+            match reader.get_mut().take_held() {
+                Passed::One(file) => Some(file),
+                _ => {
+                    return refuse(
+                        &mut writer,
+                        json_error("the job came without its client's descriptor"),
+                    );
+                }
+            }
         }
-        (false, _) => None,
+        Assignment::Object(_) => None,
     };
+    // Nothing more comes before `STARTED`, so nothing is buffered to lose.
+    let mut reader = BufReader::with_capacity(0, reader.into_inner());
     // The front may have given up on a job that waited for a worker, in which
     // case this fails and the scan is not made.
     write_reply(&mut writer, None, b"STARTED", delim)?;
-    arm();
-    let reply = scan_for_front(&header, passed, &mut reader, db, opts);
-    let r = write_reply(&mut writer, None, reply.as_bytes(), delim);
-    disarm();
-    r
+    match (assignment, client) {
+        (Assignment::Object(header), _) => {
+            use std::os::fd::AsRawFd;
+            arm();
+            let (reply, held) = scan_for_front(&header, &mut reader, db, opts, stream.as_raw_fd());
+            let Some(size) = header.thumbnail else {
+                // Answered from here: the front closes once it has read.
+                CANCEL_FD.store(-1, Ordering::Relaxed);
+                let r = write_reply(&mut writer, None, reply.as_bytes(), delim);
+                disarm();
+                return r;
+            };
+            // The verdict goes first, and the drawing runs on a clock of its
+            // own. From here a limit ends the worker without a line, which
+            // would be read as part of the picture.
+            disarm();
+            let sent = write_reply(&mut writer, None, reply.as_bytes(), delim);
+            CURRENT_CONN_FD.store(-1, Ordering::Relaxed);
+            let picture =
+                sent.map(|()| draw_in_worker(&header, size, &reply, held.as_ref(), db, opts));
+            CANCEL_FD.store(-1, Ordering::Relaxed);
+            thumbnail::send(stream, &picture?)
+        }
+        (Assignment::Client(job), Some(client)) => {
+            use std::os::fd::{AsRawFd, OwnedFd};
+            CURRENT_FRONT_FD.store(stream.as_raw_fd(), Ordering::Relaxed);
+            let kept = client.try_clone();
+            let outcome = serve_client(
+                &job,
+                client,
+                &mut reader,
+                db,
+                opts,
+                allow_http_scan,
+                arm,
+                disarm,
+            );
+            CURRENT_FRONT_FD.store(-1, Ordering::Relaxed);
+            let unread = match outcome {
+                Ok(written) => {
+                    // The front's close ends the connection.
+                    drop(kept);
+                    let answer: &[u8] = if written.is_ok() { b"DONE" } else { b"GONE" };
+                    write_reply(&mut writer, None, answer, delim)?;
+                    return written;
+                }
+                Err(e) => e,
+            };
+            let answer = format!("{UNREAD} {unread}");
+            if write_reply(&mut writer, None, answer.as_bytes(), delim).is_err() {
+                // The front ended while it sent the work, as a stop makes it,
+                // and it counted the client as this worker's to answer.
+                let client = std::os::unix::net::UnixStream::from(OwnedFd::from(kept?));
+                let reply = job.error("scan stopped before it finished");
+                write_reply(
+                    &mut Replies::new(&client, job.reply)?,
+                    job.id,
+                    reply.as_bytes(),
+                    job.delim,
+                )?;
+            }
+            Err(unread)
+        }
+        (Assignment::Client(_), None) => Ok(()),
+    }
 }
 
-/// The reply to a job: its object scanned, or why it was not.
+/// Do a clamd command for a front, writing its replies to `client`. The
+/// descriptor is closed on return, so that the front's close ends the
+/// connection.
+///
+/// `Err`: the work could not be read from the front, and nothing was written to
+/// the client. `Ok(Err)`: a reply could not be written to it.
 #[cfg(unix)]
-fn scan_for_front<R: Read>(
-    job: &JobHeader,
-    passed: Option<File>,
-    reader: &mut BufReader<R>,
+#[allow(clippy::too_many_arguments)]
+fn serve_client(
+    job: &ClientJob,
+    client: File,
+    reader: &mut JobReader<'_>,
     db: &Scanner,
     opts: &ScanOptions,
-) -> String {
-    let held = match passed {
-        Some(file) => match file.metadata() {
-            Ok(m) => Held {
-                payload: StreamPayload::Passed(file, m.len()),
-                short: job.short.clone(),
-            },
-            Err(e) => return json_error(&format!("the job's file: {e}")),
-        },
-        None => {
-            let mut stream = Instream::new(reader, None);
-            let mut held = match buffer_to_seekable(&mut stream) {
-                Ok(h) => h,
-                Err(e) => return json_error(&format!("stream read error: {e}")),
-            };
-            if stream.drain().is_err() || stream.truncated() {
-                return json_error(STREAM_CUT);
-            }
-            held.short = held.short.or_else(|| job.short.clone());
-            held
-        }
+    allow_http_scan: bool,
+    arm: &dyn Fn(),
+    disarm: &dyn Fn(),
+) -> io::Result<io::Result<()>> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    // A clamd client is a Unix or a TCP socket, and this type does for both
+    // what a reply needs: write, and set the write timeout.
+    let client = std::os::unix::net::UnixStream::from(OwnedFd::from(client));
+    // What the signal handlers answer on while the job runs.
+    CURRENT_CONN_FD.store(client.as_raw_fd(), Ordering::Relaxed);
+    arm();
+    let done = receive_work(&job.kind, reader).map(|work| {
+        let mut writer = Replies::new(&client, job.reply)?;
+        let mut emit = |reply: Vec<u8>| -> io::Result<()> {
+            let reply = crate::shown_line(&reply);
+            crate::log_line(&reply);
+            write_reply(&mut writer, job.id, &reply, job.delim)
+        };
+        perform(work, db, opts, allow_http_scan, &mut emit)
+    });
+    disarm();
+    CURRENT_CONN_FD.store(-1, Ordering::Relaxed);
+    done
+}
+
+/// The reply to an object's job (scanned, or why it was not), and the object,
+/// when it arrived, for a picture.
+#[cfg(unix)]
+fn scan_for_front(
+    job: &JobHeader,
+    reader: &mut JobReader<'_>,
+    db: &Scanner,
+    opts: &ScanOptions,
+    front: std::os::fd::RawFd,
+) -> (String, Option<Held>) {
+    let held = match read_payload(reader).and_then(|p| held_of(p, job.short.clone())) {
+        Ok(h) => h,
+        Err(e) => return (json_error(&format!("stream read error: {e}")), None),
     };
+    if job.cancel_on_close {
+        cancel_if_closed(front);
+    }
+    let reply = if job.picture_only {
+        versioned(&serde_json::json!({}))
+    } else {
+        scan_reply(job, &held, db, opts)
+    };
+    (reply, Some(held))
+}
+
+/// The verdict line on `held` for `job`.
+#[cfg(unix)]
+fn scan_reply(job: &JobHeader, held: &Held, db: &Scanner, opts: &ScanOptions) -> String {
+    let rest = if job.unread { Rest::Unread } else { Rest::Read };
+    #[cfg(feature = "_testing-faults")]
+    ask_hold_for_tests(job.name.as_deref());
+    let target = job.name.as_deref().unwrap_or(UNNAMED_OBJECT);
+    if job.as_exinstream {
+        return exinstream_reply(db, opts, held, job.size, rest, &job.coded, target);
+    }
     let named;
     let opts = match &job.name {
         Some(name) if opts.filename.is_none() => {
@@ -3746,36 +4500,260 @@ fn scan_for_front<R: Read>(
         }
         _ => opts,
     };
-    let rest = if job.unread { Rest::Unread } else { Rest::Read };
-    #[cfg(feature = "testing-faults")]
-    ask_hold_for_tests(job.name.as_deref());
-    let scanned = if job.early {
-        contained(|| scan_held(db, opts, &held, job.size))
-    } else {
-        let target = job.name.as_deref().unwrap_or(UNNAMED_OBJECT);
-        scan_payload_timed(db, opts, &held, job.size, target)
-    };
-    match scanned {
-        Ok((report, _)) => versioned(&fields_of(
-            &size_counted(report, job.size, rest),
-            None,
-            false,
-        )),
+    match scan_coded_timed(db, opts, held, job.size, &job.coded, target) {
+        Ok((report, location)) => {
+            let mut report = size_counted(report, job.size, rest);
+            // The front applies `--partial-as` to the one category it is told.
+            crate::policy::current().decide(&mut report);
+            versioned(&fields_of(&report, location, false))
+        }
         Err(e) if scan_panicked(&e) => json_error(&e.to_string()),
         Err(e) => json_error(&format!("scan failed: {e}")),
     }
 }
 
+/// Why `reply`, the verdict on an object, keeps it from being drawn: a
+/// detection, or a scan that did not say what it found. A partial one is drawn.
+#[cfg(unix)]
+fn not_drawn(reply: &str) -> Option<&'static str> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return Some("error");
+    };
+    match v.get("status").and_then(|s| s.as_str()) {
+        Some("FOUND") => Some("infected"),
+        Some("ERROR") if v.get("category").is_none() => Some("error"),
+        _ => None,
+    }
+}
+
+/// Exit code of a worker whose time or memory ran out while it drew: its
+/// verdict had gone.
+#[cfg(unix)]
+const EXIT_DRAWING: libc::c_int = 94;
+
+/// Whether the worker is drawing, for the handlers to tell its end apart.
+#[cfg(unix)]
+static DRAWING: AtomicBool = AtomicBool::new(false);
+
+/// The picture of the object of `job`, whose verdict is `reply`, drawn under
+/// `--max-thumbnail-secs` and `--max-thumbnail-bytes`. The timer ends this worker
+/// when a reader does not stop by itself.
+#[cfg(unix)]
+fn draw_in_worker(
+    job: &JobHeader,
+    size: thumbnail::Size,
+    reply: &str,
+    held: Option<&Held>,
+    db: &Scanner,
+    opts: &ScanOptions,
+) -> thumbnail::Picture {
+    let Some(settings) = thumbnail::settings() else {
+        return Err("disabled");
+    };
+    if !job.picture_only
+        && let Some(why) = not_drawn(reply)
+    {
+        return Err(why);
+    }
+    // What a form or a content coding holds is not the file.
+    if job.coded.form.is_some() || !job.coded.codings.is_empty() || job.coded.listed > 0 {
+        return Err("unsupported");
+    }
+    let Some(held) = held else {
+        return Err("error");
+    };
+    DRAWING.store(true, Ordering::Relaxed);
+    let restore = lower_address_space(settings.max_bytes);
+    if let Some(time) = settings.time {
+        set_timer(time.saturating_add(thumbnail::GRACE));
+    }
+    // The scan has taken its own hold by now; `/api/v1.0/thumbnail` has none.
+    #[cfg(feature = "_testing-faults")]
+    {
+        ask_hold_for_tests(job.name.as_deref());
+        hold_for_tests();
+    }
+    let picture = draw_held(settings, size, held, db, opts);
+    set_timer(Duration::ZERO);
+    restore_address_space(restore);
+    DRAWING.store(false, Ordering::Relaxed);
+    picture
+}
+
+/// Let this process's address space grow by `more` at most, and say what the
+/// soft limit was.
+#[cfg(unix)]
+fn lower_address_space(more: Option<u64>) -> Option<libc::rlimit> {
+    let more = more?;
+    let limit = current_address_space().unwrap_or(0).saturating_add(more);
+    // SAFETY: `mem::zeroed` of an `rlimit`, two integers; `getrlimit` writes
+    // that local and `setrlimit` reads one.
+    unsafe {
+        let mut before: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_AS as _, &mut before) != 0 {
+            return None;
+        }
+        let mut lowered = before;
+        lowered.rlim_cur = (limit as libc::rlim_t).min(before.rlim_cur);
+        libc::setrlimit(libc::RLIMIT_AS as _, &lowered);
+        Some(before)
+    }
+}
+
+#[cfg(unix)]
+fn restore_address_space(before: Option<libc::rlimit>) {
+    if let Some(before) = before {
+        // SAFETY: `setrlimit` reads the local `before`.
+        unsafe { libc::setrlimit(libc::RLIMIT_AS as _, &before) };
+    }
+}
+
+#[cfg(all(unix, feature = "thumbnail"))]
+fn draw_held(
+    settings: &thumbnail::Settings,
+    size: thumbnail::Size,
+    held: &Held,
+    db: &Scanner,
+    opts: &ScanOptions,
+) -> thumbnail::Picture {
+    use exav_render::thumbnail as render;
+    thread_local! {
+        // Built by the worker that draws, on its first picture: not `Send`.
+        static FONTS: std::cell::RefCell<Option<render::Fonts>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let limits = settings.limits();
+    let len = held.payload.len();
+    if limits.max_input_bytes.is_some_and(|max| len > max) {
+        return Err("too-large");
+    }
+    let read;
+    let data: &[u8] = match &held.payload {
+        StreamPayload::Mem(bytes) => bytes,
+        StreamPayload::Disk(..) => return Err("error"),
+        StreamPayload::Passed(file, _) => {
+            let mut bytes = Vec::new();
+            if bytes
+                .try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))
+                .is_err()
+            {
+                return Err("too-large");
+            }
+            if rewound(file)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .is_err()
+            {
+                return Err("error");
+            }
+            read = bytes;
+            &read
+        }
+    };
+    // The scan's passwords.
+    let passwords: Vec<String> = opts
+        .passwords
+        .iter()
+        .chain(db.passwords())
+        .cloned()
+        .collect();
+    let size = render::Size {
+        width: size.width,
+        height: size.height,
+    };
+    FONTS.with_borrow_mut(|fonts| {
+        if fonts.is_none() {
+            match render::Fonts::load(&settings.fonts, &limits) {
+                Ok(loaded) => *fonts = Some(loaded),
+                Err(e) => {
+                    eprintln!("exav: thumbnail: the fonts could not be read: {e}");
+                    return Err("failed");
+                }
+            }
+        }
+        let fonts = fonts.as_mut().ok_or("failed")?;
+        render::render(data, size, &limits, fonts, &passwords)
+            .map(|t| thumbnail::Drawn {
+                png: t.png,
+                width: t.width,
+                height: t.height,
+                gaps: t.gaps,
+            })
+            .map_err(render::Reason::name)
+    })
+}
+
+#[cfg(all(unix, not(feature = "thumbnail")))]
+fn draw_held(
+    _settings: &thumbnail::Settings,
+    _size: thumbnail::Size,
+    _held: &Held,
+    _db: &Scanner,
+    _opts: &ScanOptions,
+) -> thumbnail::Picture {
+    Err("disabled")
+}
+
+/// The picture a worker sends after the verdict record on `stream`, of which
+/// `worker` is the reader. Waits past `--max-thumbnail-secs` by twice the grace,
+/// and no longer than `client` stays.
+#[cfg(unix)]
+fn receive_picture(
+    stream: &std::os::unix::net::UnixStream,
+    worker: &mut BufReader<&std::os::unix::net::UnixStream>,
+    client: Option<std::os::fd::RawFd>,
+) -> thumbnail::Picture {
+    use std::os::fd::AsRawFd;
+
+    let settings = thumbnail::settings();
+    let time = settings.and_then(|s| s.time);
+    let wait = time.map(|t| t.saturating_add(thumbnail::GRACE * 2));
+    let from = Instant::now();
+    if worker.buffer().is_empty()
+        && let Some(client) = client
+    {
+        match await_worker(stream.as_raw_fd(), client, wait) {
+            None => {}
+            Some(NotStarted::NoWorker) => return Err("timeout"),
+            Some(_) => return Err("failed"),
+        }
+    }
+    let _ = stream.set_read_timeout(wait);
+    match thumbnail::receive(worker, settings.and_then(|s| s.max_edge)) {
+        Ok(picture) => picture,
+        // A worker its timer ended says nothing.
+        Err(_) if time.is_some_and(|t| from.elapsed() >= t) => Err("timeout"),
+        Err(_) => Err("failed"),
+    }
+}
+
+/// The reply `EXINSTREAM` would give for a received object of `size` bytes,
+/// decoded as well when `coded` says it is in a content coding.
+#[cfg(any(unix, feature = "http-listen"))]
+fn exinstream_reply(
+    db: &Scanner,
+    opts: &ScanOptions,
+    held: &Held,
+    size: u64,
+    rest: Rest,
+    coded: &Coded,
+    target: &str,
+) -> String {
+    match scan_coded_timed(db, opts, held, size, coded, target) {
+        Ok((report, location)) => verdict_json(&size_counted(report, size, rest), location),
+        Err(e) => json_error(&format!("scan error: {e}")),
+    }
+}
+
 /// Seconds the next scan of this process is held for, which
 /// [`ask_hold_for_tests`] sets and [`contained`] spends.
-#[cfg(all(unix, feature = "testing-faults"))]
+#[cfg(all(unix, feature = "_testing-faults"))]
 static HOLD_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Hold a job's scan a while, so that a test can act on a worker that is busy:
 /// an object whose name has `__exav_hold_<secs>__` in it waits that many
 /// seconds, inside the scan, where it counts as running. The wait ends early
 /// the way a scan's does, by the per-job alarm. Never in a shipped build.
-#[cfg(all(unix, feature = "testing-faults"))]
+#[cfg(all(unix, feature = "_testing-faults"))]
 fn ask_hold_for_tests(name: Option<&str>) {
     const MARKER: &str = "__exav_hold_";
     let secs = name
@@ -3792,7 +4770,7 @@ fn ask_hold_for_tests(name: Option<&str>) {
 }
 
 /// The hold [`ask_hold_for_tests`] asked for, taken once.
-#[cfg(all(unix, feature = "testing-faults"))]
+#[cfg(all(unix, feature = "_testing-faults"))]
 fn hold_for_tests() {
     let secs = HOLD_SECS.swap(0, Ordering::Relaxed);
     let until = Instant::now() + Duration::from_secs(secs);
@@ -3806,8 +4784,8 @@ fn hold_for_tests() {
 #[derive(Debug, PartialEq)]
 pub(crate) enum JobAnswer {
     Clean,
-    /// The signature that matched.
-    Found(String),
+    /// The signature that matched, and the member it is in when it is in one.
+    Found(String, Option<String>),
     /// The object was not fully examined: the category and the reason.
     Partial {
         tag: &'static str,
@@ -3818,7 +4796,7 @@ pub(crate) enum JobAnswer {
 }
 
 /// No worker took the job within the time the front allows.
-#[cfg(all(unix, feature = "icap"))]
+#[cfg(all(unix, any(feature = "icap", feature = "http-listen")))]
 #[derive(Debug, PartialEq)]
 pub(crate) struct NoWorker;
 
@@ -3828,24 +4806,314 @@ pub(crate) struct Job<'a> {
     pub name: Option<&'a str>,
     pub size: u64,
     pub rest: Rest,
-    pub early: bool,
-    pub held: HeldRef<'a>,
+    /// What the front holds of the object, in memory or in a spill file.
+    pub held: &'a Held,
+    /// The content coding the object's HTTP message says it is in.
+    pub coded: &'a Coded,
 }
 
-/// What of the object the front holds, to be handed over.
-#[cfg(all(unix, feature = "icap"))]
-pub(crate) enum HeldRef<'a> {
-    /// The head of a preview.
-    Head(&'a [u8]),
-    /// A whole object, in memory or in a spill file.
-    Object(&'a Held),
+/// Why a front's job did not start.
+#[cfg(unix)]
+enum NotStarted {
+    /// No worker took it in the time allowed.
+    NoWorker,
+    /// The client being watched closed its connection while the job waited.
+    Left,
+    /// The workers cannot be reached.
+    Unreachable(io::Error),
+    /// A worker said this where `STARTED` was due.
+    Said(Vec<u8>),
+    /// The worker went before it said anything.
+    Lost(io::Error),
+    /// The worker went while the object was sent to it.
+    Gone(io::Error),
 }
 
-/// Bodies up to this go out with the header in one write: the worker reads
-/// them after it has said `STARTED`, and a body this small always fits the
-/// socket's buffer, so the front never waits on a worker that is not yet there.
-#[cfg(all(unix, feature = "icap"))]
-const SENT_WITH_HEADER: usize = 64 * 1024;
+/// Have a worker take the object job `header` describes, and send it `held`:
+/// the connection it comes back with gives the job's answer, and nothing of
+/// `held` is used up.
+#[cfg(unix)]
+fn start_object_job(
+    socket: &Path,
+    header: &JobHeader,
+    held: &Held,
+    queue: Option<Duration>,
+    client: Option<std::os::fd::RawFd>,
+) -> Result<std::os::unix::net::UnixStream, NotStarted> {
+    let stream = hand_over(socket, &header.to_json(), None, queue, client)?;
+    send_payload(&stream, &held.payload).map_err(NotStarted::Gone)?;
+    Ok(stream)
+}
+
+/// Wait until the worker on `worker` says something, `queue` at most. `None`
+/// when it has, else why the wait ended: `client` left, or the time is up.
+///
+/// A client has left when its connection is reset or, on a Unix socket,
+/// closed. The end of its input alone is not that: it may have shut down its
+/// sending side and still wait for the answer.
+#[cfg(unix)]
+fn await_worker(
+    worker: std::os::fd::RawFd,
+    client: std::os::fd::RawFd,
+    queue: Option<Duration>,
+) -> Option<NotStarted> {
+    let end = queue.and_then(|q| Instant::now().checked_add(q));
+    let watch = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // Nothing is asked of the client's descriptor: `poll` reports a hangup and
+    // an error all the same.
+    let mut fds = [watch(worker, libc::POLLIN), watch(client, 0)];
+    loop {
+        let left = match end {
+            None => -1,
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Some(NotStarted::NoWorker);
+                }
+                libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX)
+            }
+        };
+        // SAFETY: `fds` is two valid `pollfd` for the duration of the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, left) };
+        // A failed poll leaves the wait to the read that follows.
+        if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+        if n <= 0 {
+            continue;
+        }
+        if fds[0].revents != 0 {
+            return None;
+        }
+        if fds[1].revents != 0 {
+            return Some(NotStarted::Left);
+        }
+    }
+}
+
+/// Connect to the pool's private socket. macOS refuses a connection to a full
+/// backlog where Linux waits, so a refusal is retried for as long as the job
+/// may wait.
+#[cfg(unix)]
+fn connect_workers(
+    socket: &Path,
+    queue: Option<Duration>,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let from = Instant::now();
+    loop {
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Err(e)
+                if e.kind() == io::ErrorKind::ConnectionRefused
+                    && queue.is_none_or(|q| from.elapsed() < q) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Give a worker the job `header` describes, with the client's descriptor when
+/// there is one, and wait for its `STARTED`: the connection it comes back with
+/// takes the payloads and gives the answer.
+///
+/// `queue` is how long to wait for a worker to take the job, `None` for as
+/// long as it takes. What follows is the job's time, which the worker's limits
+/// bound.
+#[cfg(unix)]
+fn hand_over(
+    socket: &Path,
+    header: &str,
+    client: Option<std::os::fd::BorrowedFd<'_>>,
+    queue: Option<Duration>,
+    watch: Option<std::os::fd::RawFd>,
+) -> Result<std::os::unix::net::UnixStream, NotStarted> {
+    let _waiting = crate::metrics::Waiting::start();
+    let stream = connect_workers(socket, queue).map_err(NotStarted::Unreachable)?;
+    let timeouts = |wait: Option<Duration>| {
+        let _ = stream.set_read_timeout(wait);
+        let _ = stream.set_write_timeout(wait);
+    };
+    timeouts(queue);
+    let sent = (&stream)
+        .write_all(format!("z{JOB_VERB} {header}\0").as_bytes())
+        .and_then(|()| match client {
+            Some(fd) => send_fd_command(&stream, &[PAYLOAD_FILE], &[fd]),
+            None => Ok(()),
+        });
+    if let Some(watched) = watch.filter(|_| sent.is_ok()) {
+        use std::os::fd::AsRawFd;
+        if let Some(why) = await_worker(stream.as_raw_fd(), watched, queue) {
+            return Err(why);
+        }
+    }
+    let started = sent.and_then(|()| read_record(&mut BufReader::new(&stream)));
+    match started {
+        Ok(record) if record == b"STARTED" => {
+            timeouts(None);
+            Ok(stream)
+        }
+        // A worker that aborts or is stopped says so where `STARTED` was due.
+        Ok(record) => Err(NotStarted::Said(record)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(NotStarted::NoWorker)
+        }
+        Err(e) => Err(NotStarted::Lost(e)),
+    }
+}
+
+/// Have a worker do `job`, a clamd command made of `work`, writing its replies
+/// to `client`. `queue` is how long to wait for one to take it, `None` for as
+/// long as it takes. `started` is called once the worker has it, which is when
+/// the replies stop being this process's to write.
+#[cfg(unix)]
+fn run_client(
+    socket: &Path,
+    job: &ClientJob,
+    client: std::os::fd::BorrowedFd<'_>,
+    work: &Work,
+    queue: Option<Duration>,
+    started: &dyn Fn(),
+) -> Handed {
+    let nothing = |why: &str| Handed::NoWorker(job.error(why));
+    let stream = match hand_over(socket, &job.to_json(), Some(client), queue, None) {
+        Ok(s) => s,
+        Err(NotStarted::Unreachable(e)) => {
+            return nothing(&format!("cannot reach the scan workers: {e}"));
+        }
+        // The request was read whole, so the connection is good for the next
+        // one. The job left behind is dropped by the worker that takes it,
+        // whose `STARTED` finds nobody.
+        Err(NotStarted::NoWorker) => {
+            crate::metrics::refuse_clamd();
+            let secs = queue.unwrap_or_default().as_secs();
+            eprintln!(
+                "exav: clamd: command refused: no scan worker was free within ?queue-secs={secs}"
+            );
+            return Handed::Busy(job.error(&format!(
+                "no scan worker was free within ?queue-secs={secs}"
+            )));
+        }
+        Err(_) => return nothing("the scan worker did not start"),
+    };
+    started();
+    let sent = send_work(&stream, work);
+    if sent.is_err() {
+        // What the worker still waits for does not come.
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+    // Anything but `DONE` closes the connection. A worker that ended without a
+    // word (killed by the OOM killer) told the client nothing either, and a
+    // connection closed after some replies, or none, can read as clean.
+    match read_record(&mut BufReader::new(&stream)) {
+        Ok(record) if record == b"DONE" => Handed::Done,
+        Ok(record) if record == b"GONE" => Handed::Gone,
+        answer => {
+            let why = match (sent, answer) {
+                (Err(e), _) => format!("the scan job could not be sent: {e}"),
+                (_, Ok(said)) => String::from_utf8_lossy(&said).into_owned(),
+                (_, Err(_)) => "the scan worker ended before it answered".to_string(),
+            };
+            eprintln!("exav: clamd: a command got no answer from its worker: {why}");
+            nothing(&why)
+        }
+    }
+}
+
+/// Have a worker scan `upload` (with `scan`) and draw it, for a clamd command
+/// of the client at `client`. The reply is composed here, so that a worker lost
+/// while it draws costs the picture and not the verdict.
+#[cfg(unix)]
+fn picture_for_client(
+    socket: &Path,
+    upload: &Upload,
+    size: thumbnail::Size,
+    scan: bool,
+    client: std::os::fd::RawFd,
+    queue: Option<Duration>,
+) -> Handed {
+    use std::os::fd::AsRawFd;
+
+    let header = JobHeader {
+        name: Some("stream".to_string()),
+        size: upload.total,
+        unread: upload.rest == Rest::Unread,
+        short: upload.held.short.clone(),
+        coded: Coded::default(),
+        as_exinstream: true,
+        cancel_on_close: true,
+        thumbnail: Some(size),
+        picture_only: !scan,
+    };
+    let answer = |line: Option<&str>, picture: &thumbnail::Picture| {
+        Handed::Reply(thumbnail::answer(line.filter(|_| scan), picture))
+    };
+    let stream = match start_object_job(socket, &header, &upload.held, queue, Some(client)) {
+        Ok(s) => s,
+        Err(NotStarted::NoWorker) => {
+            crate::metrics::refuse_clamd();
+            let secs = queue.unwrap_or_default().as_secs();
+            let why = format!("no scan worker was free within ?queue-secs={secs}");
+            eprintln!("exav: clamd: command refused: {why}");
+            return Handed::Busy(json_error(&why));
+        }
+        Err(NotStarted::Left) => return Handed::Gone,
+        Err(NotStarted::Said(record)) => return answer(Some(&line_of(&record)), &Err("error")),
+        Err(NotStarted::Unreachable(e)) => {
+            return Handed::NoWorker(json_error(&format!("cannot reach the scan workers: {e}")));
+        }
+        Err(NotStarted::Lost(e) | NotStarted::Gone(e)) => {
+            return Handed::NoWorker(json_error(&format!("the scan worker went away: {e}")));
+        }
+    };
+    // Closing `stream` while the worker works stops it.
+    if await_worker(stream.as_raw_fd(), client, None).is_some() {
+        return Handed::Gone;
+    }
+    let mut worker = BufReader::new(&stream);
+    match read_record(&mut worker) {
+        Ok(record) => {
+            let picture = receive_picture(&stream, &mut worker, Some(client));
+            answer(Some(&line_of(&record)), &picture)
+        }
+        Err(e) => {
+            eprintln!("exav: clamd: a command got no answer from its worker: {e}");
+            Handed::NoWorker(json_error(&format!(
+                "the scan worker ended before it answered: {e}"
+            )))
+        }
+    }
+}
+
+/// A worker's record as the line of JSON it stands for: the three lines its
+/// signal handlers write are not JSON.
+#[cfg(unix)]
+fn line_of(record: &[u8]) -> String {
+    // The handlers write their line with its terminator, which the record
+    // does not have.
+    let framed = |reply: &[u8]| reply.strip_suffix(&[0]) == Some(record);
+    if framed(TIMEOUT_REPLY) {
+        let reason = "scan exceeded --max-scan-secs".to_string();
+        let report = ScanReport::new(Verdict::LimitsExceeded { reason }, Vec::new());
+        return verdict_json(&report, None);
+    }
+    if framed(ABORT_REPLY) {
+        return json_error("scan aborted (out of memory)");
+    }
+    if framed(STOPPED_REPLY) {
+        return json_error("scan stopped before it finished");
+    }
+    String::from_utf8_lossy(record).into_owned()
+}
 
 /// Hand `job` to a worker and wait for its verdict.
 ///
@@ -3860,54 +5128,33 @@ pub(crate) fn run_job(
     job: &Job<'_>,
     queue: Option<Duration>,
 ) -> Result<JobAnswer, NoWorker> {
-    let waiting = crate::metrics::Waiting::start();
-    let stream = match std::os::unix::net::UnixStream::connect(socket) {
+    let header = JobHeader {
+        name: job.name.map(str::to_string),
+        size: job.size,
+        unread: job.rest == Rest::Unread,
+        short: job.held.short.clone(),
+        coded: job.coded.clone(),
+        as_exinstream: false,
+        cancel_on_close: false,
+        thumbnail: None,
+        picture_only: false,
+    };
+    let stream = match start_object_job(socket, &header, job.held, queue, None) {
         Ok(s) => s,
-        Err(e) => {
+        // No client is watched, so none leaves.
+        Err(NotStarted::NoWorker | NotStarted::Left) => return Err(NoWorker),
+        Err(NotStarted::Unreachable(e)) => {
             return Ok(JobAnswer::Error(format!(
                 "cannot reach the scan workers: {e}"
             )));
         }
+        Err(NotStarted::Said(said)) => return Ok(answer_of(&said)),
+        Err(NotStarted::Lost(e)) => return Ok(lost(&e)),
+        Err(NotStarted::Gone(e)) => {
+            return Ok(JobAnswer::Error(format!("the scan worker went away: {e}")));
+        }
     };
-    let timeouts = |wait: Option<Duration>| {
-        let _ = stream.set_read_timeout(wait);
-        let _ = stream.set_write_timeout(wait);
-    };
-    timeouts(queue);
-    let mut reader = BufReader::new(&stream);
-    let sent = send_job(&stream, job);
-    match sent.and_then(|later| read_started(&mut reader).map(|()| later)) {
-        Ok(later) => {
-            // A worker has it: what follows is the scan's time, which its own
-            // limits bound.
-            drop(waiting);
-            timeouts(None);
-            if let Some(bytes) = later
-                && let Err(e) = send_chunks(&stream, bytes)
-            {
-                return Ok(JobAnswer::Error(format!("the scan worker went away: {e}")));
-            }
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            return Err(NoWorker);
-        }
-        Err(e) => {
-            // A worker that aborts or is stopped says so where `STARTED` was
-            // due.
-            return Ok(
-                match e.get_ref().and_then(|i| i.downcast_ref::<WorkerSaid>()) {
-                    Some(WorkerSaid(said)) => answer_of(said),
-                    None => lost(&e),
-                },
-            );
-        }
-    }
-    Ok(match read_record(&mut reader) {
+    Ok(match read_record(&mut BufReader::new(&stream)) {
         Ok(record) => answer_of(&record),
         Err(e) => lost(&e),
     })
@@ -3923,78 +5170,8 @@ fn lost(e: &io::Error) -> JobAnswer {
     })
 }
 
-/// Send the header, and the body where it goes with it. A body that has to
-/// wait for `STARTED` is returned.
-#[cfg(all(unix, feature = "icap"))]
-fn send_job<'a>(
-    stream: &std::os::unix::net::UnixStream,
-    job: &Job<'a>,
-) -> io::Result<Option<&'a [u8]>> {
-    use std::os::fd::AsFd;
-    // The body of an object is a file when it spilled, and bytes otherwise.
-    let (file, bytes): (Option<File>, Option<&'a [u8]>) = match job.held {
-        HeldRef::Head(b) => (None, Some(b)),
-        HeldRef::Object(h) => match &h.payload {
-            StreamPayload::Mem(v) => (None, Some(v.as_slice())),
-            StreamPayload::Disk(tmp, _) => (Some(tmp.reopen()?), None),
-            StreamPayload::Passed(f, _) => (Some(rewound(f)?), None),
-        },
-    };
-    let header = JobHeader {
-        name: job.name.map(str::to_string),
-        size: job.size,
-        unread: job.rest == Rest::Unread,
-        short: match &job.held {
-            HeldRef::Object(h) => h.short.clone(),
-            HeldRef::Head(_) => None,
-        },
-        early: job.early,
-        fd: file.is_some(),
-    };
-    let mut command = format!("z{JOB_VERB} {}", header.to_json()).into_bytes();
-    command.push(0);
-    if let Some(file) = &file {
-        send_fd_command(stream, &command, &[file.as_fd()])?;
-        return Ok(None);
-    }
-    let bytes = bytes.unwrap_or_default();
-    let mut out = stream;
-    if bytes.len() <= SENT_WITH_HEADER {
-        command.extend_from_slice(&chunks_of(bytes));
-        out.write_all(&command)?;
-        Ok(None)
-    } else {
-        out.write_all(&command)?;
-        Ok(Some(bytes))
-    }
-}
-
-/// `bytes` as the INSTREAM chunks of a body, for a body that fits in one write.
-#[cfg(all(unix, feature = "icap"))]
-fn chunks_of(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 8);
-    if !bytes.is_empty() {
-        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        out.extend_from_slice(bytes);
-    }
-    out.extend_from_slice(&0u32.to_be_bytes());
-    out
-}
-
-/// Send a body as INSTREAM chunks.
-#[cfg(all(unix, feature = "icap"))]
-fn send_chunks(stream: &std::os::unix::net::UnixStream, bytes: &[u8]) -> io::Result<()> {
-    const CHUNK: usize = 1 << 20;
-    let mut out = stream;
-    for chunk in bytes.chunks(CHUNK) {
-        out.write_all(&(chunk.len() as u32).to_be_bytes())?;
-        out.write_all(chunk)?;
-    }
-    out.write_all(&0u32.to_be_bytes())
-}
-
 /// One NUL-terminated record from a worker.
-#[cfg(all(unix, feature = "icap"))]
+#[cfg(unix)]
 fn read_record<R: Read>(reader: &mut BufReader<R>) -> io::Result<Vec<u8>> {
     use std::io::BufRead;
     let mut record = Vec::new();
@@ -4006,37 +5183,6 @@ fn read_record<R: Read>(reader: &mut BufReader<R>) -> io::Result<Vec<u8>> {
         _ => Err(io::ErrorKind::UnexpectedEof.into()),
     }
 }
-
-/// Wait for the worker's `STARTED`. Anything else it says first is its answer
-/// (a worker that aborts or is stopped writes one at once), and it comes back
-/// as the error that ends the job.
-#[cfg(all(unix, feature = "icap"))]
-fn read_started<R: Read>(reader: &mut BufReader<R>) -> io::Result<()> {
-    let record = read_record(reader)?;
-    if record == b"STARTED" {
-        return Ok(());
-    }
-    Err(io::Error::other(WorkerSaid(record)))
-}
-
-/// What a worker said where `STARTED` was due.
-#[cfg(all(unix, feature = "icap"))]
-#[derive(Debug)]
-struct WorkerSaid(Vec<u8>);
-
-#[cfg(all(unix, feature = "icap"))]
-impl std::fmt::Display for WorkerSaid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the scan worker said {:?} where it should have started",
-            String::from_utf8_lossy(&self.0)
-        )
-    }
-}
-
-#[cfg(all(unix, feature = "icap"))]
-impl std::error::Error for WorkerSaid {}
 
 /// The verdict a worker wrote, as the front's answer.
 ///
@@ -4080,6 +5226,7 @@ fn answer_of(record: &[u8]) -> JobAnswer {
             field("signature")
                 .unwrap_or("unnamed signature")
                 .to_string(),
+            field("location").map(str::to_string),
         ),
         (Some("PARTIAL" | "ERROR"), Some(tag)) => JobAnswer::Partial {
             tag,
@@ -4106,6 +5253,8 @@ fn log_child_exit(pid: libc::pid_t, status: libc::c_int, what: &str, retired: bo
             EXIT_CPU => "scan CPU-time limit".to_string(),
             EXIT_ABORTED => "aborted mid-scan (reported to the client)".to_string(),
             EXIT_STOPPED => "stopped".to_string(),
+            EXIT_CANCELLED => "scan cancelled: its client left".to_string(),
+            EXIT_DRAWING => "stopped while drawing a thumbnail".to_string(),
             0 if retired => "retired after a reload".to_string(),
             0 => "recycled (job limit / clean exit)".to_string(),
             code => format!("exit code {code}"),
@@ -4255,7 +5404,7 @@ impl std::error::Error for CommandRefused {}
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
-        match r.read(&mut buf[n..])? {
+        match read_through_signals(r, &mut buf[n..])? {
             0 => break,
             k => n += k,
         }
@@ -4273,7 +5422,11 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 fn read_until<R: Read>(r: &mut BufReader<R>, delim: Delim, buf: &mut Vec<u8>) -> io::Result<()> {
     use std::io::BufRead;
     loop {
-        let available = r.fill_buf()?;
+        let available = match r.fill_buf() {
+            // As in `read_through_signals`.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            available => available?,
+        };
         if available.is_empty() {
             return Ok(()); // EOF
         }
@@ -4326,6 +5479,40 @@ where
     R: Read + FdSource + SetReadTimeout,
     W: Write + SetWriteTimeout,
 {
+    serve_conn(
+        rd,
+        writer,
+        db,
+        opts,
+        arm,
+        disarm,
+        reload,
+        shutdown,
+        allow_http_scan,
+        reads,
+        None,
+    )
+}
+
+/// [`handle_conn`] with the scans done by `hand` when there is one.
+#[allow(clippy::too_many_arguments)]
+fn serve_conn<R, W>(
+    rd: R,
+    writer: W,
+    db: &Scanner,
+    opts: &ScanOptions,
+    arm: &dyn Fn(),
+    disarm: &dyn Fn(),
+    reload: &dyn Fn(),
+    shutdown: &dyn Fn() -> bool,
+    allow_http_scan: bool,
+    reads: Reads,
+    hand: Option<&Hand<'_>>,
+) -> io::Result<()>
+where
+    R: Read + FdSource + SetReadTimeout,
+    W: Write + SetWriteTimeout,
+{
     // The wait of a read with no command limit to cut it.
     rd.set_read_timeout(reads.idle)?;
     let clock = ReadClock::new(reads.command, reads.idle).lasting(reads.session);
@@ -4342,6 +5529,7 @@ where
         reload,
         shutdown,
         allow_http_scan,
+        hand,
     );
     if let Err(e) = &r
         && is_too_slow(e)
@@ -4395,6 +5583,7 @@ fn converse<R, W>(
     reload: &dyn Fn(),
     shutdown: &dyn Fn() -> bool,
     allow_http_scan: bool,
+    hand: Option<&Hand<'_>>,
 ) -> io::Result<()>
 where
     R: Read + FdSource + SetReadTimeout,
@@ -4450,6 +5639,7 @@ where
                 reload,
                 shutdown,
                 allow_http_scan,
+                hand,
             );
             disarm();
             // A stream that ran out of time, or was left unread, was answered,
@@ -4476,14 +5666,107 @@ where
         reload,
         shutdown,
         allow_http_scan,
+        hand,
     );
     disarm();
     r.map(|_| ())
 }
 
+/// A payload received from a client, and what receiving it said of it.
+pub(crate) struct Upload {
+    held: Held,
+    /// The stream's size, as far as it was counted.
+    total: u64,
+    rest: Rest,
+    /// Its terminator never came.
+    cut: bool,
+    _ram: RamCharge,
+}
+
+/// What is left of a command once everything it needs from its client is here.
+/// It takes a scan: [`perform`] does it, in this process or in a pool worker.
+pub(crate) enum Work {
+    /// A verb whose command line is all of it.
+    Line(Vec<u8>),
+    /// `INSTREAM`.
+    Stream(Upload),
+    /// `EXINSTREAM`.
+    Located(Upload),
+    /// `EXINSTREAM MULTI`.
+    Files {
+        files: Vec<(String, Upload)>,
+        truncated: bool,
+    },
+    /// `FILDES`.
+    Fildes(File),
+    /// `EXINSTREAM THUMBNAIL=…`, and `EXTHUMBNAIL` without `scan`.
+    Thumbnail {
+        upload: Upload,
+        size: thumbnail::Size,
+        scan: bool,
+    },
+}
+
+/// A command as far as its client is concerned.
+enum Received {
+    /// Answered by what was received, with no scan.
+    Reply(String, Rest),
+    Work(Work, Rest),
+}
+
+/// How [`Work`] handed to another process ended.
+pub(crate) enum Handed {
+    /// Its replies are written.
+    Done,
+    /// The connection is no use any more: nothing more is read from it.
+    Gone,
+    /// No worker did it to the end, and none said so to the client: the reply
+    /// that does. The connection is then closed.
+    NoWorker(String),
+    /// No worker was free in time: the reply that says so. The connection is
+    /// as good as before.
+    Busy(String),
+    /// The reply this process composed from a worker's answer, for it to
+    /// write.
+    Reply(String),
+}
+
+/// Who does a command's [`Work`] instead of this process: the pool's clamd
+/// front has a worker do it.
+pub(crate) type Hand<'a> = dyn Fn(Work, Option<u64>, Delim) -> Handed + 'a;
+
+/// Do `work`, giving each reply line to `emit` as it is ready.
+fn perform(
+    work: Work,
+    db: &Scanner,
+    opts: &ScanOptions,
+    allow_http_scan: bool,
+    emit: Emit<'_>,
+) -> io::Result<()> {
+    let reply = match work {
+        Work::Line(line) => {
+            let cmd = Command::parse(&line);
+            for reply in dispatch(&cmd, db, opts, allow_http_scan, emit)? {
+                emit(reply.into_bytes())?;
+            }
+            return Ok(());
+        }
+        Work::Stream(upload) => answer_stream(db, opts, &upload),
+        Work::Located(upload) => answer_exstream(db, opts, &upload),
+        Work::Files { files, truncated } => answer_files(db, opts, files, truncated),
+        Work::Fildes(file) => answer_fildes(db, opts, file),
+        // Scanned here, so there is no worker to draw in.
+        Work::Thumbnail { upload, scan, .. } => {
+            let line = scan.then(|| answer_exstream(db, opts, &upload));
+            thumbnail::answer(line.as_deref(), &Err("disabled"))
+        }
+    };
+    emit(reply.into_bytes())
+}
+
 /// Execute one command and write its reply line(s), and say what it left of
-/// its request. FILDES is handled here (it needs the fd-capturing reader);
-/// everything else goes to `dispatch`.
+/// its request. What its client sends is read here; the scan is [`perform`]'s,
+/// which `hand` may have done elsewhere.
 #[allow(clippy::too_many_arguments)]
 fn run_command<R, W>(
     cmd: &Command<'_>,
@@ -4496,6 +5779,7 @@ fn run_command<R, W>(
     reload: &dyn Fn(),
     shutdown: &dyn Fn() -> bool,
     allow_http_scan: bool,
+    hand: Option<&Hand<'_>>,
 ) -> io::Result<Rest>
 where
     R: Read + FdSource,
@@ -4507,42 +5791,114 @@ where
     // client that hangs up mid-reply still leaves the verdict on disk.
     let word = &*cmd.word;
     let logged = is_scan_verb(word);
-    let mut emit = |reply: Vec<u8>| -> io::Result<()> {
+    let mut emit = |mut reply: Vec<u8>| -> io::Result<()> {
         if logged {
-            crate::log_line(&reply);
+            // A verdict is one line: a name in it cannot add another.
+            reply = crate::shown_line(&reply).into_owned();
+            crate::log_line(&thumbnail::for_log(&reply));
         }
         write_reply(writer, id, &reply, delim)
     };
-    let (replies, rest) = if word.eq_ignore_ascii_case("FILDES") {
-        let (reply, rest) = fildes(reader, db, opts);
-        (vec![reply], rest)
-    } else if word.eq_ignore_ascii_case("RELOAD") {
-        // Ask the supervisor to re-read the data dir and re-fork the pool. The
-        // reply is clamd's `RELOADING` either way; the reload happens out of band
-        // (a no-op in the thread model, which has no supervisor to re-fork).
-        reload();
-        (vec!["RELOADING".to_string()], Rest::Read)
-    } else if word.eq_ignore_ascii_case("SHUTDOWN") || word.eq_ignore_ascii_case("QUIT") {
-        // clamd accepts QUIT as an alias for SHUTDOWN. Answering
-        // `UNKNOWN COMMAND` leaves a client that speaks clamd unable to stop a
-        // daemon that claims to speak it back.
-        // clamd's SHUTDOWN stops the daemon. `shutdown()` initiates a graceful
-        // teardown and returns true; if the command is disabled it returns false
-        // and we surface an error instead of a silent no-op. clamd sends no reply
-        // on success, so neither do we (the process tears down).
-        let replies = if shutdown() {
-            Vec::new()
-        } else {
-            vec!["SHUTDOWN: command disabled ERROR".to_string()]
-        };
-        (replies, Rest::Read)
-    } else {
-        dispatch(cmd, reader, delim, db, opts, allow_http_scan, &mut emit)?
+    let received = match word.to_ascii_uppercase().as_str() {
+        "FILDES" => receive_fildes(reader),
+        "INSTREAM" => receive_stream(opts, reader)?,
+        // `EXINSTREAM MULTI` sends several files in one request so a
+        // multi-volume archive split across them can be rejoined; bare
+        // `EXINSTREAM` is the single-file form.
+        "EXINSTREAM" if cmd.arg.eq_ignore_ascii_case(b"MULTI") => receive_files(opts, reader)?,
+        "EXINSTREAM" if cmd.arg.is_empty() => receive_exstream(opts, reader)?,
+        "EXINSTREAM" if thumbnail::option(cmd.arg).is_some() => {
+            match thumbnail::option(cmd.arg).flatten() {
+                Some(size) => to_draw(receive_exstream(opts, reader)?, size, true),
+                None => Received::Reply(json_error("THUMBNAIL takes N or WxH"), Rest::Unread),
+            }
+        }
+        // The picture alone: the bytes as `EXINSTREAM`'s, and no scan.
+        "EXTHUMBNAIL" => match std::str::from_utf8(cmd.arg)
+            .ok()
+            .and_then(thumbnail::Size::parse)
+        {
+            Some(size) => to_draw(receive_exstream(opts, reader)?, size, false),
+            None => Received::Reply(json_error("EXTHUMBNAIL takes N or WxH"), Rest::Unread),
+        },
+        // An option can change how the bytes that follow are framed, so they
+        // cannot be read under one that is not known.
+        "EXINSTREAM" => Received::Reply(json_error("unknown EXINSTREAM option"), Rest::Unread),
+        verb @ ("SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN" | "SCANURL") => {
+            let mut line = format!("{verb} ").into_bytes();
+            line.extend_from_slice(cmd.arg);
+            Received::Work(Work::Line(line), Rest::Read)
+        }
+        other => {
+            let replies = match other {
+                // Ask the supervisor to re-read the data dir and re-fork the
+                // pool. The reply is clamd's `RELOADING` either way; the reload
+                // happens out of band (a no-op in the thread model, which has
+                // no supervisor to re-fork).
+                "RELOAD" => {
+                    if RELOAD_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) {
+                        reload();
+                        vec!["RELOADING".to_string()]
+                    } else {
+                        // clamd's words when `EnableReloadCommand` is off.
+                        vec!["COMMAND UNAVAILABLE".to_string()]
+                    }
+                }
+                // clamd accepts QUIT as an alias for SHUTDOWN. Answering
+                // `UNKNOWN COMMAND` leaves a client that speaks clamd unable to
+                // stop a daemon that claims to speak it back. `shutdown()`
+                // starts a graceful teardown and returns true; if the command
+                // is disabled it returns false and we say so. clamd sends no
+                // reply on success, so neither do we.
+                "SHUTDOWN" | "QUIT" => {
+                    if shutdown() {
+                        Vec::new()
+                    } else {
+                        vec!["SHUTDOWN: command disabled ERROR".to_string()]
+                    }
+                }
+                _ => dispatch(cmd, db, opts, allow_http_scan, &mut emit)?,
+            };
+            for reply in replies {
+                emit(reply.into_bytes())?;
+            }
+            return Ok(Rest::Read);
+        }
     };
-    for reply in replies {
-        emit(reply.into_bytes())?;
+    let (work, rest) = match received {
+        Received::Reply(reply, rest) => {
+            emit(reply.into_bytes())?;
+            return Ok(rest);
+        }
+        Received::Work(work, rest) => (work, rest),
+    };
+    let Some(hand) = hand else {
+        perform(work, db, opts, allow_http_scan, &mut emit)?;
+        return Ok(rest);
+    };
+    Ok(match hand(work, id, delim) {
+        Handed::Done => rest,
+        Handed::Gone => Rest::Unread,
+        Handed::NoWorker(reply) => {
+            emit(reply.into_bytes())?;
+            Rest::Unread
+        }
+        Handed::Busy(reply) | Handed::Reply(reply) => {
+            emit(reply.into_bytes())?;
+            rest
+        }
+    })
+}
+
+/// A received upload as one whose picture is wanted too; anything else as it
+/// is.
+fn to_draw(received: Received, size: thumbnail::Size, scan: bool) -> Received {
+    match received {
+        Received::Work(Work::Located(upload), rest) => {
+            Received::Work(Work::Thumbnail { upload, size, scan }, rest)
+        }
+        other => other,
     }
-    Ok(rest)
 }
 
 /// Whether a command's replies are scan results, and so belong in `--log`.
@@ -4562,14 +5918,10 @@ fn is_scan_verb(word: &str) -> bool {
     SCAN_VERBS.iter().any(|v| word.eq_ignore_ascii_case(v))
 }
 
-/// FILDES: scan the one file descriptor passed over the socket via SCM_RIGHTS.
-/// With none, or more than one, the reply is clamd's and the connection closes
-/// (what was passed is already closed).
-fn fildes<R: Read + FdSource>(
-    reader: &mut BufReader<R>,
-    db: &Scanner,
-    opts: &ScanOptions,
-) -> (String, Rest) {
+/// FILDES: the one file descriptor passed over the socket via SCM_RIGHTS. With
+/// none, or more than one, the reply is clamd's and the connection closes (what
+/// was passed is already closed).
+fn receive_fildes<R: Read + FdSource>(reader: &mut BufReader<R>) -> Received {
     match reader.take_fd() {
         Passed::One(file) => {
             // clamd's client sends the command and then the one-byte message
@@ -4578,50 +5930,48 @@ fn fildes<R: Read + FdSource>(
             if reader.buffer().len() == 1 {
                 std::io::BufRead::consume(reader, 1);
             }
-            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let line = match contained(|| exav_core::scan_seekable(db, file, size, opts)) {
-                Ok(report) => verdict_line("fd", &report),
-                Err(e) => format!("fd: {e} ERROR"),
-            };
-            (line, Rest::Read)
+            Received::Work(Work::Fildes(file), Rest::Read)
         }
-        Passed::Nothing | Passed::Several => (
+        Passed::Nothing | Passed::Several => Received::Reply(
             "No file descriptor received. ERROR".to_string(),
             Rest::Unread,
         ),
     }
 }
 
-/// Run a single command, returning the reply line(s) and what it left of its
-/// request. For INSTREAM the chunk stream is consumed from `reader`.
+/// The reply to a `FILDES` whose descriptor was received.
+fn answer_fildes(db: &Scanner, opts: &ScanOptions, file: File) -> String {
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    match contained(|| exav_core::scan_seekable(db, file, size, opts)) {
+        Ok(report) => verdict_line("fd", &report),
+        Err(e) => format!("fd: {e} ERROR"),
+    }
+}
+
+/// The reply line(s) to a command that has no data of its own to read.
 ///
 /// The verbs that walk a directory write each file's line through `emit` as the
 /// file is done, and return none: a walk that is stopped (the job's time ran
 /// out) has already answered for the files it got through.
-#[allow(clippy::too_many_arguments)]
-fn dispatch<R: Read>(
+fn dispatch(
     cmd: &Command<'_>,
-    reader: &mut BufReader<R>,
-    _delim: Delim,
     db: &Scanner,
     opts: &ScanOptions,
     allow_http_scan: bool,
     emit: Emit<'_>,
-) -> io::Result<(Vec<String>, Rest)> {
+) -> io::Result<Vec<String>> {
     let word = &*cmd.word;
     // The fuzz target feeds this arbitrary bytes, and a path in them would be
     // opened on the machine fuzzing.
-    #[cfg(feature = "fuzzing")]
+    #[cfg(feature = "_fuzzing")]
     if matches!(
         word.to_ascii_uppercase().as_str(),
         "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN"
     ) {
-        return Ok((
-            vec![format!("{word}: paths are not read when fuzzing ERROR")],
-            Rest::Read,
-        ));
+        return Ok(vec![format!(
+            "{word}: paths are not read when fuzzing ERROR"
+        )]);
     }
-    let streamed = |(reply, rest)| Ok((vec![reply], rest));
     let reply = match word.to_ascii_uppercase().as_str() {
         "PING" => vec!["PONG".to_string()],
         // clamd-compatible `ClamAV <release>/<db-version>/<db-time>` so version-
@@ -4639,10 +5989,12 @@ fn dispatch<R: Read>(
         // built with `http-scan` and started with `--allow-http-scan`.
         "VERSIONCOMMANDS" => vec![versioncommands(
             &clamav_version(db),
+            RELOAD_ALLOWED.load(Ordering::Relaxed),
             SHUTDOWN_ALLOWED.load(Ordering::Relaxed),
             allow_http_scan,
         )],
-        // RELOAD is intercepted in `run_command` (it needs the supervisor hook).
+        // RELOAD and SHUTDOWN are answered in `run_command` (they need the
+        // supervisor hooks), and the verbs that read data are received there.
         // clamd-compatible status block: POOLS/STATE/THREADS/QUEUE/MEMSTATS/END,
         // the shape `clamdtop` parses for its live columns. exav has no custom
         // allocator instrumentation, so the heap/mmap memory figures are `N/A`
@@ -4679,17 +6031,6 @@ fn dispatch<R: Read>(
             scan_tree_allmatch(db, opts, path_of(cmd.arg), emit)?;
             Vec::new()
         }
-        "INSTREAM" => return streamed(instream(db, opts, reader)?),
-        // Extended INSTREAM: same chunk framing, structured JSON reply with the
-        // nested match location. Older/newer clients that don't know it fall to
-        // the `UNKNOWN COMMAND` arm below and degrade cleanly.
-        // `EXINSTREAM MULTI` sends several files in one request so a
-        // multi-volume archive split across them can be rejoined; bare
-        // `EXINSTREAM` is the single-file form and is unchanged.
-        "EXINSTREAM" if cmd.arg.eq_ignore_ascii_case(b"MULTI") => {
-            return streamed(exinstream_multi(db, opts, reader)?);
-        }
-        "EXINSTREAM" => return streamed(exinstream(db, opts, reader)?),
         #[cfg(feature = "http-scan")]
         "SCANURL" => {
             let arg = cmd.text();
@@ -4708,7 +6049,7 @@ fn dispatch<R: Read>(
         )],
         _ => vec![format!("UNKNOWN COMMAND {word} ERROR")],
     };
-    Ok((reply, Rest::Read))
+    Ok(reply)
 }
 
 pub(crate) fn write_reply<W: Write>(
@@ -4725,11 +6066,15 @@ pub(crate) fn write_reply<W: Write>(
     // the body. Each CONTSCAN file result is a separate reply message (its own
     // call here), so it is tagged with the command's id; only intra-message
     // lines change.
+    // One write: on a TCP socket, a reply in pieces waits for the client to
+    // acknowledge the first, which it may delay.
+    let mut message = Vec::with_capacity(reply.len() + 24);
     if let Some(n) = id {
-        write!(w, "{n}: ")?;
+        write!(message, "{n}: ")?;
     }
-    w.write_all(reply)?;
-    w.write_all(&[delim.byte()])?;
+    message.extend_from_slice(reply);
+    message.push(delim.byte());
+    w.write_all(&message)?;
     w.flush()
 }
 
@@ -4762,7 +6107,7 @@ pub(crate) fn contained<T>(scan: impl FnOnce() -> io::Result<T>) -> io::Result<T
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         before_scan::run();
-        #[cfg(all(unix, feature = "testing-faults"))]
+        #[cfg(all(unix, feature = "_testing-faults"))]
         hold_for_tests();
         scan()
     }))
@@ -4912,9 +6257,8 @@ type Emit<'a> = &'a mut dyn FnMut(Vec<u8>) -> io::Result<()>;
 /// stopped has answered for the files it got through. The sets are scanned
 /// first, and their parts' lines come out with their files'.
 ///
-/// Inside a directory a symbolic link is passed over, which is the documented
-/// policy, and so is a FIFO, a socket or a device. clamd answers for none of
-/// them in a walk either, and a special file has nothing to scan.
+/// Inside a directory a symbolic link is passed over, and so is a FIFO, a
+/// socket or a device. They get no reply line, as from clamd.
 fn walk_and_scan(
     db: &Scanner,
     opts: &ScanOptions,
@@ -4999,67 +6343,29 @@ fn volume_set_lines(
     files: &[std::path::PathBuf],
     all: bool,
 ) -> std::collections::HashMap<std::path::PathBuf, (bool, Vec<String>)> {
-    use std::collections::HashMap;
-    let mut by_dir: HashMap<&Path, Vec<&std::path::PathBuf>> = HashMap::new();
-    for f in files {
-        by_dir
-            .entry(f.parent().unwrap_or(Path::new("")))
-            .or_default()
-            .push(f);
-    }
-    let mut out = HashMap::new();
-    for (dir, group) in by_dir {
-        // The sets are found among names as text. Each name stands for the
-        // files it was made from, and those are what is opened and keyed: two
-        // names that differ in bytes that are not UTF-8 can read the same, and
-        // the set is then ambiguous for both.
-        let mut real: HashMap<String, Vec<&std::ffi::OsStr>> = HashMap::new();
-        let mut names: Vec<String> = Vec::new();
-        for f in &group {
-            if let Some(n) = f.file_name() {
-                let text = n.to_string_lossy().into_owned();
-                real.entry(text.clone()).or_default().push(n);
-                names.push(text);
-            }
-        }
-        let path_of = |name: &str| {
-            real.get(name)
-                .and_then(|r| r.first())
-                .map(|n| dir.join(n))
-                .ok_or_else(|| io::Error::other("no such file in the directory"))
-        };
-        // `fetch` only ever runs for a name that parses as a part, so a
-        // directory of large ordinary files is not read here at all.
-        let read_part = |name: &str| {
-            let mut data = Vec::new();
-            exav_core::unpack::source::read_capped(
-                &mut File::open(path_of(name)?)?,
-                &mut data,
-                opts.limits.max_buffer_bytes.saturating_add(1),
-            )?;
-            Ok(data)
-        };
-        // The sets whose volumes carry their own headers (RAR, ZIP, CAB), read
-        // where they lie. A `.cab` is read by its head to see whether it names
-        // a neighbour, and no name is turned into a path: only names in this
-        // directory's list.
-        let open_part = |name: &str| File::open(path_of(name)?);
+    let mut out = std::collections::HashMap::new();
+    for group in SameDir::groups(files) {
+        // Both kinds of set are read where their parts lie. A `.cab` is read by
+        // its head to see whether it names a neighbour, and no name is turned
+        // into a path: only names in this directory's list.
+        let names = &group.names;
+        let open_part = |name: &str| group.open(name);
         let sets: Vec<SetResult> = if all {
-            exav_core::analyze_volume_sets_all(db, &names, opts, read_part)
+            exav_core::analyze_volume_sets_seekable_all(db, names, opts, open_part)
                 .into_iter()
                 .map(SetResult::from)
                 .chain(
-                    exav_core::analyze_split_sets_seekable_all(db, &names, opts, open_part)
+                    exav_core::analyze_split_sets_seekable_all(db, names, opts, open_part)
                         .into_iter()
                         .map(SetResult::from),
                 )
                 .collect()
         } else {
-            exav_core::analyze_volume_sets(db, &names, opts, read_part)
+            exav_core::analyze_volume_sets_seekable(db, names, opts, open_part)
                 .into_iter()
                 .map(SetResult::from)
                 .chain(
-                    exav_core::analyze_split_sets_seekable(db, &names, opts, open_part)
+                    exav_core::analyze_split_sets_seekable(db, names, opts, open_part)
                         .into_iter()
                         .map(SetResult::from),
                 )
@@ -5081,12 +6387,61 @@ fn volume_set_lines(
                 .into_iter()
                 .map(|s| format!("{s} (in {set})"))
                 .collect();
-            for n in real.get(name.as_str()).into_iter().flatten() {
-                out.insert(dir.join(n), (found, status.clone()));
+            for path in group.paths(&name) {
+                out.insert(path, (found, status.clone()));
             }
         }
     }
     out
+}
+
+/// The files of one directory under their names as text, among which the
+/// multi-volume sets are found. Each text stands for the files it was made
+/// from, and those are what is opened: two names that differ in bytes that are
+/// not UTF-8 can read the same, and the set is then ambiguous for both.
+pub(crate) struct SameDir<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) names: Vec<String>,
+    real: std::collections::HashMap<String, Vec<&'a std::ffi::OsStr>>,
+}
+
+impl<'a> SameDir<'a> {
+    /// `files` by the directory they are in.
+    pub(crate) fn groups(files: &'a [std::path::PathBuf]) -> Vec<Self> {
+        let mut by_dir: std::collections::BTreeMap<&Path, Self> = Default::default();
+        for f in files {
+            let Some(name) = f.file_name() else {
+                continue;
+            };
+            let dir = f.parent().unwrap_or(Path::new(""));
+            let group = by_dir.entry(dir).or_insert_with(|| Self {
+                dir,
+                names: Vec::new(),
+                real: Default::default(),
+            });
+            let text = name.to_string_lossy().into_owned();
+            group.real.entry(text.clone()).or_default().push(name);
+            group.names.push(text);
+        }
+        by_dir.into_values().collect()
+    }
+
+    /// The files whose name reads `name`.
+    fn paths(&self, name: &str) -> impl Iterator<Item = std::path::PathBuf> {
+        self.real
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|n| self.dir.join(n))
+    }
+
+    pub(crate) fn open(&self, name: &str) -> io::Result<File> {
+        let path = self
+            .paths(name)
+            .next()
+            .ok_or_else(|| io::Error::other("no such file in the directory"))?;
+        File::open(path)
+    }
 }
 
 /// The scan of a multi-volume set, reported against one of its parts: the first
@@ -5210,15 +6565,7 @@ fn allmatch_lines(found: (Vec<(String, exav_core::Method)>, AllMatchOutcome)) ->
         // differential harness drives every file through, so the measurements
         // steering development inherited it too.
         // The same line a single-match scan gives, `--partial-as` included.
-        (_, outcome) => {
-            let verdict = match outcome {
-                AllMatchOutcome::Complete => Verdict::Clean,
-                AllMatchOutcome::LimitsExceeded(reason) => Verdict::LimitsExceeded { reason },
-                AllMatchOutcome::Unscannable(reason) => Verdict::Unscannable { reason },
-                AllMatchOutcome::PasswordProtected(reason) => Verdict::PasswordProtected { reason },
-            };
-            vec![verdict_line("", &ScanReport::new(verdict, Vec::new()))]
-        }
+        (_, outcome) => vec![verdict_line("", &outcome.report())],
     }
 }
 
@@ -5266,7 +6613,7 @@ pub(crate) enum StreamPayload {
     Mem(Vec<u8>),
     Disk(crate::spill::SpillFile, u64),
     /// A file another process passed over the pool's private socket (see
-    /// [`serve_front`]). Only a pool worker makes one; the process that passed
+    /// [`serve_job`]). Only a pool worker makes one; the process that passed
     /// it owns the temp file and its share of the spill budget.
     #[cfg_attr(not(unix), allow(dead_code))]
     Passed(File, u64),
@@ -5288,6 +6635,15 @@ impl StreamPayload {
             StreamPayload::Mem(v) => v.len() as u64,
             StreamPayload::Disk(_, n) | StreamPayload::Passed(_, n) => *n,
         }
+    }
+
+    /// The payload read from its start.
+    pub(crate) fn reader(&self) -> io::Result<Box<dyn BufRead + '_>> {
+        Ok(match self {
+            StreamPayload::Mem(v) => Box::new(v.as_slice()),
+            StreamPayload::Disk(tmp, _) => Box::new(BufReader::new(tmp.reopen()?)),
+            StreamPayload::Passed(file, _) => Box::new(BufReader::new(rewound(file)?)),
+        })
     }
 
     /// The payload's bytes, or `None` when it is larger than `cap`. For the
@@ -5343,20 +6699,81 @@ pub(crate) struct Held {
     pub(crate) short: Option<String>,
 }
 
+/// The most bytes the uploads held in memory may take, in all, in this process.
+/// Set from `--max-process-bytes` in the pool's clamd front and in the thread
+/// model. Elsewhere, and without that setting, a connection's upload is bounded
+/// by `--spill-threshold-bytes` alone.
+static UPLOAD_RAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static UPLOAD_RAM: AtomicU64 = AtomicU64::new(0);
+
+/// Set [`UPLOAD_RAM_LIMIT`]; `0` leaves it unbounded.
+pub(crate) fn bound_upload_memory(max: u64) {
+    if max != 0 {
+        UPLOAD_RAM_LIMIT.store(max, Ordering::Relaxed);
+    }
+}
+
+/// One upload's share of [`UPLOAD_RAM_LIMIT`], given back when it is dropped.
+#[derive(Default)]
+pub(crate) struct RamCharge(u64);
+
+impl RamCharge {
+    /// Take `n` more bytes. `false` when there is no room for them.
+    fn add(&mut self, n: u64) -> bool {
+        let limit = UPLOAD_RAM_LIMIT.load(Ordering::Relaxed);
+        // As in `spill`: `try_update` is newer than the oldest toolchain
+        // supported.
+        #[allow(deprecated)]
+        let taken = UPLOAD_RAM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(n).filter(|total| *total <= limit)
+        });
+        if taken.is_ok() {
+            self.0 += n;
+        }
+        taken.is_ok()
+    }
+}
+
+impl Drop for RamCharge {
+    fn drop(&mut self) {
+        UPLOAD_RAM.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// Buffer an (already de-chunked / pre-capped) reader into a [`StreamPayload`]:
 /// up to the configured threshold in RAM, then spill the rest to a temp file.
 /// Shared by the daemon stream verbs and the CLI's stdin so all get the same
 /// seekable, container-aware scan under the same budgets. A stream larger than
 /// the budgets allow is held as far as they allow.
 pub(crate) fn buffer_to_seekable<R: Read>(reader: &mut R) -> io::Result<Held> {
+    buffer_charged(reader, &mut RamCharge::default(), u64::MAX)
+}
+
+/// [`buffer_to_seekable`], with what stays in memory charged to `charge` and
+/// held to `room` as well as to the threshold. With no room left in either, or
+/// in [`UPLOAD_RAM_LIMIT`], the payload spills before the threshold.
+fn buffer_charged<R: Read>(reader: &mut R, charge: &mut RamCharge, room: u64) -> io::Result<Held> {
     use crate::spill::SpillError;
-    let threshold = crate::spill::config().threshold;
+    let configured = crate::spill::config().threshold;
+    let threshold = configured.min(room);
     let mut buf = Vec::new();
-    exav_core::unpack::source::read_capped(&mut *reader, &mut buf, threshold)?;
     let mut block = vec![0u8; 64 * 1024];
-    let got = match (buf.len() as u64) < threshold {
-        true => 0,
-        false => read_full(reader, &mut block)?,
+    let mut no_room = false;
+    let got = loop {
+        let room = threshold.saturating_sub(buf.len() as u64);
+        if room == 0 {
+            break read_full(reader, &mut block)?;
+        }
+        let want = room.min(block.len() as u64) as usize;
+        let n = read_full(reader, &mut block[..want])?;
+        if n == 0 {
+            break 0;
+        }
+        if !charge.add(n as u64) {
+            no_room = true;
+            break n;
+        }
+        buf.extend_from_slice(&block[..n]);
     };
     if got == 0 {
         return Ok(Held {
@@ -5372,6 +6789,17 @@ pub(crate) fn buffer_to_seekable<R: Read>(reader: &mut R) -> io::Result<Held> {
     let mut tmp = match crate::spill::SpillFile::create() {
         Ok(t) => t,
         Err(SpillError::Budget(why)) => {
+            let why = match no_room {
+                true => "the uploads being received take all of --max-process-bytes and \
+                         spilling to disk is off (--spill-dir off)"
+                    .to_string(),
+                false if threshold < configured => {
+                    "the files of this request take all of --spill-threshold-bytes and \
+                     spilling to disk is off (--spill-dir off)"
+                        .to_string()
+                }
+                false => why,
+            };
             return Ok(Held {
                 payload: StreamPayload::Mem(buf),
                 short: Some(why),
@@ -5402,6 +6830,8 @@ pub(crate) fn buffer_to_seekable<R: Read>(reader: &mut R) -> io::Result<Held> {
         }
     }
     let len = tmp.len().map_err(spill_failed)?;
+    drop(buf);
+    drop(std::mem::take(charge));
     Ok(Held {
         payload: StreamPayload::Disk(tmp, len),
         short,
@@ -5439,10 +6869,11 @@ pub(crate) fn scan_held(
         return Ok((report, loc));
     }
     let reason = format!("{why}; scanned the first {kept} bytes only");
-    Ok((
-        ScanReport::new(Verdict::LimitsExceeded { reason }, Vec::new()),
-        None,
-    ))
+    let mut limit = ScanReport::new(Verdict::LimitsExceeded { reason }, Vec::new());
+    for verdict in std::iter::once(report.verdict).chain(report.also_partial) {
+        limit.add_partial(verdict);
+    }
+    Ok((limit, None))
 }
 
 /// Scan a materialized payload via the seekable (container-aware) path, returning
@@ -5482,8 +6913,20 @@ fn scan_payload_timed(
     size: u64,
     target: &str,
 ) -> io::Result<(ScanReport, Option<String>)> {
+    scan_coded_timed(db, opts, held, size, &Coded::default(), target)
+}
+
+/// [`scan_payload_timed`] of an object that may be in a content coding.
+fn scan_coded_timed(
+    db: &Scanner,
+    opts: &ScanOptions,
+    held: &Held,
+    size: u64,
+    coded: &Coded,
+    target: &str,
+) -> io::Result<(ScanReport, Option<String>)> {
     let timer = crate::metrics::ScanTimer::start();
-    let result = contained(|| scan_held(db, opts, held, size));
+    let result = contained(|| crate::coded::scan(db, opts, held, size, coded));
     let category = match &result {
         Ok((report, _)) => report.verdict.category().into(),
         // A scan that failed is a scan that did not finish, which is the
@@ -5500,20 +6943,17 @@ fn scan_payload_timed(
 /// old flat-only path missed it). Unread chunks are drained so the connection
 /// stays in sync for the next command, up to [`MAX_DRAIN_BYTES`]; past that it
 /// is closed after the reply ([`Rest::Unread`]).
-fn instream<R: Read>(
-    db: &Scanner,
-    opts: &ScanOptions,
-    reader: &mut BufReader<R>,
-) -> io::Result<(String, Rest)> {
+fn receive_stream<R: Read>(opts: &ScanOptions, reader: &mut BufReader<R>) -> io::Result<Received> {
     let mut stream = Instream::new(reader, opts.max_scan_size);
-    let held = match buffer_to_seekable(&mut stream) {
+    let mut ram = RamCharge::default();
+    let held = match buffer_charged(&mut stream, &mut ram, u64::MAX) {
         Ok(h) => h,
         // The temp file failed, not the client: the stream was not scanned and
         // the client is told so. A read of the client's that failed ends the
         // connection as before.
         Err(e) if is_spill_failure(&e) => {
             let rest = stream.drain().unwrap_or(Rest::Unread);
-            return Ok((format!("stream: {e} ERROR"), rest));
+            return Ok(Received::Reply(format!("stream: {e} ERROR"), rest));
         }
         Err(e) => return Err(e),
     };
@@ -5523,13 +6963,31 @@ fn instream<R: Read>(
     // asking, and `OK` on the benign head of a file is a bypass anyone can drive.
     // Not a partial either: `--partial-as ok` would turn it back into that `OK`.
     if stream.truncated() {
-        return Ok((format!("stream: {STREAM_CUT} ERROR"), rest));
+        let reply = format!("stream: {STREAM_CUT} ERROR");
+        return Ok(Received::Reply(reply, rest));
     }
-    let report = match scan_payload_timed(db, opts, &held, stream.total(), "stream") {
-        Ok((report, _loc)) => size_counted(report, stream.total(), rest),
-        Err(e) => return Ok((format!("stream: {e} ERROR"), rest)),
+    let upload = Upload {
+        total: stream.total(),
+        rest,
+        cut: false,
+        held,
+        _ram: ram,
     };
-    Ok((verdict_line("stream", &report), rest))
+    Ok(Received::Work(Work::Stream(upload), rest))
+}
+
+/// The reply to an `INSTREAM` whose stream was received.
+fn answer_stream(db: &Scanner, opts: &ScanOptions, upload: &Upload) -> String {
+    let &Upload {
+        ref held,
+        total,
+        rest,
+        ..
+    } = upload;
+    match scan_payload_timed(db, opts, held, total, "stream") {
+        Ok((report, _loc)) => verdict_line("stream", &size_counted(report, total, rest)),
+        Err(e) => format!("stream: {e} ERROR"),
+    }
 }
 
 /// `report` of a stream whose size was `size` bytes as far as the drain got.
@@ -5538,8 +6996,10 @@ fn instream<R: Read>(
 /// what was read and the stream is longer: a reason that gives it as the
 /// stream's size says "at least" instead.
 pub(crate) fn size_counted(mut report: ScanReport, size: u64, rest: Rest) -> ScanReport {
-    if let Verdict::LimitsExceeded { reason } = &mut report.verdict {
-        size_floor(reason, size, rest);
+    for verdict in std::iter::once(&mut report.verdict).chain(&mut report.also_partial) {
+        if let Verdict::LimitsExceeded { reason } = verdict {
+            size_floor(reason, size, rest);
+        }
     }
     report
 }
@@ -5564,62 +7024,66 @@ pub(crate) fn size_floor(reason: &mut String, size: u64, rest: Rest) {
 /// carries its nested `location` (the `/`-joined member path). A detection beats
 /// a limit, a stream not fully examined is `PARTIAL` with its category, never
 /// `OK`, and one cut before its terminator is `ERROR`. One detection per scan.
-fn exinstream<R: Read>(
-    db: &Scanner,
+fn receive_exstream<R: Read>(
     opts: &ScanOptions,
     reader: &mut BufReader<R>,
-) -> io::Result<(String, Rest)> {
+) -> io::Result<Received> {
     // Materialize to a seekable source (RAM small / temp file large), the same
     // path as INSTREAM, bounded by `--max-input-bytes` (disk is the ceiling). That is
     // the flag this cap actually reads: `opts.max_scan_size` is exav-core's
     // per-top-level-file bound, which `--max-input-bytes` sets. Naming the other
     // flag here would send an operator to raise a setting that changes nothing.
     let mut stream = Instream::new(reader, opts.max_scan_size);
-    let held = match buffer_to_seekable(&mut stream) {
+    let mut ram = RamCharge::default();
+    let held = match buffer_charged(&mut stream, &mut ram, u64::MAX) {
         Ok(h) => h,
         Err(e) => {
             let rest = stream.drain().unwrap_or(Rest::Unread);
-            return Ok((json_error(&format!("stream read error: {e}")), rest));
+            let reply = json_error(&format!("stream read error: {e}"));
+            return Ok(Received::Reply(reply, rest));
         }
     };
     // As in INSTREAM: counts what was not held.
     let rest = stream.drain()?;
     // As in INSTREAM: a prefix is not the file, so it gets no verdict.
     if stream.truncated() {
-        return Ok((json_error(STREAM_CUT), rest));
+        return Ok(Received::Reply(json_error(STREAM_CUT), rest));
     }
-    let reply = match scan_payload_timed(db, opts, &held, stream.total(), "stream") {
-        Ok((report, loc)) => verdict_json(&size_counted(report, stream.total(), rest), loc),
-        Err(e) => json_error(&format!("scan error: {e}")),
+    let upload = Upload {
+        total: stream.total(),
+        rest,
+        cut: false,
+        held,
+        _ram: ram,
     };
-    Ok((reply, rest))
+    Ok(Received::Work(Work::Located(upload), rest))
+}
+
+/// The reply to an `EXINSTREAM` whose stream was received.
+fn answer_exstream(db: &Scanner, opts: &ScanOptions, upload: &Upload) -> String {
+    let &Upload {
+        ref held,
+        total,
+        rest,
+        ..
+    } = upload;
+    match scan_payload_timed(db, opts, held, total, "stream") {
+        Ok((report, loc)) => verdict_json(&size_counted(report, total, rest), loc),
+        Err(e) => json_error(&format!("scan error: {e}")),
+    }
 }
 
 /// Longest filename accepted in an `EXINSTREAM MULTI` request.
 const MAX_STREAM_NAME: u32 = 4096;
-/// Most files one `EXINSTREAM MULTI` request may carry.
-///
-/// A count alone is not a bound on anything that matters: every payload is held
-/// until the whole request has been read, so the resource a client actually
-/// spends is bytes, and this many files each just under the spill threshold is
-/// a great deal more memory than any host wants to find. See
-/// [`MAX_STREAM_REQUEST_RAM`] and [`MAX_STREAM_REQUEST_SPILL`], which bound the
-/// thing being consumed.
-const MAX_STREAM_FILES: usize = 1024;
+/// Most files one `EXINSTREAM MULTI` request may carry
+/// (`--max-request-files`; `usize::MAX` is no limit).
+static MAX_REQUEST_FILES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_REQUEST_FILES);
+pub(crate) const DEFAULT_MAX_REQUEST_FILES: usize = 1024;
 
-/// Resident bytes one `EXINSTREAM MULTI` request may hold across all its files.
-///
-/// Payloads under [`STREAM_SPILL_THRESHOLD`] stay in RAM, and they accumulate:
-/// the per-file threshold says nothing about a request carrying a thousand of
-/// them. In the thread model there is no `RLIMIT_AS` behind this at all.
-const MAX_STREAM_REQUEST_RAM: u64 = 256 * 1024 * 1024;
-
-/// Temp-file bytes one `EXINSTREAM MULTI` request may hold across all its files.
-///
-/// Spilled payloads are bounded per file by [`MAX_STREAM_SPILL_BYTES`], which
-/// leaves a request free to fill the temp filesystem a file at a time. Disk is
-/// also the one resource `RLIMIT_AS` cannot see.
-const MAX_STREAM_REQUEST_SPILL: u64 = 8 * 1024 * 1024 * 1024;
+/// Set `--max-request-files`, before any listener starts.
+pub(crate) fn set_max_request_files(n: usize) {
+    MAX_REQUEST_FILES.store(n, Ordering::Relaxed);
+}
 
 /// `EXINSTREAM MULTI`: scan several files sent in one request.
 ///
@@ -5644,28 +7108,28 @@ const MAX_STREAM_REQUEST_SPILL: u64 = 8 * 1024 * 1024 * 1024;
 /// same verdict fields as a single-file `EXINSTREAM` reply, plus `"set"` when
 /// the verdict came from a rejoined multi-volume archive rather than from the
 /// file itself.
-fn exinstream_multi<R: Read>(
-    db: &Scanner,
-    opts: &ScanOptions,
-    reader: &mut BufReader<R>,
-) -> io::Result<(String, Rest)> {
-    use serde_json::json;
+fn receive_files<R: Read>(opts: &ScanOptions, reader: &mut BufReader<R>) -> io::Result<Received> {
     // An answer before the request's end leaves the rest of it unread.
-    let refused = |reason: &str| Ok((json_error(reason), Rest::Unread));
-    let mut names: Vec<String> = Vec::new();
-    // `None` for a file the daemon could not hold.
-    let mut payloads: Vec<Option<StreamPayload>> = Vec::new();
-    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let refused = |reason: &str| Ok(Received::Reply(json_error(reason), Rest::Unread));
+    let mut files: Vec<(String, Upload)> = Vec::new();
     // Set when the request stops before its terminator. Every file already read
     // still gets its verdict (those streams were complete), but the request as
     // a whole is answered as incomplete, because the files that never arrived
     // are indistinguishable from files the client chose not to send.
     let mut request_truncated = false;
-    // What this request is holding so far, counted separately because the two
-    // are limited by different things: RAM by the host, disk by the filesystem,
-    // and only the first is something `RLIMIT_AS` can see.
-    let mut held_ram: u64 = 0;
-    let mut held_spill: u64 = 0;
+    // Every payload is held until the request ends, so the files share one
+    // `--spill-threshold-bytes` of memory and the rest spills, within
+    // `--max-total-spill-bytes`. With spilling off there is nowhere else to go:
+    // where `--max-process-bytes` bounds the uploads in memory, each file keeps
+    // the threshold and that bound holds for them all.
+    let shared =
+        crate::spill::config().enabled || UPLOAD_RAM_LIMIT.load(Ordering::Relaxed) == u64::MAX;
+    let mut room = if shared {
+        crate::spill::config().threshold
+    } else {
+        u64::MAX
+    };
+    let max_files = MAX_REQUEST_FILES.load(Ordering::Relaxed);
     loop {
         let mut len = [0u8; 4];
         if read_full(reader, &mut len)? < 4 {
@@ -5679,8 +7143,10 @@ fn exinstream_multi<R: Read>(
         if n > MAX_STREAM_NAME {
             return refused("filename too long");
         }
-        if names.len() >= MAX_STREAM_FILES {
-            return refused("too many files in one request");
+        if files.len() >= max_files {
+            return refused(&format!(
+                "more than {max_files} files in one request (--max-request-files)"
+            ));
         }
         let mut raw = vec![0u8; n as usize];
         if read_full(reader, &mut raw)? < raw.len() {
@@ -5690,49 +7156,79 @@ fn exinstream_multi<R: Read>(
         let name = String::from_utf8_lossy(&raw).into_owned();
 
         let mut stream = Instream::new(reader, opts.max_scan_size);
-        let held = match buffer_to_seekable(&mut stream) {
+        let mut ram = RamCharge::default();
+        let held = match buffer_charged(&mut stream, &mut ram, room) {
             Ok(h) => h,
+            // The temp file failed, not the client.
+            Err(e) if is_spill_failure(&e) => return refused(&e.to_string()),
             Err(e) => return refused(&format!("stream read error: {e}")),
         };
         // Past a drain that stopped at its cap, or at end of input, the next
         // file's framing is not where the loop would look for it.
         let drained = stream.drain()?;
         let cut = drained == Rest::Unread || stream.truncated();
-        let fields = if stream.truncated() {
-            json!({"status": "ERROR", "reason": STREAM_CUT})
-        } else {
-            match scan_payload_timed(db, opts, &held, stream.total(), &name) {
-                Ok((report, loc)) => {
-                    verdict_fields(&size_counted(report, stream.total(), drained), loc)
-                }
-                Err(e) => json!({"status": "ERROR", "reason": format!("scan error: {e}")}),
-            }
-        };
-        match &held.payload {
-            StreamPayload::Mem(v) => held_ram += v.len() as u64,
-            StreamPayload::Disk(_, n) => held_spill += *n,
-            // Made by a pool worker for a front's job, never by a stream.
-            StreamPayload::Passed(..) => {}
+        if shared && let StreamPayload::Mem(v) = &held.payload {
+            room = room.saturating_sub(v.len() as u64);
         }
-        entries.push(named_entry(&name, fields, None));
-        names.push(name);
-        // Only a whole file can be a part of a rejoined set.
-        let whole = held.short.is_none() && held.payload.len() == stream.total();
-        payloads.push(whole.then_some(held.payload));
+        let upload = Upload {
+            total: stream.total(),
+            rest: drained,
+            cut: stream.truncated(),
+            held,
+            _ram: ram,
+        };
+        files.push((name, upload));
         if cut {
             request_truncated = true;
             break;
         }
+    }
 
-        // Stop before accepting the file that would cross the line, so the
-        // reply describes a request the daemon actually held rather than one it
-        // died part-way through.
-        if held_ram > MAX_STREAM_REQUEST_RAM || held_spill > MAX_STREAM_REQUEST_SPILL {
-            return refused(
-                "request too large: the files sent together exceed what one \
-                 request may hold",
-            );
-        }
+    let rest = if request_truncated {
+        Rest::Unread
+    } else {
+        Rest::Read
+    };
+    let work = Work::Files {
+        files,
+        truncated: request_truncated,
+    };
+    Ok(Received::Work(work, rest))
+}
+
+/// The reply to an `EXINSTREAM MULTI` whose files were received.
+fn answer_files(
+    db: &Scanner,
+    opts: &ScanOptions,
+    files: Vec<(String, Upload)>,
+    request_truncated: bool,
+) -> String {
+    use serde_json::json;
+    let mut names: Vec<String> = Vec::new();
+    // `None` for a file the daemon could not hold.
+    let mut payloads: Vec<Option<StreamPayload>> = Vec::new();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for (name, upload) in files {
+        let Upload {
+            held,
+            total,
+            rest,
+            cut,
+            ..
+        } = upload;
+        let fields = if cut {
+            json!({"status": "ERROR", "reason": STREAM_CUT})
+        } else {
+            match scan_payload_timed(db, opts, &held, total, &name) {
+                Ok((report, loc)) => verdict_fields(&size_counted(report, total, rest), loc),
+                Err(e) => json!({"status": "ERROR", "reason": format!("scan error: {e}")}),
+            }
+        };
+        entries.push(named_entry(&name, fields, None));
+        names.push(name);
+        // Only a whole file can be a part of a rejoined set.
+        let whole = held.short.is_none() && held.payload.len() == total;
+        payloads.push(whole.then_some(held.payload));
     }
 
     // Now the multi-volume pass, which is why these are sent together at all.
@@ -5750,11 +7246,6 @@ fn exinstream_multi<R: Read>(
             .ok_or_else(|| io::Error::other("stream was not held"))?
             .bytes_capped(opts.limits.max_buffer_bytes)?
             .ok_or_else(|| io::Error::other("stream too large to rejoin"))
-    };
-    let rest = if request_truncated {
-        Rest::Unread
-    } else {
-        Rest::Read
     };
     // A part's own `clean` stands only if this pass ran, so a panic in it fails
     // the request.
@@ -5779,7 +7270,7 @@ fn exinstream_multi<R: Read>(
     });
     let verdicts = match verdicts {
         Ok(verdicts) => verdicts,
-        Err(e) => return Ok((json_error(&format!("scan error: {e}")), rest)),
+        Err(e) => return json_error(&format!("scan error: {e}")),
     };
     for v in verdicts {
         let Some(i) = names.iter().position(|n| *n == v.name) else {
@@ -5805,7 +7296,7 @@ fn exinstream_multi<R: Read>(
         // clean" would be wrong about a batch it never fully sent.
         out["truncated"] = json!(true);
     }
-    Ok((out.to_string(), rest))
+    json_line(&out)
 }
 
 /// One `files[]` entry: `"name"` first, then the verdict fields, then `"set"`
@@ -5894,11 +7385,27 @@ fn versioned(fields: &serde_json::Value) -> String {
             o[k.as_str()] = val.clone();
         }
     }
-    o.to_string()
+    json_line(&o)
 }
 
 fn json_error(message: &str) -> String {
-    serde_json::json!({"v": 1, "status": "ERROR", "reason": message}).to_string()
+    json_line(&serde_json::json!({"v": 1, "status": "ERROR", "reason": message}))
+}
+
+/// `reply` as one line of JSON that [`crate::shown_line`] leaves as it is: the
+/// characters it would write as codes are escaped the way JSON does.
+fn json_line(reply: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    // Outside its strings, compact JSON has none of them. All are below U+FFFF.
+    for c in reply.to_string().chars() {
+        if exav_core::unpack::tree::unsafe_to_show(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The reason for a stream that ended before its terminator.
@@ -6046,6 +7553,24 @@ impl<R: Read> Read for Instream<'_, R> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// A reply is one write to the socket, its session number with it.
+    #[test]
+    fn a_reply_is_written_at_once() {
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = Writes(Vec::new());
+        super::write_reply(&mut w, Some(3), b"stream: OK", super::Delim::Null).unwrap();
+        assert_eq!(w.0, [b"3: stream: OK\0".to_vec()]);
+    }
+
     /// The start line about the pool's memory: silent while the jobs and the
     /// database fit in the memory the host has, at the edge too, and past it
     /// it names the ways to bring it back.
@@ -6251,6 +7776,20 @@ mod tests {
         fit_limits_to_job_memory(&mut opts, 1000 << 20);
         assert_eq!(opts.limits.max_extracted_bytes, 100 << 20);
         assert_eq!(opts.limits.max_buffer_bytes, 250 << 20);
+
+        // A format's own cap fits too, and the total leaves room for it.
+        let mut opts = ScanOptions::default();
+        opts.limits.max_extracted_bytes = 1024 << 20;
+        opts.limits.max_buffer_bytes = 16 << 20;
+        let ntfs = exav_core::unpack::Format::Ntfs;
+        let own = opts.limits.per_format.entry(ntfs).or_default();
+        own.max_buffer_bytes = Some(1 << 30);
+        fit_limits_to_job_memory(&mut opts, 300 << 20);
+        assert_eq!(
+            opts.limits.per_format[&ntfs].max_buffer_bytes,
+            Some(75 << 20)
+        );
+        assert_eq!(opts.limits.max_extracted_bytes, 104 << 20);
     }
 
     /// The cache of an object read in place and an HTTP request are held
@@ -6895,6 +8434,42 @@ mod tests {
             one(&exinstream_msg(b"hello"), 0),
             r#"{"status":"OK","v":1}"#
         );
+    }
+
+    #[test]
+    fn exinstream_refuses_an_option_it_does_not_know() {
+        for option in ["MULTI X", "THUMBS=256", "MULTI THUMBNAIL=256"] {
+            let mut m = format!("zEXINSTREAM {option}\0").into_bytes();
+            m.extend(frame(b"hello"));
+            assert_eq!(
+                one(&m, 0),
+                r#"{"reason":"unknown EXINSTREAM option","status":"ERROR","v":1}"#,
+                "{option}"
+            );
+        }
+        let mut m = b"zEXINSTREAM THUMBNAIL=0\0".to_vec();
+        m.extend(frame(b"hello"));
+        assert!(one(&m, 0).contains("THUMBNAIL takes N or WxH"));
+    }
+
+    /// Without a worker there is no picture, and the verdict is as without the
+    /// option. `EXTHUMBNAIL` never gives a `status`.
+    #[test]
+    fn a_picture_without_a_worker_is_refused_with_its_reason() {
+        for (command, expected) in [
+            (
+                &b"zEXINSTREAM THUMBNAIL=256\0"[..],
+                r#"{"status":"OK","thumbnail":{"reason":"disabled"},"v":1}"#,
+            ),
+            (
+                b"zEXTHUMBNAIL 320x180\0",
+                r#"{"thumbnail":{"reason":"disabled"},"v":1}"#,
+            ),
+        ] {
+            let mut m = command.to_vec();
+            m.extend(frame(b"hello"));
+            assert_eq!(one(&m, 0), expected);
+        }
     }
 
     #[test]
@@ -8060,10 +9635,12 @@ mod tests {
     /// that reads the list does not send a command that cannot do anything.
     #[test]
     fn versioncommands_lists_shutdown_only_when_it_is_honoured() {
-        assert!(!versioncommands("v", false, false).contains("SHUTDOWN"));
-        assert!(!versioncommands("v", false, false).contains("QUIT"));
-        assert!(versioncommands("v", true, false).contains(" SHUTDOWN QUIT "));
-        assert!(!versioncommands("v", false, false).contains("SCANURL"));
+        assert!(!versioncommands("v", true, false, false).contains("SHUTDOWN"));
+        assert!(!versioncommands("v", true, false, false).contains("QUIT"));
+        assert!(versioncommands("v", true, true, false).contains(" SHUTDOWN QUIT "));
+        assert!(!versioncommands("v", true, false, false).contains("SCANURL"));
+        assert!(versioncommands("v", true, false, false).contains(" RELOAD "));
+        assert!(!versioncommands("v", false, false, false).contains("RELOAD"));
     }
 
     #[test]
@@ -8715,18 +10292,6 @@ mod tests {
         assert!(!clock.fired());
     }
 
-    /// The server's own time inside a command, a preview scan say, is not the
-    /// client's: the command's end moves by as much as the work took.
-    #[test]
-    fn work_the_server_does_inside_a_command_is_not_charged_to_it() {
-        let clock = ReadClock::new(Some(Duration::from_secs(10)), SOCKET_WAIT);
-        clock.restart(true);
-        let before = clock.end.get().unwrap();
-        clock.excluding(|| std::thread::sleep(Duration::from_millis(50)));
-        let after = clock.end.get().unwrap();
-        assert!(after - before >= Duration::from_millis(50));
-    }
-
     /// A command that ran out of time is a limit the operator should see in
     /// the log; the socket's own timeout is an idle client going away.
     #[test]
@@ -9104,10 +10669,10 @@ mod tests {
     #[test]
     fn each_command_of_a_session_starts_a_reply() {
         let reader = Scripted::new(vec![Ok(b"zIDSESSION\0zPING\0zPING\0".to_vec())]);
-        // `1: PONG\0` goes out in a few writes, of 100 ms each.
+        // Each reply is one write, of 100 ms.
         let sock = Blocking::new(Some(Duration::from_secs(5)), &[100; 16]);
         let reads = Reads {
-            reply: Some(Duration::from_millis(600)),
+            reply: Some(Duration::from_millis(150)),
             ..Reads::with_command(None)
         };
         let (db, opts) = (Scanner::builtin(), ScanOptions::default());
@@ -9125,8 +10690,45 @@ mod tests {
         );
         let writes = sock.given.borrow().len();
         assert!(r.is_ok(), "after {writes} writes: {r:?}");
-        // Two replies, more than the budget's worth of writes in all.
-        assert!(writes >= 7, "{writes} writes");
+        // Two replies, more than one budget's worth of writing in all.
+        assert!(writes >= 2, "{writes} writes");
+    }
+
+    /// What a budget left of the socket's write timeout does not outlast its
+    /// reply: the next is written by a worker that reads the timeout off the
+    /// socket the two share.
+    #[test]
+    fn a_reply_does_not_leave_its_shortened_wait_on_the_socket() {
+        let wait = Some(Duration::from_secs(5));
+        let sock = Blocking::new(wait, &[100]);
+        let budget = Some(Duration::from_millis(200));
+        let mut front = Replies::new(&sock, budget).unwrap();
+        Replies::new(&sock, budget)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_ne!(sock.wait.get(), wait);
+        front.start_reply();
+        assert_eq!(sock.wait.get(), wait);
+    }
+
+    /// A signal does not end a read: not a connection's, under a clock or
+    /// without, and not a job's line or its data.
+    #[test]
+    fn a_read_cut_by_a_signal_is_made_again() {
+        let cut = || Err(io::ErrorKind::Interrupted.into());
+        for limit in [None, Some(Duration::from_secs(5))] {
+            let clock = ReadClock::new(limit, SOCKET_WAIT);
+            let mut r = Clocked::new(Scripted::new(vec![cut(), Ok(b"x".to_vec())]), &clock);
+            assert_eq!(r.read(&mut [0; 4]).unwrap(), 1, "{limit:?}");
+        }
+        let mut line = Vec::new();
+        let script = vec![Ok(b"PI".to_vec()), cut(), Ok(b"NG\0".to_vec())];
+        let mut r = BufReader::new(Scripted::new(script));
+        read_until(&mut r, Delim::Null, &mut line).unwrap();
+        assert_eq!(line, b"PING\0");
+        let mut r = Scripted::new(vec![Ok(b"a".to_vec()), cut(), Ok(b"b".to_vec())]);
+        assert_eq!(read_full(&mut r, &mut [0; 2]).unwrap(), 2);
     }
 
     /// Without a budget the socket's write timeout is not touched.
@@ -9240,10 +10842,9 @@ mod tests {
 /// What a front hands the pool, from the worker's side of the private socket
 /// and from the front's.
 #[cfg(all(test, unix, feature = "icap"))]
-mod front {
+mod front_jobs {
     use super::*;
     use std::io::BufRead;
-    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
 
     /// A worker serving one job on `server` from a thread, and how many times
@@ -9256,10 +10857,11 @@ mod front {
         let count = Arc::clone(&armed);
         let handle = std::thread::spawn(move || {
             let db = Scanner::builtin();
-            serve_front(
+            serve_job(
                 &server,
                 &db,
                 &opts,
+                false,
                 &|| {
                     count.fetch_add(1, Ordering::SeqCst);
                 },
@@ -9277,27 +10879,17 @@ mod front {
         String::from_utf8(out).unwrap()
     }
 
-    fn chunked(body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        if !body.is_empty() {
-            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            out.extend_from_slice(body);
-        }
-        out.extend_from_slice(&0u32.to_be_bytes());
-        out
-    }
-
-    /// A job whose body follows the header as chunks: what the worker
-    /// answered, after it said it had started.
+    /// A job whose body is bytes, sent once the worker has started: what it
+    /// answered.
     fn stream_job(header: &str, body: &[u8], opts: ScanOptions) -> serde_json::Value {
         let (front, server) = UnixStream::pair().unwrap();
         let (served, armed) = worker(server, opts);
         (&front)
             .write_all(format!("zEXJOB {header}\0").as_bytes())
             .unwrap();
-        (&front).write_all(&chunked(body)).unwrap();
         let mut from = BufReader::new(&front);
         assert_eq!(record(&mut from), "STARTED");
+        send_bytes(&front, body).unwrap();
         let answer = record(&mut from);
         served.join().unwrap().unwrap();
         assert_eq!(armed.load(Ordering::SeqCst), 1, "the limits cover the scan");
@@ -9305,21 +10897,52 @@ mod front {
     }
 
     #[test]
-    fn a_worker_scans_a_body_that_comes_as_chunks() {
-        let clean = stream_job(
-            r#"{"v":1,"size":5,"body":"stream"}"#,
-            b"hello",
-            ScanOptions::default(),
-        );
+    fn a_worker_scans_a_body_that_comes_as_bytes() {
+        let clean = stream_job(r#"{"v":1,"size":5}"#, b"hello", ScanOptions::default());
         assert_eq!(clean["status"], "OK", "{clean}");
         let size = exav_core::unpack::eicar().len();
         let found = stream_job(
-            &format!(r#"{{"v":1,"size":{size},"body":"stream"}}"#),
+            &format!(r#"{{"v":1,"size":{size}}}"#),
             exav_core::unpack::eicar(),
             ScanOptions::default(),
         );
         assert_eq!(found["status"], "FOUND", "{found}");
         assert_eq!(found["signature"], "Exav.Test.EICAR", "{found}");
+    }
+
+    /// The verdict record comes first and whole, then the picture: here the
+    /// reason there is none, in a process that offers no pictures.
+    #[test]
+    fn a_worker_sends_the_verdict_and_then_the_picture() {
+        let (front, server) = UnixStream::pair().unwrap();
+        let (served, _) = worker(server, ScanOptions::default());
+        (&front)
+            .write_all(b"zEXJOB {\"v\":1,\"size\":5,\"thumbnail\":\"64\"}\0")
+            .unwrap();
+        let mut from = BufReader::new(&front);
+        assert_eq!(record(&mut from), "STARTED");
+        send_bytes(&front, b"hello").unwrap();
+        assert!(record(&mut from).contains("\"status\":\"OK\""));
+        assert_eq!(
+            thumbnail::receive(&mut from, None).unwrap(),
+            Err("disabled")
+        );
+        served.join().unwrap().unwrap();
+    }
+
+    /// A detection is never drawn, nor a scan that did not say what it found.
+    #[test]
+    fn only_a_verdict_that_is_not_a_detection_is_drawn() {
+        for (reply, why) in [
+            (r#"{"status":"OK"}"#, None),
+            (r#"{"status":"PARTIAL","category":"UNSCANNABLE"}"#, None),
+            (r#"{"status":"ERROR","category":"UNSCANNABLE"}"#, None),
+            (r#"{"status":"FOUND","signature":"x"}"#, Some("infected")),
+            (r#"{"status":"ERROR","reason":"died"}"#, Some("error")),
+            ("garbage", Some("error")),
+        ] {
+            assert_eq!(not_drawn(reply), why, "{reply}");
+        }
     }
 
     /// A body that spilled is a file, passed as a descriptor: the worker reads
@@ -9333,32 +10956,136 @@ mod front {
         let (front, server) = UnixStream::pair().unwrap();
         let (served, _) = worker(server, ScanOptions::default());
         let header = format!(
-            r#"zEXJOB {{"v":1,"size":{},"body":"fd"}}{}"#,
+            r#"zEXJOB {{"v":1,"size":{}}}{}"#,
             exav_core::unpack::eicar().len(),
             "\0"
         );
-        send_fd_command(&front, header.as_bytes(), &[file.as_fd()]).unwrap();
+        (&front).write_all(header.as_bytes()).unwrap();
         let mut from = BufReader::new(&front);
         assert_eq!(record(&mut from), "STARTED");
+        send_file(&front, &file).unwrap();
         let answer = record(&mut from);
         served.join().unwrap().unwrap();
         assert!(answer.contains("Exav.Test.EICAR"), "{answer}");
     }
 
-    /// A job that says its body is a descriptor and brings none is refused,
-    /// and nothing is scanned.
+    /// A payload that says it is a descriptor and brings none, and a clamd
+    /// job without its client's, are refused: nothing is scanned.
     #[test]
     fn a_job_without_its_descriptor_is_refused() {
         let (front, server) = UnixStream::pair().unwrap();
-        let (served, armed) = worker(server, ScanOptions::default());
+        let (served, _) = worker(server, ScanOptions::default());
         (&front)
-            .write_all(b"zEXJOB {\"v\":1,\"size\":5,\"body\":\"fd\"}\0")
+            .write_all(b"zEXJOB {\"v\":1,\"size\":5}\0")
             .unwrap();
         let mut from = BufReader::new(&front);
+        assert_eq!(record(&mut from), "STARTED");
+        (&front).write_all(&[PAYLOAD_FILE]).unwrap();
         let answer = record(&mut from);
         assert!(answer.contains("without its file descriptor"), "{answer}");
         served.join().unwrap().unwrap();
+
+        let (front, server) = UnixStream::pair().unwrap();
+        let (served, armed) = worker(server, ScanOptions::default());
+        (&front)
+            .write_all(b"zEXJOB {\"clamd\":{\"work\":\"line\"}}\0\x01")
+            .unwrap();
+        let mut from = BufReader::new(&front);
+        let answer = record(&mut from);
+        assert!(
+            answer.contains("without its client's descriptor"),
+            "{answer}"
+        );
+        served.join().unwrap().unwrap();
         assert_eq!(armed.load(Ordering::SeqCst), 0);
+    }
+
+    /// A clamd command that does not reach its worker: the worker writes
+    /// nothing to the client and says why to the front, which does.
+    #[test]
+    fn a_clamd_command_that_does_not_arrive_is_the_fronts_to_answer() {
+        use std::os::fd::AsFd;
+        let (front, server) = UnixStream::pair().unwrap();
+        let (mut client, handed) = UnixStream::pair().unwrap();
+        let (served, _) = worker(server, ScanOptions::default());
+        (&front)
+            .write_all(b"zEXJOB {\"clamd\":{\"work\":\"line\"}}\0")
+            .unwrap();
+        send_fd_command(&front, &[0], &[handed.as_fd()]).unwrap();
+        drop(handed);
+        let mut from = BufReader::new(&front);
+        assert_eq!(record(&mut from), "STARTED");
+        front.shutdown(std::net::Shutdown::Write).unwrap();
+        let answer = record(&mut from);
+        assert!(answer.starts_with(UNREAD), "{answer}");
+        assert!(served.join().unwrap().is_err());
+        let mut told = String::new();
+        client.read_to_string(&mut told).unwrap();
+        assert_eq!(told, "", "two answers to one command");
+    }
+
+    /// A front that ends while it sends the work, as a stop makes it, leaves
+    /// the client to the worker.
+    #[test]
+    fn a_front_gone_while_it_sends_leaves_the_client_to_the_worker() {
+        use std::os::fd::AsFd;
+        for (work, reply) in [
+            (
+                "stream",
+                "stream: scan stopped before it finished ERROR\0".to_string(),
+            ),
+            (
+                "located",
+                json_error("scan stopped before it finished") + "\0",
+            ),
+        ] {
+            let (front, server) = UnixStream::pair().unwrap();
+            let (mut client, handed) = UnixStream::pair().unwrap();
+            let (served, _) = worker(server, ScanOptions::default());
+            let header = format!("zEXJOB {{\"clamd\":{{\"work\":\"{work}\",\"delim\":\"z\"}}}}\0");
+            (&front).write_all(header.as_bytes()).unwrap();
+            send_fd_command(&front, &[0], &[handed.as_fd()]).unwrap();
+            drop(handed);
+            assert_eq!(record(&mut BufReader::new(&front)), "STARTED");
+            drop(front);
+            assert!(served.join().unwrap().is_err());
+            let mut told = String::new();
+            client.read_to_string(&mut told).unwrap();
+            assert_eq!(told, reply);
+        }
+    }
+
+    /// A worker killed after it took a clamd command answered nobody: the front
+    /// has the reply, in the words of the command.
+    #[test]
+    fn a_worker_that_ends_without_a_word_leaves_the_front_a_reply() {
+        use std::os::fd::AsFd;
+        let dir = crate::tmpfile::TempDir::new().unwrap();
+        let path = dir.path().join("jobs");
+        let jobs = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = jobs.accept().unwrap();
+            read_until(&mut BufReader::new(&stream), Delim::Null, &mut Vec::new()).unwrap();
+            stream.write_all(b"STARTED\0").unwrap();
+            stream.read_exact(&mut [0; 1]).unwrap();
+        });
+        let (_client, handed) = UnixStream::pair().unwrap();
+        let job = ClientJob {
+            kind: ClientKind::Stream,
+            id: None,
+            delim: Delim::Null,
+            reply: None,
+        };
+        let upload = Work::Line(b"SCAN /x".to_vec());
+        let handed = run_client(&path, &job, handed.as_fd(), &upload, None, &|| {});
+        worker.join().unwrap();
+        let Handed::NoWorker(reply) = handed else {
+            panic!("the client is left without an answer");
+        };
+        assert!(
+            reply.starts_with("stream: the scan ") && reply.ends_with(" ERROR"),
+            "{reply}"
+        );
     }
 
     /// The front stopped reading the object, and the size says so; what it
@@ -9367,21 +11094,13 @@ mod front {
     fn a_worker_words_the_limit_of_an_object_the_front_did_not_finish() {
         let mut opts = ScanOptions::default();
         opts.max_scan_size = Some(4);
-        let whole = stream_job(
-            r#"{"v":1,"size":20,"body":"stream"}"#,
-            b"hello",
-            opts.clone(),
-        );
+        let whole = stream_job(r#"{"v":1,"size":20}"#, b"hello", opts.clone());
         assert_eq!(whole["category"], "LIMITS-EXCEEDED", "{whole}");
         assert!(
             whole["reason"].as_str().unwrap().contains("file size 20 "),
             "{whole}"
         );
-        let cut = stream_job(
-            r#"{"v":1,"size":20,"unread":true,"body":"stream"}"#,
-            b"hello",
-            opts,
-        );
+        let cut = stream_job(r#"{"v":1,"size":20,"unread":true}"#, b"hello", opts);
         assert!(
             cut["reason"]
                 .as_str()
@@ -9400,9 +11119,8 @@ mod front {
     fn a_job_the_front_gave_up_on_is_not_scanned() {
         let (front, server) = UnixStream::pair().unwrap();
         (&front)
-            .write_all(b"zEXJOB {\"v\":1,\"size\":5,\"body\":\"stream\"}\0")
+            .write_all(b"zEXJOB {\"v\":1,\"size\":5}\0")
             .unwrap();
-        (&front).write_all(&chunked(b"hello")).unwrap();
         drop(front);
         let (served, armed) = worker(server, ScanOptions::default());
         let e = served.join().unwrap().expect_err("the front is gone");
@@ -9424,11 +11142,8 @@ mod front {
 
         // The public listeners' dispatch does not have it.
         let db = Scanner::builtin();
-        let mut input = BufReader::new(&b""[..]);
-        let (reply, _) = dispatch(
-            &Command::parse(b"EXJOB {\"v\":1,\"size\":0,\"body\":\"stream\"}"),
-            &mut input,
-            Delim::Null,
+        let reply = dispatch(
+            &Command::parse(b"EXJOB {\"v\":1,\"size\":0}"),
             &db,
             &ScanOptions::default(),
             false,
@@ -9436,7 +11151,32 @@ mod front {
         )
         .unwrap();
         assert_eq!(reply, ["UNKNOWN COMMAND EXJOB ERROR"]);
-        assert!(!versioncommands("v", true, true).contains("EXJOB"));
+        assert!(!versioncommands("v", true, true, true).contains("EXJOB"));
+    }
+
+    /// An object held only in part is over the limit, and the report still
+    /// names what the held bytes showed.
+    #[test]
+    fn an_object_held_in_part_names_what_its_start_held() {
+        // A local header of an encrypted stored member of one byte.
+        let mut blob = b"PK\x03\x04\x14\0\x01\0".to_vec();
+        blob.extend([0; 10]);
+        blob.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        blob.extend(b"ax");
+        let size = blob.len() as u64 + 1;
+        let held = Held {
+            payload: StreamPayload::Mem(blob),
+            short: Some("no room".to_string()),
+        };
+        let db = Scanner::builtin();
+        let (report, _) = scan_held(&db, &ScanOptions::default(), &held, size).unwrap();
+        assert_eq!(report.verdict.status_tag(), "LIMITS-EXCEEDED");
+        let others: Vec<_> = report
+            .also_partial
+            .iter()
+            .map(Verdict::status_tag)
+            .collect();
+        assert_eq!(others, ["PASSWORD-PROTECTED"]);
     }
 
     #[test]
@@ -9446,21 +11186,60 @@ mod front {
             size: u64::MAX,
             unread: true,
             short: Some("no room".to_string()),
-            early: true,
-            fd: true,
+            coded: Coded::listing("gzip, br, x-odd", Some(Range::Later)),
+            as_exinstream: true,
+            cancel_on_close: true,
+            thumbnail: thumbnail::Size::parse("320x180"),
+            picture_only: true,
         };
-        assert_eq!(JobHeader::parse(header.to_json().as_bytes()), Ok(header));
+        let parse = |text: &str| Assignment::parse(text.as_bytes());
+        let object = |text: &str| match parse(text) {
+            Ok(Assignment::Object(h)) => h,
+            _ => panic!("not an object job: {text}"),
+        };
+        assert_eq!(object(&header.to_json()), header);
         let plain = JobHeader {
             name: None,
             size: 0,
             unread: false,
             short: None,
-            early: false,
-            fd: false,
+            coded: Coded::default(),
+            as_exinstream: false,
+            cancel_on_close: false,
+            thumbnail: None,
+            picture_only: false,
         };
-        assert_eq!(JobHeader::parse(plain.to_json().as_bytes()), Ok(plain));
-        for bad in ["", "{}", "[1]", r#"{"size":1}"#, r#"{"size":1,"body":"x"}"#] {
-            assert!(JobHeader::parse(bad.as_bytes()).is_err(), "{bad}");
+        assert_eq!(object(&plain.to_json()), plain);
+        for job in [
+            ClientJob {
+                kind: ClientKind::Files {
+                    count: 3,
+                    truncated: true,
+                },
+                id: Some(7),
+                delim: Delim::Newline,
+                reply: Some(Duration::from_secs(60)),
+            },
+            ClientJob {
+                kind: ClientKind::Line,
+                id: None,
+                delim: Delim::Null,
+                reply: None,
+            },
+        ] {
+            match parse(&job.to_json()) {
+                Ok(Assignment::Client(read)) => assert_eq!(read, job),
+                _ => panic!("not a clamd job"),
+            }
+        }
+        for bad in [
+            "",
+            "{}",
+            "[1]",
+            r#"{"clamd":{}}"#,
+            r#"{"clamd":{"work":"x"}}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 
@@ -9490,7 +11269,7 @@ mod front {
         assert_eq!(answer_of(br#"{"v":1,"status":"OK"}"#), JobAnswer::Clean);
         assert_eq!(
             answer_of(br#"{"v":1,"status":"FOUND","signature":"A.B"}"#),
-            JobAnswer::Found("A.B".to_string())
+            JobAnswer::Found("A.B".to_string(), None)
         );
         // Under `--partial-as error` a partial still names its category.
         assert_eq!(
@@ -9537,12 +11316,17 @@ mod front {
         let dir = crate::tmpfile::TempDir::new().unwrap();
         let path = dir.path().join("s");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let held = Held {
+            payload: StreamPayload::Mem(b"hello".to_vec()),
+            short: None,
+        };
+        let coded = Coded::default();
         let job = |size| Job {
             name: None,
             size,
             rest: Rest::Read,
-            early: false,
-            held: HeldRef::Head(b"hello"),
+            held: &held,
+            coded: &coded,
         };
 
         // Nobody accepts: the job waits for as long as it is let.
@@ -9565,6 +11349,8 @@ mod front {
                     if (&s).write_all(b"STARTED\0").is_err() {
                         continue;
                     }
+                    // The body, bytes with their length, before the answer.
+                    from.read_exact(&mut [0u8; 1 + 8 + 5]).unwrap();
                     (&s).write_all(answer).unwrap();
                     return;
                 }

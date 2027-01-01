@@ -14,6 +14,8 @@ pub(crate) struct FolderMeta {
     pub first_data_offset: u32,
     pub num_data_blocks: u16,
     pub compression_type: CompressionType,
+    /// How many bytes each data block has between its header and its data.
+    pub data_reserve: u8,
 }
 
 impl Cabinet {
@@ -50,11 +52,11 @@ impl Cabinet {
         // === Optional reserve area ===
         let mut header_reserve_size = 0u16;
         let mut folder_reserve_size: usize = 0;
-        let mut _data_reserve_size: u8 = 0;
+        let mut data_reserve: u8 = 0;
         if flags & consts::FLAG_RESERVE_PRESENT != 0 {
             header_reserve_size = reader.read_u16_le()?;
             folder_reserve_size = reader.read_u8()? as usize;
-            _data_reserve_size = reader.read_u8()?;
+            data_reserve = reader.read_u8()?;
         }
         if header_reserve_size > 0 {
             let mut skip = vec![0u8; header_reserve_size as usize];
@@ -82,6 +84,7 @@ impl Cabinet {
                 first_data_offset,
                 num_data_blocks,
                 compression_type,
+                data_reserve,
             });
         }
 

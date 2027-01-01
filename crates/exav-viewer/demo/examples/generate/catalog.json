@@ -126,7 +126,7 @@
       "group": "office",
       "source": "generated",
       "gen": "make-office.py",
-      "tools": ["soffice"],
+      "tools": ["an office converter"],
       "files": [
         { "file": "handbook.docx", "dir": "office", "family": "docx", "title": "Harbour handbook (Word)", "features": "title page, table of contents with links, outline numbering, character and paragraph styles, bulleted and numbered lists of three levels, tables with merged cells and a repeated header, two pictures (one floating with wrapped text), a shape, footnotes, hyperlinks, bookmarks, fields, a comment, tracked changes, a two-column section, a landscape section with a wide table, headers and footers with page numbers" },
         { "file": "workbook.xlsx", "dir": "office", "family": "xlsx", "title": "Harbour workbook (Excel)", "features": "three sheets: a budget with formulas (SUM, AVERAGE, INDEX, MATCH, COUNTIF, IF, VLOOKUP, ROUND), currency, percent and date formats, merged title, frozen header rows, a validation list, a comment, a hyperlink and named ranges; 120 rows of sales with an autofilter; a bar, a line and a pie chart" },
@@ -231,6 +231,35 @@
       "dir": "ifc",
       "files": [
         { "file": "house.ifc", "family": "ifc", "title": "Two-storey house (IFC4)", "features": "walls with openings filled by windows and doors, slabs, a gable roof, porch columns, a stair of eleven steps, a table and chairs sharing a mapped representation, spaces, a property set, a material and colours" }
+      ]
+    },
+    {
+      "group": "3d",
+      "source": "generated",
+      "gen": "make-step.py",
+      "dir": "step",
+      "files": [
+        { "file": "bracket.step", "family": "step", "title": "Bracket assembly (STEP AP214)", "features": "a plate with two holes, two pins of one product, a knob made of a cone and a ball in a sub-assembly, colours" }
+      ]
+    },
+    {
+      "group": "documents",
+      "source": "generated",
+      "gen": "make-dicom.py",
+      "dir": "dicom",
+      "files": [
+        { "file": "phantom-ct.dcm", "family": "dicom", "title": "CT phantom (DICOM, 6 slices)", "features": "16-bit signed values with a rescale, two windows, a frame slider, made-up patient data" }
+      ]
+    },
+    {
+      "group": "documents",
+      "source": "generated",
+      "gen": "make-invoice.py",
+      "dir": "invoice",
+      "files": [
+        { "file": "studio-supplies.xml", "family": "invoice", "title": "Electronic invoice (UBL, EN 16931)", "features": "parties, two lines, taxes, totals, a SEPA transfer and a CSV file attached" },
+        { "file": "workshop-credit-note.xml", "family": "invoice", "title": "Electronic credit note (Cross Industry Invoice)", "features": "the CII syntax of XRechnung and Factur-X" },
+        { "file": "fattura-due-documenti.xml", "family": "invoice", "title": "FatturaPA file of two invoices", "features": "two invoices in one file, one with a text file attached" }
       ]
     },
     {

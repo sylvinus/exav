@@ -1,8 +1,9 @@
 # exav
 
 **A fast, memory-safe malware scanner.** A scanning CLI and a `clamd`- and
-ICAP-compatible daemon, loading ClamAV's own signature databases, with no
-file-size limit.
+ICAP-compatible daemon that also takes files over
+[HTTP](https://exav.org/scanner/guides/http/), loading ClamAV's own signature
+databases, with no file-size limit.
 
 This crate is the `exav` binary. It reads `.cvd`/`.cld`, `.ndb`/`.ldb`/`.hdb`/…
 and YARA `.yar`/`.yara`, and answers the `clamd` wire protocol, so `clamdscan`,
@@ -11,7 +12,7 @@ milters and existing client libraries talk to it unchanged. It prints
 exav lacks stops the run rather than being ignored.
 
 ```sh
-cargo install exav
+cargo install exav --locked
 
 exav file.bin                      # scan one file
 exav /var/www                      # scan a directory, recursively
@@ -25,10 +26,10 @@ reported clean**: anything that stops a full scan comes back as status
 `PARTIAL` under `LIMITS-EXCEEDED`, `UNSCANNABLE` or `PASSWORD-PROTECTED`, and
 exits 3, where `clamscan` reports `OK` and exits 0. Exit `2` keeps ClamAV's
 meaning, the scanner itself failing, so `3` is an addition rather than a
-reused code. And **one daemon serves both protocols**:
+reused code. And **one daemon serves clamd, ICAP and HTTP**:
 naming a `clamd://` and an `icap://` address on `--listen` replaces a
 `c-icap` + `clamav` container pair over one loaded database and one pool of
-scan workers.
+scan workers, and an `http://` address adds the HTTP server to them.
 
 exav ships **no signatures** (the ClamAV database is GPL). Fetch them with
 `freshclam` or `cvd`, or let `--auto-update` keep a directory current.
@@ -49,5 +50,7 @@ Licensed under MIT. The library crates it is built from are
 [`exav-unpack`](https://crates.io/crates/exav-unpack),
 [`exav-pe-emu`](https://crates.io/crates/exav-pe-emu),
 [`exav-imagehash`](https://crates.io/crates/exav-imagehash),
+[`exav-render`](https://crates.io/crates/exav-render),
+[`exav-qr`](https://crates.io/crates/exav-qr),
 [`exav-x86`](https://crates.io/crates/exav-x86) and
 [`exav-update`](https://crates.io/crates/exav-update).

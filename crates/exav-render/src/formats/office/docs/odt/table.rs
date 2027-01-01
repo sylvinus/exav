@@ -48,6 +48,7 @@ fn repeat(n: &Node, key: &str, max: usize) -> usize {
 impl Odt<'_> {
     pub(crate) fn table(&mut self, n: &Node) -> Result<Option<Table>> {
         if self.depth > 16 {
+            self.b.cut_deep("tables", 16);
             return Ok(None);
         }
         let ap = n

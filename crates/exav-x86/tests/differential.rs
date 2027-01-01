@@ -270,6 +270,7 @@ fn register_mismatch(ours: &exav_x86::Insn, iced: &Instruction) -> Option<String
             Op::Reg(n, Size::B4) => (GPR32, n),
             Op::Xmm(n) => (XMM, n),
             Op::Mmx(n) => (MMX, n),
+            Op::St(n) => (ST, n),
             _ => continue,
         };
         if iced.op_kind(i as u32) != iced_x86::OpKind::Register {
@@ -337,6 +338,17 @@ const MMX: [Register; 8] = [
     Register::MM5,
     Register::MM6,
     Register::MM7,
+];
+
+const ST: [Register; 8] = [
+    Register::ST0,
+    Register::ST1,
+    Register::ST2,
+    Register::ST3,
+    Register::ST4,
+    Register::ST5,
+    Register::ST6,
+    Register::ST7,
 ];
 
 /// iced's 32-bit GPR numbering, back to the encoding's own, used for the
@@ -955,6 +967,55 @@ fn segment_moves_and_bound_report_their_real_access_width() {
         let theirs = dec.decode().memory_size().size() as u32;
         assert_eq!(width, theirs, "{bytes:02x?} width");
     }
+}
+
+/// An indirect far transfer reads an offset and a selector. With the width of a
+/// near one it cannot be told from it, and an emulator jumps to the offset.
+#[test]
+fn an_indirect_far_transfer_reports_its_pointer_width() {
+    for bytes in [
+        &[0xff, 0x18][..],       // call far [eax]
+        &[0xff, 0x28][..],       // jmp far [eax]
+        &[0x66, 0xff, 0x28][..], // jmp far [eax], a 16-bit offset
+    ] {
+        let ours = decode(bytes, 0).unwrap_or_else(|| panic!("declined {bytes:02x?}"));
+        let width = match ours.ops[0] {
+            Op::Mem { size, .. } => size.bytes(),
+            Op::MemWide { bytes, .. } => u32::from(bytes),
+            other => panic!("{other:?} in {bytes:02x?}"),
+        };
+        let mut dec = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
+        assert_eq!(
+            width,
+            dec.decode().memory_size().size() as u32,
+            "{bytes:02x?}"
+        );
+    }
+}
+
+/// The x87 arithmetic on two registers names both, destination first, in every
+/// form: `D8` writes ST(0), `DC` and `DE` write ST(i).
+#[test]
+fn x87_arithmetic_names_its_destination_first() {
+    for esc in [0xd8u8, 0xdc, 0xde] {
+        for modrm in (0xc0..=0xcfu8).chain(0xe0..=0xff) {
+            let bytes = [esc, modrm];
+            let ours = decode(&bytes, 0).unwrap_or_else(|| panic!("declined {bytes:02x?}"));
+            let iced = Decoder::with_ip(32, &bytes, 0, DecoderOptions::NONE).decode();
+            assert_eq!(ours.op_count(), 2, "{bytes:02x?}");
+            assert_eq!(iced.op_count(), 2, "{bytes:02x?}");
+            assert_eq!(register_mismatch(&ours, &iced), None, "{bytes:02x?}");
+        }
+    }
+}
+
+/// The override prefix is reported for an instruction with no memory operand to
+/// carry it: `lods fs:[esi]`.
+#[test]
+fn a_string_operation_reports_its_segment_override() {
+    let insn = decode(&[0x64, 0xad], 0).expect("lodsd decodes");
+    assert_eq!(insn.seg, Some(exav_x86::Seg::Fs));
+    assert_eq!(decode(&[0xad], 0).expect("lodsd decodes").seg, None);
 }
 
 /// A gather addresses memory through a VECTOR index, which only a SIB byte can

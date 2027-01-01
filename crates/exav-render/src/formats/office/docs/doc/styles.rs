@@ -43,7 +43,7 @@ pub fn read(tbl: &[u8], off: usize, len: usize) -> Stsh {
     if stshi.len() >= 20 {
         out.ftc_bi = Some(u16_at(stshi, 18) as i16);
     }
-    for _ in 0..cstd.min(4096) {
+    for _ in 0..cstd {
         let cb = usize::from(c.u16());
         if c.short {
             break;

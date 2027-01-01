@@ -209,6 +209,36 @@ fn a_spline_face_whose_bounds_are_on_it_is_cut() {
     assert!((b[1][0] - b[0][0] - 0.6).abs() < 1e-5 && (b[1][1] - b[0][1] - 0.6).abs() < 1e-5);
 }
 
+/// Each item with a copy of the list would be 48 GB.
+#[test]
+fn a_great_many_face_sets_on_one_long_list_of_points_are_drawn() {
+    let mut f = File::new();
+    let points = "(0.,0.,0.),(1.,0.,0.),(0.,1.,0.),".repeat(33_333);
+    let list = f.add(format!(
+        "IFCCARTESIANPOINTLIST3D(({}))",
+        points.trim_end_matches(',')
+    ));
+    let sets: Vec<String> = (0..20_000)
+        .map(|i| {
+            f.add(if i % 2 == 0 {
+                format!("IFCTRIANGULATEDFACESET({list},$,.F.,((1,2,3)),$)")
+            } else {
+                "IFCINDEXEDPOLYGONALFACE((1,2,99999))".to_string()
+            })
+        })
+        .collect();
+    let items: Vec<String> = sets
+        .chunks(2)
+        .flat_map(|pair| {
+            let polygon = f.add(format!("IFCPOLYGONALFACESET({list},.F.,({}),$)", pair[1]));
+            [pair[0].clone(), polygon]
+        })
+        .collect();
+    f.product(&items.join(","), "#5");
+    let s = f.read("face sets on one list");
+    assert_eq!((s.triangles(), s.warnings.invalid), (20_000, 0));
+}
+
 #[test]
 fn a_loop_that_lists_one_edge_a_great_many_times_is_given_up() {
     let mut f = spline_face("2,2", "0.,1.", 1, 0.0);
@@ -298,6 +328,34 @@ fn linear_placements_relative_to_each_other_do_not_loop() {
     assert!(s.elements.is_empty());
     assert!(s.warnings.invalid >= 1);
     assert!(s.warnings.unsupported.contains_key("IFCLINEARPLACEMENT"));
+}
+
+/// Signals along two tracks: each has a placement of its own on a long curve.
+#[test]
+fn a_great_many_placements_on_long_curves_are_drawn() {
+    let mut f = File::new();
+    let a = f.add("IFCCARTESIANPOINT((0.,0.,0.))");
+    let b = f.add("IFCCARTESIANPOINT((1.,0.,0.))");
+    let tracks = [(); 2].map(|()| {
+        f.add(format!(
+            "IFCPOLYLINE(({}))",
+            vec![format!("{a},{b}"); 30_000].join(",")
+        ))
+    });
+    let block = f.add("IFCBLOCK(#4,1.,1.,1.)");
+    let solid = f.add(format!("IFCCSGSOLID({block})"));
+    for i in 0..3_000 {
+        let at = f.add(format!(
+            "IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({i}.25),0.,0.,0.,{})",
+            tracks[i % 2]
+        ));
+        let axis = f.add(format!("IFCAXIS2PLACEMENTLINEAR({at},$,$)"));
+        let placement = f.add(format!("IFCLINEARPLACEMENT($,{axis},$)"));
+        f.product(&solid, &placement);
+    }
+    let s = f.read("placements on two curves");
+    assert_eq!(s.elements.len(), 3_000);
+    assert!(s.warnings.unsupported.is_empty(), "{:?}", s.warnings);
 }
 
 #[test]
@@ -552,6 +610,58 @@ fn a_composite_curve_of_a_great_many_segments_is_refused() {
     let s = f.read("many segments");
     assert!(s.elements.is_empty());
     assert!(s.warnings.invalid >= 1);
+}
+
+/// A sphere of triangles around `(x, 0, 0)`, which a boolean has a lot of
+/// work with.
+fn faceted_sphere(f: &mut File, x: f64) -> String {
+    let (rings, turn) = (24, 24);
+    let mut points = vec![format!("({x:.4},0.,1.)"), format!("({x:.4},0.,-1.)")];
+    for r in 1..rings {
+        for s in 0..turn {
+            let theta = std::f64::consts::PI * f64::from(r) / f64::from(rings);
+            let phi = std::f64::consts::TAU * (f64::from(s) + 0.37 * f64::from(r)) / 24.0;
+            let (y, z) = (theta.sin() * phi.sin(), theta.cos());
+            let x = x + theta.sin() * phi.cos();
+            points.push(format!("({x:.4},{y:.4},{z:.4})"));
+        }
+    }
+    let at = |r: i32, s: i32| 3 + r * turn + s % turn;
+    let mut faces = Vec::new();
+    for s in 0..turn {
+        faces.push(format!("(1,{},{})", at(0, s), at(0, s + 1)));
+        let last = rings - 2;
+        faces.push(format!("(2,{},{})", at(last, s + 1), at(last, s)));
+        for r in 0..last {
+            let (a, b, c, d) = (at(r, s), at(r + 1, s), at(r + 1, s + 1), at(r, s + 1));
+            faces.push(format!("({a},{b},{c}),({a},{c},{d})"));
+        }
+    }
+    let list = f.add(format!("IFCCARTESIANPOINTLIST3D(({}))", points.join(",")));
+    f.add(format!(
+        "IFCTRIANGULATEDFACESET({list},$,.T.,({}),$)",
+        faces.join(",")
+    ))
+}
+
+#[test]
+fn the_booleans_of_a_file_share_a_bound() {
+    let skipped = |count: usize| {
+        let mut f = File::new();
+        let (a, b) = (faceted_sphere(&mut f, 0.0), faceted_sphere(&mut f, 0.3));
+        for _ in 0..count {
+            let cut = f.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{a},{b})"));
+            f.product(&cut, "#5");
+        }
+        let limits = Limits {
+            max_triangles: 1_000,
+        };
+        let s = read(&f.bytes(), &limits).unwrap();
+        s.warnings.booleans_skipped as usize
+    };
+    assert_eq!(skipped(1), 0);
+    let of_many = skipped(40);
+    assert!(of_many > 0 && of_many < 40, "{of_many}");
 }
 
 #[test]

@@ -11,7 +11,7 @@ mod authenticode;
 #[cfg(feature = "base64scan")]
 mod base64_scan;
 mod broken_executable;
-#[cfg(feature = "unstable-internals")]
+#[cfg(feature = "_unstable-internals")]
 mod bytecode_gating;
 // NB: gate container suites on `all-formats`, never on exav-core's own per-format
 // features (`zip`, `ole`, …). Those are NOT implied by `all-formats` (it
@@ -28,10 +28,14 @@ mod checksum_mismatch;
 #[cfg(feature = "all-formats")]
 mod chm_oversize;
 #[cfg(feature = "all-formats")]
+mod closed_formats;
+#[cfg(feature = "all-formats")]
 mod compat_formats;
 mod crafted_tables;
 #[cfg(feature = "all-formats")]
 mod cut_short_members;
+#[cfg(feature = "all-formats")]
+mod depth_carve;
 #[cfg(feature = "all-formats")]
 mod detect_order;
 #[cfg(feature = "all-formats")]
@@ -78,6 +82,10 @@ mod oversize_container;
 mod packed_chance_magic;
 #[cfg(feature = "all-formats")]
 mod packed_overlay_once;
+#[cfg(feature = "all-formats")]
+mod partial_categories;
+#[cfg(feature = "all-formats")]
+mod pdf_by_end;
 mod pe_anchors;
 mod pe_past_limit;
 #[cfg(feature = "all-formats")]
@@ -96,6 +104,8 @@ mod salvage;
 mod second_structure;
 #[cfg(feature = "all-formats")]
 mod sevenz_ppmd;
+#[cfg(feature = "all-formats")]
+mod signed_envelope;
 mod size_caps;
 #[cfg(feature = "all-formats")]
 mod split_sets;
@@ -107,9 +117,9 @@ mod tdb_attributes;
 #[cfg(feature = "all-formats")]
 mod text_keeps_type;
 mod untyped_container_dispatch;
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 mod visible_text;
-#[cfg(feature = "visible-text-office")]
+#[cfg(feature = "text-office")]
 mod visible_text_office;
 #[cfg(feature = "all-formats")]
 mod walk_edges;

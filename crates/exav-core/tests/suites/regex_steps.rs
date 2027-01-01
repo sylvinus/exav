@@ -57,8 +57,11 @@ fn read_in_place(db: &Scanner, data: &[u8], steps: Option<u64>) -> Verdict {
 // ---------------------------------------------------------------------------
 
 /// `aa` anchors the pattern, which needs a back reference and so runs on the
-/// backtracking engine. On `a`s with no `c` after them it finds nothing, after
-/// a number of backtracks that grows steeply with the `a`s.
+/// backtracking engine. On `a`s followed by `bc` and `aAc` it finds nothing,
+/// after a number of backtracks that grows steeply with the `a`s. The `aAc`
+/// gets the object past the prefilter, which takes `\1` as `a+` in any case.
+/// The binary bytes first keep the object from having a text view, lowercased,
+/// where the `aAc` would be a match.
 fn backtracking() -> Scanner {
     database(
         "t.ldb",
@@ -67,8 +70,9 @@ fn backtracking() -> Scanner {
 }
 
 fn backtracking_input(a: usize) -> Vec<u8> {
-    let mut d = vec![b'a'; a];
-    d.extend(b"bc");
+    let mut d = vec![1u8, 0];
+    d.extend(vec![b'a'; a]);
+    d.extend(b"bcaAc");
     d
 }
 
@@ -161,7 +165,8 @@ fn a_pcre_not_run_on_a_large_object_names_the_flag() {
 /// limit is read through a block cache.
 #[test]
 fn a_pcre_that_needs_the_object_whole_names_the_flag() {
-    let mut data = vec![b'x'; 600];
+    let mut data = vec![1u8, 0];
+    data.resize(600, b'x');
     data.extend(backtracking_input(14));
     let v = read_in_place(&backtracking(), &data, Some(1_000_000));
     assert_eq!(
@@ -246,10 +251,10 @@ fn base64_run(condition: &str) -> Scanner {
     )
 }
 
-/// A NUL first, so that the object has no text view to be read in place.
+/// Binary bytes first, so that the object has no text view to be read in place.
 #[cfg(feature = "yara")]
 fn run_of_base64(n: usize) -> Vec<u8> {
-    let mut d = vec![0u8];
+    let mut d = vec![1u8, 0];
     d.extend(vec![b'A'; n]);
     d
 }

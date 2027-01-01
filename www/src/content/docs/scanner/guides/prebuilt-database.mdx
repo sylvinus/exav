@@ -75,15 +75,14 @@ and a database with another version is rejected rather than loaded
 half-understood:
 
 ```text
-exav: loading database old.exavdb: unsupported database version 4 (this build expects 5)
+exav: loading database old.exavdb: unsupported database version 5 (this build expects 6): build it again from the signature files with `exav -d <signatures> --build-db <file.exavdb>`
 ```
 
 Rebuild after an upgrade whose changelog mentions a new format version; the
 sources are the `.cvd`/`.cld` files `freshclam` or `cvdupdate` already fetched.
 If you ship a prebuilt database to other hosts, upgrade the builder and the
-scanners together: a download is checked for integrity, not for its format
-version, so a scanner offered a newer format keeps the database it has on a
-reload and fails to start from scratch.
+scanners together: a scanner refuses a download of another format version, so
+it keeps the database it has on a reload and fails to start from scratch.
 
 <Aside type="caution">
 The database is a trusted artifact: build and fetch it over a channel you trust.
@@ -128,8 +127,8 @@ both (see [Sizing a server](/scanner/guides/sizing/)).
 
 When the `.exavdb` is built on one server and the scanners run elsewhere, the
 daemon can pull it over HTTP instead of sharing a volume: give it `--db-url` and
-`--auto-update`. This needs an `http-update` build, such as the Docker image;
-the release binaries lack it (see [Installation](/scanner/getting-started/installation/)).
+`--auto-update`. This needs an `http-update` build, such as the Docker image
+or a release binary (see [Installation](/scanner/getting-started/installation/)).
 
 ```sh
 exav --listen /run/exav/exav.sock --auto-update --workers 4 \

@@ -1,0 +1,661 @@
+// From BetterOffice 0.7.1 (Apache-2.0), changed by exav (paths, removed items): see exav-render-ooxml's UPSTREAM.md.
+use exav_render_ooxml::ooxml_drawingml::GeometryPathCommand;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const CONTRACT_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalDiffSlide {
+    pub proposal: crate::pptx_edit::Proposal,
+    pub snapshot: crate::pptx_edit::DeckSnapshot,
+    pub text_changes: Vec<crate::pptx_edit::ProposalTextChange>,
+    #[serde(default)]
+    pub shape_changes: Vec<crate::pptx_edit::ProposalShapeChange>,
+    pub frame: SurfaceDisplayList,
+}
+
+impl Serialize for ProposalDiffSlide {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut value = serde_json::json!({
+            "proposal": self.proposal,
+            "snapshot": self.snapshot,
+            "textChanges": self.text_changes,
+            "frame": self.frame,
+        });
+        if !self.shape_changes.is_empty() {
+            value["shapeChanges"] =
+                serde_json::to_value(&self.shape_changes).map_err(serde::ser::Error::custom)?;
+        }
+        value.serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceDisplayList {
+    pub contract_version: u32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Paint>,
+    pub primitives: Vec<Primitive>,
+    /// Alternative text by shape id. Holds only shapes that have some, and
+    /// nothing painted reads it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alt_text: BTreeMap<String, ShapeAltText>,
+    /// The shape holding the slide's title placeholder, for assistive technology.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_shape: Option<String>,
+}
+
+/// What `p:cNvPr` says about a shape for assistive technology.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeAltText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The shape, or a group around it, is marked decorative.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub decorative: bool,
+    /// The nearest enclosing group with alternative text, by its key in the same map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Where the shape starts in `primitives` when what paints it carries no
+    /// shape id, as a picture drawn from a metafile's operations does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primitive: Option<u32>,
+}
+
+impl SurfaceDisplayList {
+    /// Reports glyph text at any depth in the display list.
+    pub fn has_glyphs(&self) -> bool {
+        fn has_glyphs(primitive: &Primitive) -> bool {
+            match primitive {
+                Primitive::TextBox { lines, .. } => lines
+                    .iter()
+                    .flat_map(|line| &line.runs)
+                    .any(|run| !run.glyphs.is_empty()),
+                Primitive::Chart { primitives, .. } | Primitive::Table { primitives, .. } => {
+                    primitives.iter().any(has_glyphs)
+                }
+                Primitive::Shape { .. }
+                | Primitive::Image { .. }
+                | Primitive::Placeholder { .. } => false,
+            }
+        }
+        self.primitives.iter().any(has_glyphs)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Paint {
+    Solid {
+        color: String,
+    },
+    Gradient {
+        gradient_type: GradientType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle_deg: Option<f32>,
+        stops: Vec<GradientStop>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GradientType {
+    Linear,
+    Radial,
+    Rectangular,
+    Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradientStop {
+    pub position: f32,
+    pub color: String,
+}
+
+/// Bitmap effects with resolved colours.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ImageEffect {
+    BiLevel {
+        threshold: f32,
+    },
+    Grayscale,
+    Alpha {
+        amount: f32,
+    },
+    Luminance {
+        brightness: f32,
+        contrast: f32,
+    },
+    Duotone {
+        shadow: String,
+        highlight: String,
+    },
+    ColorChange {
+        from: String,
+        to: String,
+        #[serde(
+            default = "default_use_alpha",
+            skip_serializing_if = "use_alpha_is_default"
+        )]
+        use_alpha: bool,
+    },
+}
+
+fn default_use_alpha() -> bool {
+    true
+}
+
+fn use_alpha_is_default(value: &bool) -> bool {
+    *value
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stroke {
+    /// Solid colour or first gradient stop.
+    pub color: String,
+    pub width: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<Paint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_end: Option<StrokeEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_end: Option<StrokeEnd>,
+}
+
+/// End dimensions in CSS pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrokeEnd {
+    pub kind: String,
+    pub width: f32,
+    pub length: f32,
+}
+
+/// An `a:outerShdw`: a blurred copy of what the primitive paints, offset and tinted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shadow {
+    pub color: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blur: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dx: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dy: f32,
+    /// `sx`/`sy`. The anchor `algn` names is already folded into `dx`/`dy`, so a backend
+    /// scales about the surface origin and then translates.
+    #[serde(default = "unit_scale", skip_serializing_if = "is_unit_scale")]
+    pub scale_x: f32,
+    #[serde(default = "unit_scale", skip_serializing_if = "is_unit_scale")]
+    pub scale_y: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<ShadowPath>,
+}
+
+/// Paths composited before a layered preset's shadow is blurred.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowPath {
+    pub path: Vec<GeometryPathCommand>,
+    pub fill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Stroke>,
+}
+
+fn unit_scale() -> f32 {
+    1.0
+}
+
+fn is_unit_scale(value: &f32) -> bool {
+    *value == 1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transform {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation_deg: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_h: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_v: bool,
+}
+
+/// Source fractions discarded by `a:srcRect`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCrop {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub top: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub right: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bottom: f32,
+}
+
+impl ImageCrop {
+    pub fn is_whole(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The fraction of the source that survives on each axis.
+    pub fn kept(&self) -> (f32, f32) {
+        (1.0 - self.left - self.right, 1.0 - self.top - self.bottom)
+    }
+
+    pub(crate) fn placement(
+        self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> (Self, Option<ImageDestination>) {
+        let (kept_x, kept_y) = self.kept();
+        let crop = Self {
+            left: self.left.max(0.0),
+            top: self.top.max(0.0),
+            right: self.right.max(0.0),
+            bottom: self.bottom.max(0.0),
+        };
+        if crop == self || kept_x <= 0.0 || kept_y <= 0.0 {
+            return (self, None);
+        }
+        let (cropped_x, cropped_y) = crop.kept();
+        let destination = ImageDestination {
+            x: x + (-self.left).max(0.0) * w / kept_x,
+            y: y + (-self.top).max(0.0) * h / kept_y,
+            w: w * cropped_x / kept_x,
+            h: h * cropped_y / kept_y,
+        };
+        (crop, Some(destination))
+    }
+}
+
+/// Bitmap destination within the picture frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImageDestination {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// `a:blipFill/a:tile`, as the fractions the picture repeats at.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageTile {
+    pub scale_x: f32,
+    pub scale_y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Primitive {
+    Shape {
+        object_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_id: Option<String>,
+        name: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        geometry: String,
+        path: Vec<GeometryPathCommand>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        geometry_fallback: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<Vec<GeometryPathCommand>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        even_odd: bool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        adjust_values: BTreeMap<String, f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<Paint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke: Option<Stroke>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow: Option<Shadow>,
+        #[serde(default, skip_serializing_if = "Transform::is_identity")]
+        transform: Transform,
+    },
+    Image {
+        object_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_id: Option<String>,
+        name: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effects: Vec<ImageEffect>,
+        #[serde(default, skip_serializing_if = "ImageCrop::is_whole")]
+        crop: ImageCrop,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<ImageDestination>,
+        /// `a:tile`: repeat the picture at its own size instead of stretching
+        /// it, scaled by these fractions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tile: Option<ImageTile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<Vec<GeometryPathCommand>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        geometry_fallback: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke: Option<Stroke>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow: Option<Shadow>,
+        #[serde(default, skip_serializing_if = "Transform::is_identity")]
+        transform: Transform,
+    },
+    TextBox {
+        /// `a:rPr/a:effectLst`: the shadow the box's glyphs are drawn with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_shadow: Option<Shadow>,
+        object_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        story_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_type: Option<String>,
+        #[doc(hidden)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_prompt: Option<String>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        anchor: TextAnchor,
+        paragraphs: Vec<TextParagraph>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lines: Vec<PositionedTextLine>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        overflow: bool,
+        #[serde(default, skip_serializing_if = "Transform::is_identity")]
+        transform: Transform,
+    },
+    Placeholder {
+        object_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_id: Option<String>,
+        name: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Transform::is_identity")]
+        transform: Transform,
+    },
+    /// A plotted chart: one addressable object whose parts paint clipped to
+    /// its rectangle, and whose `label` is the screen-reader summary.
+    Chart {
+        object_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_id: Option<String>,
+        name: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: String,
+        primitives: Vec<Primitive>,
+        #[serde(default, skip_serializing_if = "Transform::is_identity")]
+        transform: Transform,
+        /// The plotted values as text, for assistive technology.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<exav_render_ooxml::ooxml_drawingml::chart::ChartData>,
+    },
+    /// A laid-out table: one addressable object whose cells paint clipped to
+    /// its rectangle, and whose `label` is the screen-reader summary.
+    Table {
+        object_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_id: Option<String>,
+        name: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: String,
+        primitives: Vec<Primitive>,
+        #[serde(default, skip_serializing_if = "Transform::is_identity")]
+        transform: Transform,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grid: Option<TableGrid>,
+    },
+}
+
+/// The row and column structure of a table, for assistive technology.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableGrid {
+    pub rows: u32,
+    pub columns: u32,
+    /// Cells that start a span, in row then column order; cells merged into
+    /// another one are left out.
+    pub cells: Vec<TableGridCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableGridCell {
+    pub row: u32,
+    pub column: u32,
+    pub row_span: u32,
+    pub column_span: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<TableHeader>,
+    /// The `[start, end)` range of the table's primitives that hold the
+    /// cell's text.
+    pub primitives: [u32; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TableHeader {
+    /// The cell heads its column, from the table's header row.
+    Column,
+    /// The cell heads its row, from the table's first column.
+    Row,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextAnchor {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextParagraph {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<TextAlign>,
+    pub level: u32,
+    pub runs: Vec<TextRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<TextLanguage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<TextLink>,
+}
+
+/// UTF-16 offsets into the paragraph's concatenated run text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextLanguage {
+    pub start: u32,
+    pub end: u32,
+    pub lang: String,
+}
+
+/// UTF-16 offsets into the paragraph's concatenated run text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextLink {
+    pub start: u32,
+    pub end: u32,
+    pub target: TextLinkTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TextLinkTarget {
+    Url { href: String },
+    Slide { index: u32 },
+    Jump { jump: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextRun {
+    pub text: String,
+    pub font_family: String,
+    pub font_size_pt: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionedTextLine {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub column_offset: f32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub start: u32,
+    pub end: u32,
+    pub runs: Vec<PositionedTextRun>,
+    pub caret_stops: Vec<CaretStop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaretStop {
+    pub position: u32,
+    pub x: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionedTextRun {
+    pub text: String,
+    pub start: u32,
+    pub end: u32,
+    pub x: f32,
+    pub width: f32,
+    pub font_id: u32,
+    pub font_family: String,
+    pub font_size_px: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "is_unstruck")]
+    pub strike: Option<String>,
+    pub color: String,
+    /// Tracking between clusters in pixels.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub letter_spacing_px: f32,
+    /// Pixels this run's baseline sits above the line's; negative is subscript.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub baseline_offset_px: f32,
+    /// Whether layout shaped the run with kerning; `false` below the run's `kern` threshold.
+    #[serde(default = "kerned_by_default", skip_serializing_if = "is_kerned")]
+    pub kerning: bool,
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionedGlyph {
+    pub glyph_id: u32,
+    pub cluster: u32,
+    pub x: f32,
+    pub advance: f32,
+    pub x_offset: f32,
+    pub y_offset: f32,
+}
+
+impl Transform {
+    pub fn is_identity(&self) -> bool {
+        self.rotation_deg == 0.0 && !self.flip_h && !self.flip_v
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn kerned_by_default() -> bool {
+    true
+}
+
+fn is_kerned(value: &bool) -> bool {
+    *value
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+fn is_unstruck(value: &Option<String>) -> bool {
+    !matches!(value.as_deref(), Some("sngStrike" | "dblStrike"))
+}
+

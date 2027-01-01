@@ -203,7 +203,7 @@ impl Val<'_> {
             } else {
                 (f64::from(n), f64::from(d))
             };
-            (d != 0.0).then(|| n / d)
+            (d != 0.0).then_some(n / d)
         };
         let short = || w(2).map(|w| num16(w[0], w[1], le));
         let long = || w(4).map(|w| num32([w[0], w[1], w[2], w[3]], le));
@@ -398,6 +398,10 @@ impl Entry {
     /// The integers of a BYTE, SHORT or LONG entry; `None` when it holds more
     /// than `cap` bytes or is of another type.
     fn ints(&self, rd: &Rd<'_>, cap: usize) -> Option<Vec<u32>> {
+        // Before the bytes are read, which no one counts when they are refused.
+        if !matches!(self.typ, 1 | 3 | 4 | 13) {
+            return None;
+        }
         let b = self.bytes(rd, cap)?;
         let le = rd.le;
         Some(match self.typ {
@@ -587,7 +591,7 @@ pub struct Walk<'a> {
     seen: BTreeSet<usize>,
     held: usize,
     cap: usize,
-    /// Bytes of directories read so far.
+    /// Bytes of directories and of their tables read so far.
     pub examined: u64,
     /// Tables that were not read because they were over what was left of `cap`.
     pub lost: u64,
@@ -630,11 +634,12 @@ impl Iterator for Walk<'_> {
             if self.seen.contains(&at) {
                 continue;
             }
+            let held = self.held;
             let Some(read) = read_ifd(&self.rd, at, &mut self.held, self.cap) else {
                 continue;
             };
             self.seen.insert(at);
-            self.examined += 6 + 12 * read.ifd.entries as u64;
+            self.examined += 6 + 12 * read.ifd.entries as u64 + (self.held - held) as u64;
             self.lost += u64::from(read.ifd.chunks_lost);
             // Pushed in reverse: the next directory of the chain is read
             // before what hangs off this one.

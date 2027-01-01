@@ -1,10 +1,12 @@
-//! One PDF through the two readings the scanner uses, and what differs.
+//! One PDF through the copy of hayro-syntax in exav-unpack (`exav_unpack::
+//! hayro::syntax`, patched, the one PDF reader of the scanner) and through
+//! upstream hayro-syntax 0.10.0 from crates.io, and what differs. Only the
+//! patches should show.
 //!
 //! The members of a PDF (the streams signatures run on, the scripts and link
-//! targets) come from exav-unpack's own reader, and its visible text from
-//! hayro-syntax. Neither reading is asked for more than it exposes: exav-unpack
-//! gives its members (`extract`), hayro its objects, their decoded streams and
-//! its pages (`Pdf::objects`, `Stream::decoded`, `Pdf::pages`).
+//! targets) are what the scanner's walk of the copy emits (`walk`); upstream
+//! gives its objects, their decoded streams and its pages (`Pdf::objects`,
+//! `Stream::decoded`, `Pdf::pages`). Neither is asked for more than it exposes.
 //!
 //! What both give, and so what is compared:
 //! - the streams found, by object and generation number, and their decoded
@@ -24,8 +26,9 @@
 //! neither are not compared; the page count and the fonts' text are hayro's
 //! alone.
 //!
-//! Included by `suites/pdf_readers_diff.rs` and by the `pdf_readers` fuzz
-//! target, so it uses the public API of both crates only.
+//! Included by the `pdf_readers` fuzz target only (the upstream crate is a
+//! dependency of the fuzz workspace alone), so it uses the public API of both
+//! crates only.
 
 use exav_unpack::{Budget, Format, Limits, walk};
 use hayro_syntax::object::{MaybeRef, Object, ObjectIdentifier};
@@ -76,8 +79,9 @@ pub enum Opened {
     /// Encrypted, and the empty password does not open it.
     Password,
     /// Opens as a plain file, though the file is encrypted (as exav-unpack
-    /// reads it) or has an `/Encrypt` key, and a password that cannot be
-    /// right opens it too: hayro did not read the encryption dictionary.
+    /// reads it) or has an `/Encrypt` or `/Standard` name, and a password that
+    /// cannot be right opens it too: hayro did not read the encryption
+    /// dictionary.
     EncryptionIgnored,
     /// Not tried: exav-unpack ended on a limit, and the scanner gives hayro
     /// only a file that its own reader took whole.
@@ -90,6 +94,10 @@ pub struct HayroStream {
     /// `None` when hayro failed to decode it, or it holds an image codec.
     pub data: Option<Vec<u8>>,
     pub image: bool,
+    /// Its dictionary opens with `<<` twice. exav-unpack's ends at the first
+    /// `>>`, as pdf.js's does, and hayro's at the second one, which may be far
+    /// beyond the object: such a stream may be hayro's alone.
+    pub doubled: bool,
 }
 
 /// What hayro found.
@@ -223,8 +231,9 @@ pub fn read_exav(data: &[u8], limits: &Limits) -> Exav {
         },
     );
     // The end a PDF gets for a value it passed over for its depth is not a
-    // limit: the members it handed over are compared.
-    if unread || end.is_err_and(|hit| !hit.is_corrupt()) {
+    // limit: the members it handed over are compared, unless one was left out
+    // for a limit too.
+    if unread || end.is_err_and(|hit| !hit.is_corrupt() || hit.also.is_some()) {
         return exav;
     }
     exav.complete = true;
@@ -310,7 +319,7 @@ fn harvest(
 const NO_PASSWORD: &str = "\u{1}no password";
 
 /// `encrypted`: exav-unpack reads the file as encrypted. Without it the bytes
-/// `/Encrypt` stand for an encryption dictionary.
+/// `/Encrypt` or `/Standard` stand for an encryption dictionary.
 pub fn read_hayro(data: &[u8], encrypted: bool) -> Hayro {
     let mut hayro = Hayro {
         opened: Opened::Yes,
@@ -329,7 +338,10 @@ pub fn read_hayro(data: &[u8], encrypted: bool) -> Hayro {
             return hayro;
         }
     };
-    if (encrypted || data.windows(8).any(|w| w == b"/Encrypt"))
+    // exav-unpack finds the dictionary of the standard handler (`/Filter
+    // /Standard`) where no `/Encrypt` names it, and decrypts with it.
+    let holds = |name: &[u8]| data.windows(name.len()).any(|w| w == name);
+    if (encrypted || holds(b"/Encrypt") || holds(b"/Standard"))
         && Pdf::new_with_password(pdf.data().clone(), NO_PASSWORD).is_ok()
     {
         hayro.opened = Opened::EncryptionIgnored;
@@ -364,9 +376,20 @@ pub fn read_hayro(data: &[u8], encrypted: bool) -> Hayro {
         let data = if image {
             None
         } else {
-            stream.decoded().ok().map(|d| d.into_owned())
+            stream.decoded_data().ok().map(|d| d.into_owned())
         };
-        hayro.streams.insert(id, HayroStream { data, image });
+        let dict = stream.dict().data();
+        let doubled = dict
+            .strip_prefix(b"<<")
+            .is_some_and(|d| d.trim_ascii_start().starts_with(b"<<"));
+        hayro.streams.insert(
+            id,
+            HayroStream {
+                data,
+                image,
+                doubled,
+            },
+        );
     }
     hayro
 }
@@ -434,7 +457,7 @@ pub fn compare(data: &[u8], limits: &Limits) -> Comparison {
         // The rest is compared only when hayro read the file, and exav-unpack
         // read it as one it can decrypt.
         if hayro.opened == Opened::Yes && !exav.refused {
-            compare_streams(&exav, &hayro, &mut diffs);
+            compare_streams(data, &exav, &hayro, &mut diffs);
             for (set, other, only_hayro, only_exav) in [
                 (
                     &hayro.scripts,
@@ -465,9 +488,22 @@ pub fn compare(data: &[u8], limits: &Limits) -> Comparison {
     }
 }
 
-fn compare_streams(exav: &Exav, hayro: &Hayro, diffs: &mut Vec<Difference>) {
+fn compare_streams(data: &[u8], exav: &Exav, hayro: &Hayro, diffs: &mut Vec<Difference>) {
     for (id, h) in &hayro.streams {
         let Some(emitted) = exav.streams.get(id) else {
+            // The same stream under another number is not missed: hayro reads
+            // `590.219 0 obj` as 590 0, exav-unpack as 219 0, and `endobj419 0
+            // obj` as 19 0 where the cross-reference table points at the 1.
+            let elsewhere = exav.streams.iter().any(|((number, _), emitted)| {
+                let header = format!("{}.{number} ", id.0);
+                data.windows(header.len()).any(|w| w == header.as_bytes())
+                    || h.data.as_ref().is_some_and(|read| {
+                        !read.is_empty() && emitted.iter().any(|e| !e.flagged && &e.data == read)
+                    })
+            });
+            if elsewhere || h.doubled {
+                continue;
+            }
             diffs.push(difference(
                 Kind::StreamOnlyHayro,
                 format!("{} {}", id.0, id.1),

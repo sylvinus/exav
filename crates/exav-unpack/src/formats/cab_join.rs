@@ -16,6 +16,7 @@
 //! gives, for a caller to match against the names it was given.
 
 use crate::bytes::at;
+use std::collections::{HashMap, VecDeque};
 
 const PREV: u16 = 1;
 const NEXT: u16 = 2;
@@ -153,6 +154,9 @@ fn parse(d: &[u8]) -> Option<Cabinet> {
     let h = header(d)?;
     let mut folders = Vec::new();
     let record = 8 + h.cb_folder;
+    // The blocks are copied: folders that share theirs would come to more than
+    // the cabinet holds.
+    let mut left = d.len();
     for i in 0..usize::from(h.folders) {
         let at_ = h.folders_at.checked_add(i.checked_mul(record)?)?;
         let (start, count, kind) = (
@@ -165,6 +169,7 @@ fn parse(d: &[u8]) -> Option<Cabinet> {
         for _ in 0..count {
             let (len, uncompressed) = (usize::from(u16_at(d, pos + 4)?), u16_at(d, pos + 6)?);
             let from = pos.checked_add(8 + h.cb_data)?;
+            left = left.checked_sub(8 + h.cb_data + len)?;
             blocks.push(Block {
                 uncompressed,
                 payload: at(d, from, len)?.to_vec(),
@@ -297,28 +302,24 @@ fn merge(acc: &mut Cabinet, mut next: Cabinet) -> Result<(), String> {
     }
     // The files left running on at the end of `acc`, each of which the next
     // cabinet must continue.
-    let mut open = acc
-        .files
-        .iter()
-        .filter(|f| f.place == Place::ToNext)
-        .count();
+    let mut open: HashMap<_, VecDeque<usize>> = HashMap::new();
+    for (i, f) in acc.files.iter().enumerate() {
+        if f.place == Place::ToNext {
+            open.entry((f.name.clone(), f.size, f.offset))
+                .or_default()
+                .push_back(i);
+        }
+    }
     for f in next.files {
         match f.place {
             Place::FromPrev | Place::Both => {
-                let start = acc
-                    .files
-                    .iter_mut()
-                    .find(|a| {
-                        a.place == Place::ToNext
-                            && a.name == f.name
-                            && a.size == f.size
-                            && a.offset == f.offset
-                    })
+                let start = open
+                    .get_mut(&(f.name, f.size, f.offset))
+                    .and_then(VecDeque::pop_front)
                     .ok_or("a file continued from the cabinet before is not in it")?;
-                open -= 1;
                 // Resolved here, unless it runs on again.
                 if f.place == Place::FromPrev {
-                    start.place = Place::In(last);
+                    acc.files[start].place = Place::In(last);
                 }
             }
             Place::In(i) => acc.files.push(File {
@@ -331,7 +332,7 @@ fn merge(acc: &mut Cabinet, mut next: Cabinet) -> Result<(), String> {
             }),
         }
     }
-    if open != 0 {
+    if open.values().any(|left| !left.is_empty()) {
         return Err("a file continued to the next cabinet is not in it".into());
     }
     acc.links.next = next.links.next;

@@ -1,4 +1,5 @@
 //! What the sheets targets check of a conversion that succeeds.
+use exav_fuzz_support::alloc::bounded;
 use exav_render::sheets::Limits;
 
 #[path = "zip_parts.rs"]
@@ -10,6 +11,11 @@ pub fn limits() -> Limits {
     Limits::default()
         .with_max_cells(200_000)
         .with_max_memory(64 << 20)
+}
+
+/// Runs a conversion, holding at most a small multiple of the memory limit.
+pub fn held<R>(limits: &Limits, convert: impl FnOnce() -> R) -> R {
+    bounded((64 << 20) + 3 * limits.max_memory as usize, convert)
 }
 
 /// An XLSX package within the memory limit, whose parts the viewer reads

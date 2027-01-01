@@ -174,34 +174,9 @@ impl DirEntry {
     }
 }
 
-/// CRC-16/ARC over a member's decoded bytes — the check ZOO itself records, and
-/// the only thing that says a decode was right rather than merely plausible.
-pub(crate) fn crc16_arc(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &b in data {
-        crc ^= b as u16;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xA001
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crc16_arc_matches_the_published_check_value() {
-        // The CRC-16/ARC catalogue entry: "123456789" -> 0xBB3D. Without this
-        // the CRC check below would happily "verify" every decode against a
-        // wrong polynomial.
-        assert_eq!(crc16_arc(b"123456789"), 0xBB3D);
-    }
 
     #[test]
     fn a_variable_part_that_does_not_fit_falls_back_to_the_short_name() {

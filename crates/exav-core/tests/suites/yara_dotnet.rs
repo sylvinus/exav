@@ -188,6 +188,41 @@ fn len_of_an_array_matches_yara_x() {
     assert!(matches_in(not_dotnet, "dotnet.streams.len() == 0"));
 }
 
+#[test]
+fn classes_resource_lengths_and_string_lengths_match_yara_x() {
+    let resource = fixture_named("system_buffers_resource.dll");
+    for cond in [
+        "dotnet.number_of_classes == 9 and dotnet.classes.len() == 9",
+        r#"dotnet.classes[0].fullname == "FxResources.System.Buffers.SR""#,
+        r#"dotnet.classes[0].namespace == "FxResources.System.Buffers""#,
+        "dotnet.classes[0].abstract and dotnet.classes[0].sealed",
+        "dotnet.classes[0].methods.len() == 0",
+        r#"for any c in dotnet.classes : (c.name == "ArrayPool" and c.number_of_methods == 8
+            and c.visibility == "public" and c.type == "class"
+            and c.base_types[0] == "System.Object" and c.generic_parameters[0] == "T"
+            and c.methods[0].name == "get_Shared" and c.methods[0].static
+            and c.methods[0].return_type == "System.Buffers.ArrayPool<T>")"#,
+        "dotnet.resources[0].length == 339",
+        r#"dotnet.assembly.name.len() == 14 and dotnet.classes[0].name.len() == 2"#,
+        "not defined dotnet.assembly.culture and not defined dotnet.typelib",
+    ] {
+        assert!(matches_in(&resource, cond), "expected `{cond}` to hold");
+    }
+    // A number has no length.
+    assert!(
+        exav_core::yara::compile(
+            r#"import "dotnet" rule t { condition: dotnet.resources[0].length.len() == 0 }"#
+        )
+        .is_err()
+    );
+    // A string of another module, past a subscript.
+    let pe = exav_core::yara::compile(
+        r#"import "pe" rule t { condition: pe.sections[0].name.len() == 5 }"#,
+    )
+    .expect("compiles");
+    assert_eq!(pe.scan(&resource).matching_rules().count(), 1);
+}
+
 /// The RVA a FieldRVA row holds is converted to a file offset, and a row whose
 /// RVA is in no section has no entry.
 #[test]

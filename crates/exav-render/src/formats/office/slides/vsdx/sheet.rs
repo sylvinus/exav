@@ -2,6 +2,7 @@
 //! parts of a drawing: a shape, a style sheet or a page sheet is a `Sheet`.
 
 use crate::formats::office::common::xml::{Child, Node};
+use crate::formats::office::slides::limits::Budget;
 use std::collections::HashMap;
 
 /// The name of an element or attribute without its namespace prefix.
@@ -135,8 +136,8 @@ fn cells_of(n: &Node, into: &mut Cells) {
     }
 }
 
-/// Shapes nested deeper than this are left out.
-const MAX_NESTING: u32 = 64;
+/// Shapes nested deeper than this are left out: as deep as `resolve` follows.
+pub const MAX_NESTING: u32 = 48;
 
 /// Sections of one sheet past this are left out: a sheet is searched
 /// section by section.
@@ -147,7 +148,7 @@ pub struct Rels<'a>(pub &'a HashMap<String, String>);
 
 /// The sheet of a Shape, StyleSheet or PageSheet element, and the shapes in
 /// it. `count` is incremented for each sheet read.
-pub fn parse(n: &Node, rels: &Rels, count: &mut usize, depth: u32) -> Sheet {
+pub fn parse(n: &Node, rels: &Rels, count: &mut usize, depth: u32, budget: &mut Budget) -> Sheet {
     *count += 1;
     let mut s = Sheet {
         id: uint(n, "ID").unwrap_or(0),
@@ -185,6 +186,8 @@ pub fn parse(n: &Node, rels: &Rels, count: &mut usize, depth: u32) -> Sheet {
                 }
                 if s.sections.len() < MAX_SECTIONS {
                     s.sections.push(sec);
+                } else {
+                    budget.cut(format!("sections of a shape past the first {MAX_SECTIONS}"));
                 }
             }
             "Text" => s.text = Some(pieces(c)),
@@ -199,9 +202,10 @@ pub fn parse(n: &Node, rels: &Rels, count: &mut usize, depth: u32) -> Sheet {
             }
             "Shapes" if depth < MAX_NESTING => {
                 for k in c.nodes().filter(|k| local(&k.name) == "Shape") {
-                    s.shapes.push(parse(k, rels, count, depth + 1));
+                    s.shapes.push(parse(k, rels, count, depth + 1, budget));
                 }
             }
+            "Shapes" => budget.cut_deep("groups of shapes", MAX_NESTING as usize),
             _ => {}
         }
     }
@@ -235,12 +239,14 @@ fn pieces(n: &Node) -> Vec<Piece> {
 mod tests {
     use super::*;
     use crate::formats::office::common::xml;
+    use crate::formats::office::slides::limits::Limits;
 
     fn sheet(x: &str) -> Sheet {
         let n = xml::parse(x.as_bytes(), &mut xml::within(1 << 24)).unwrap();
         let rels: HashMap<String, String> =
             [("rId1".to_string(), "visio/media/image1.png".to_string())].into();
-        parse(&n, &Rels(&rels), &mut 0, 0)
+        let mut budget = Budget::new(Limits::default());
+        parse(&n, &Rels(&rels), &mut 0, 0, &mut budget)
     }
 
     #[test]

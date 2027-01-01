@@ -19,7 +19,7 @@
  *   outside the view can still paint inside it. See `viewMargin`.
  */
 
-/** Bytes per tile, matching `TILE_BYTES` in crates/exav-render/src/formats/dwg/tiles.rs. */
+/** Bytes per tile, matching `TILE_BYTES` in crates/exav-render-cad/src/formats/dwg/tiles.rs. */
 export const TILE_BYTES = 24
 
 /**

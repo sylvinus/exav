@@ -113,7 +113,7 @@ impl Decompressor {
     /// at all.
     pub(crate) fn decompress(
         &mut self,
-        data: Vec<u8>,
+        mut data: Vec<u8>,
         uncompressed_size: usize,
         cut: bool,
     ) -> Decoded {
@@ -125,10 +125,29 @@ impl Decompressor {
             }
         };
         match self {
-            Decompressor::Uncompressed => Decoded {
-                data,
-                error: cut.then(|| io::ErrorKind::UnexpectedEof.into()),
-            },
+            // The offsets of the files count the size a block says it has: one
+            // with less ends the folder, and what one has past it is of no
+            // file. A size of 0 is that of a block the next cabinet goes on
+            // with.
+            Decompressor::Uncompressed => {
+                let error = if cut {
+                    Some(io::ErrorKind::UnexpectedEof.into())
+                } else if data.len() < uncompressed_size {
+                    Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "stored CAB block of {} bytes, not the {uncompressed_size} it says",
+                            data.len()
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                if uncompressed_size > 0 {
+                    data.truncate(uncompressed_size);
+                }
+                Decoded { data, error }
+            }
             Decompressor::MsZip(decompressor) => {
                 decompressor.decompress_block(&data, uncompressed_size, cut)
             }

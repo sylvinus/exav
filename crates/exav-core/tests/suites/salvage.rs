@@ -57,7 +57,7 @@ fn truncated_gzip_without_malware_is_clean_not_flagged() {
     }
 }
 
-/// A bzip2, Zstandard, xz or lzip file cut short, as a download that stopped:
+/// A bzip2, Zstandard, xz, lzip or `.lzma` file cut short, as a download that stopped:
 /// what decodes before the cut is scanned, EICAR in it is found, and a prefix
 /// without it is clean, not partial. The streams are the members of exav-unpack's
 /// `cut_<codec>.zip` fixtures (written by 7-Zip 25.01; zstd 1.5.7 for Zstandard)
@@ -78,7 +78,14 @@ fn a_compressed_file_cut_short_is_scanned_as_far_as_it_goes() {
         let start = 30 + u16_at(26) + u16_at(28);
         zip[start..start + comp].to_vec()
     };
+    // A ZIP's LZMA member has a version and the size of the properties before
+    // them; a `.lzma` file has the size of the data after them.
+    let lzma = {
+        let m = member(read("zip/cut_lzma.zip"));
+        [&m[4..9], &[0xff; 8], &m[9..]].concat()
+    };
     let files = [
+        (".lzma", lzma),
         ("bzip2", member(read("zip/cut_bzip2.zip"))),
         ("zstd", member(read("zip/cut_zstd.zip"))),
         ("xz", member(read("zip/cut_xz.zip"))),

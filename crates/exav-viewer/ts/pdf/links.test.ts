@@ -1,17 +1,14 @@
 // @vitest-environment node
-// The links read from a PDF made here, through pdf.js itself: where each one
-// lies on the page shown follows from the numbers written in the file and the
-// page's rotation, worked out by hand below.
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+// The links read from a PDF made here, through exav's engine: the module, the
+// worker's script and the engine. Where each one lies on the page shown follows
+// from the numbers written in the file and the page's rotation, worked out by
+// hand below.
+import { readFileSync } from "node:fs";
 
-// The legacy build: the other one needs what browsers have and Node lacks.
-import { AnnotationType, getDocument, GlobalWorkerOptions } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { MAX_LINK_AREAS, readLinks } from "./engine.js";
-
-GlobalWorkerOptions.workerSrc = pathToFileURL(createRequire(import.meta.url).resolve("pdfjs-dist/legacy/build/pdf.worker.min.mjs")).href;
+import { MAX_LINK_AREAS, type LoadedPdf, type PageArea } from "./engine.js";
+import type { FromWorker, ToWorker } from "./exav/protocol.js";
 
 /** A PDF whose pages are `[extra page dictionary entries, annotation dictionaries]`; `{page N}` is page N's reference. */
 function makePdf(pages: [string, string[]][]): Uint8Array {
@@ -39,26 +36,39 @@ function makePdf(pages: [string, string[]][]): Uint8Array {
   return new Uint8Array(Buffer.from(body, "latin1"));
 }
 
-async function linksOf(pdf: Uint8Array, pageNumber: number) {
-  const doc = await getDocument({ data: pdf }).promise;
-  try {
-    const page = await doc.getPage(pageNumber);
-    return readLinks(await page.getAnnotations({ intent: "display" }), page.getViewport({ scale: 1 }), AnnotationType.LINK);
-  } finally {
-    await doc.loadingTask.destroy();
-  }
+/** `pdf` opened by exav's engine, its worker's script run in this realm. */
+async function open(pdf: Uint8Array): Promise<LoadedPdf> {
+  vi.resetModules();
+  const glue = await import("../../wasm/exav_viewer_pdf.js");
+  glue.initSync({ module: readFileSync(new URL("../../wasm/exav_viewer_pdf_bg.wasm", import.meta.url)) });
+  const worker = {
+    onmessage: null as null | ((e: { data: FromWorker }) => void),
+    onerror: null,
+    terminate() {},
+    postMessage: (data: ToWorker) => scope.onmessage!({ data }),
+  };
+  const scope = {
+    onmessage: null as null | ((e: { data: ToWorker }) => void),
+    postMessage: (data: FromWorker) => queueMicrotask(() => worker.onmessage?.({ data })),
+  };
+  vi.stubGlobal("self", scope);
+  await import("./exav/exav.worker.js");
+  const { createPdfEngine } = await import("./exav/open.js");
+  return createPdfEngine({ createWorker: () => worker as unknown as Worker }).open({ data: pdf });
 }
 
-const close = (actual: { x: number; y: number; width: number; height: number }, want: [number, number, number, number]) => {
+afterEach(() => vi.unstubAllGlobals());
+
+const close = (actual: PageArea, want: [number, number, number, number]) => {
   expect(actual.x).toBeCloseTo(want[0], 6);
   expect(actual.y).toBeCloseTo(want[1], 6);
   expect(actual.width).toBeCloseTo(want[2], 6);
   expect(actual.height).toBeCloseTo(want[3], 6);
 };
 
-describe("readLinks", () => {
-  it("keeps http(s) addresses and destinations, each where it lies on the page", async () => {
-    const links = await linksOf(
+describe("a page's links", () => {
+  it("are the http(s) addresses, the named moves and the destinations, each where it lies on the page", async () => {
+    const doc = await open(
       makePdf([
         [
           "",
@@ -78,34 +88,41 @@ describe("readLinks", () => {
         ],
         ["", []],
       ]),
-      1,
     );
+    const links = await doc.links(1);
     // The page is 600 x 800 points; y counts up from the bottom in the file, down from the top on screen.
-    expect(links.map((l) => ("url" in l ? l.url : l.dest))).toEqual([
-      "https://example.com/a",
-      [expect.objectContaining({ num: 3 }), { name: "XYZ" }, 0, 800, 0],
-      "sec",
-      "https://example.com/edge",
+    expect(links.map((l) => ("url" in l ? l.url : "dest" in l ? "dest" : l.action))).toEqual(["https://example.com/a", "mailto:someone@example.com", "next", "dest", "dest", "https://example.com/edge"]);
+    expect(links.map((l) => l.areas.length)).toEqual([1, 1, 1, 2, 1, 1]);
+    const places = await Promise.all(links.flatMap((l) => ("dest" in l ? [doc.destination(l.dest)] : [])));
+    expect(places).toEqual([
+      { pageNumber: 2, offset: 0 },
+      { pageNumber: 1, offset: 0.375 },
     ]);
-    expect(links.map((l) => l.areas.length)).toEqual([1, 2, 1, 1]);
+    // Not an id handed out: the name the file gives its destination, say.
+    expect(await doc.destination("sec")).toBeNull();
     close(links[0]!.areas[0]!, [100 / 600, 80 / 800, 200 / 600, 20 / 800]);
-    close(links[1]!.areas[0]!, [50 / 600, 460 / 800, 500 / 600, 20 / 800]);
-    close(links[1]!.areas[1]!, [50 / 600, 480 / 800, 150 / 600, 20 / 800]);
-    close(links[2]!.areas[0]!, [100 / 600, 580 / 800, 200 / 600, 20 / 800]);
-    close(links[3]!.areas[0]!, [500 / 600, 790 / 800, 100 / 600, 10 / 800]);
+    close(links[3]!.areas[0]!, [50 / 600, 460 / 800, 500 / 600, 20 / 800]);
+    close(links[3]!.areas[1]!, [50 / 600, 480 / 800, 150 / 600, 20 / 800]);
+    close(links[4]!.areas[0]!, [100 / 600, 580 / 800, 200 / 600, 20 / 800]);
+    close(links[5]!.areas[0]!, [500 / 600, 790 / 800, 100 / 600, 10 / 800]);
+    doc.destroy();
   });
 
-  it("follows the page's rotation", async () => {
+  it("follow the page's rotation", async () => {
     // Turned a quarter clockwise, the page shows 800 x 600: its bottom-left
     // corner is now the top-left one, its bottom edge runs down the left.
-    const [link] = await linksOf(makePdf([["/Rotate 90", ["/Rect [0 0 100 50] /A << /S /URI /URI (https://example.com/b) >>"]]]), 1);
+    const doc = await open(makePdf([["/Rotate 90", ["/Rect [0 0 100 50] /A << /S /URI /URI (https://example.com/b) >>"]]]));
+    const [link] = await doc.links(1);
     close(link!.areas[0]!, [0, 0, 50 / 800, 100 / 600]);
+    doc.destroy();
   });
 
-  it(`keeps at most ${MAX_LINK_AREAS} areas of a page`, async () => {
+  it(`hold at most ${MAX_LINK_AREAS} areas`, async () => {
     const many = Array.from({ length: MAX_LINK_AREAS + 5 }, (_, i) => `/Rect [${i % 500} ${i % 700} ${(i % 500) + 10} ${(i % 700) + 10}] /A << /S /URI /URI (https://example.com/${i}) >>`);
-    const links = await linksOf(makePdf([["", many]]), 1);
+    const doc = await open(makePdf([["", many]]));
+    const links = await doc.links(1);
     expect(links.length).toBe(MAX_LINK_AREAS);
     expect(links.at(-1)).toMatchObject({ url: `https://example.com/${MAX_LINK_AREAS - 1}` });
+    doc.destroy();
   });
 });

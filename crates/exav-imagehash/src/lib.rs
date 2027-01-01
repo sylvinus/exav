@@ -3,7 +3,8 @@
 //! a parameter, and two settings of those steps that reproduce existing tools:
 //!
 //! - [`Preset::ClamAv`]: the hash ClamAV matches `fuzzy_img#` signatures
-//!   against, equal to `sigtool --fuzzy-img` from ClamAV 1.4.6 and 1.5.4;
+//!   against, equal to `sigtool --fuzzy-img` from ClamAV 1.4.6 and 1.5.4 where
+//!   that gives one, and the hash of the picture as shown where it does not;
 //! - [`Preset::ImagehashPhash`]: Python `imagehash.phash(Image.open(f))` with
 //!   its default arguments, equal wherever this crate's decoders give Pillow's
 //!   pixels: not on every JPEG, which Pillow decodes with libjpeg-turbo (the
@@ -265,6 +266,8 @@ pub enum Error {
     /// A corrupt image, one the decoders do not read, or one past 512 MiB
     /// decoded.
     Undecodable,
+    /// A decoder panicked, caught: the image may be one that hashes elsewhere.
+    Panicked,
     /// Decoding it, or resizing it, takes more than `max_decode_bytes`
     /// (decoding only when that is under 512 MiB).
     TooLarge,
@@ -276,6 +279,7 @@ impl fmt::Display for Error {
         match self {
             Error::Unsupported => f.write_str("not an image of the formats asked for"),
             Error::Undecodable => f.write_str("undecodable image"),
+            Error::Panicked => f.write_str("the image decoder failed"),
             Error::TooLarge => f.write_str("image too large to hash within the limit"),
             Error::InvalidParams(why) => f.write_str(why),
         }
@@ -379,7 +383,7 @@ impl Hasher {
 
     /// The hash of an encoded image, its format recognised from its first
     /// bytes. A decoder panicking on a crafted file is caught and reported
-    /// [`Error::Undecodable`].
+    /// [`Error::Panicked`].
     pub fn hash(&self, data: &[u8]) -> Result<ImageHash, Error> {
         let format = Format::detect(data)
             .filter(|f| self.params.formats.contains(*f))
@@ -410,7 +414,7 @@ impl Hasher {
                 Grey::Pillow => gray_pillow(img, format),
             })
         })
-        .unwrap_or(Err(Error::Undecodable))?;
+        .unwrap_or(Err(Error::Panicked))?;
         self.hash_gray_image(gray)
     }
 
@@ -607,6 +611,7 @@ fn decode(data: &[u8], format: Format, max_alloc: u64) -> Result<DynamicImage, E
             E::TooLarge if max_alloc >= DECODE_MAX => Error::Undecodable,
             E::TooLarge => Error::TooLarge,
             E::Unsupported => Error::Unsupported,
+            E::Panicked => Error::Panicked,
             _ => Error::Undecodable,
         })
 }
@@ -646,7 +651,7 @@ fn jpeg_holds(data: &[u8]) -> Option<(u64, u64)> {
                     .map(|c| (u64::from(c[1] >> 4), u64::from(c[1] & 15)))
                     .collect();
                 frame = Some(Frame {
-                    progressive: seg.marker == 0xC2,
+                    progressive: matches!(seg.marker, 0xC2 | 0xCA),
                     height: u64::from(u16::from_be_bytes([body[1], body[2]])),
                     width: u64::from(u16::from_be_bytes([body[3], body[4]])),
                     samples,

@@ -10,6 +10,7 @@
 //! of any length works unchanged, under whichever options its tail happens to
 //! select.
 use exav_core::analyze;
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::{extreme, frame};
 use libfuzzer_sys::fuzz_target;
 
@@ -31,5 +32,6 @@ libfuzzer_sys::fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, see
 fuzz_target!(|data: &[u8]| {
     exav_fuzz_support::panics::contained_panics();
     let (body, bits) = frame::trailer(data);
-    let _ = analyze(db::scanner(), body, &options::scan_options(bits));
+    let (db, opts) = (db::scanner(), options::scan_options(bits));
+    let _ = bounded(options::held(&opts), || analyze(db, body, &opts));
 });

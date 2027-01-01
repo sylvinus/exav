@@ -69,9 +69,6 @@ pub fn write(doc: &Document, limit: u64) -> Result<Vec<u8>> {
     let last = w.sect_pr(&doc.section, &mut rels, true);
     body.push_str(&last);
     body.push_str("</w:body></w:document>");
-    if w.over {
-        return Err(Error::TooLarge("memory"));
-    }
 
     let mut notes_rels = Rels::default();
     let footnotes = (!doc.footnotes.is_empty())
@@ -82,6 +79,9 @@ pub fn write(doc: &Document, limit: u64) -> Result<Vec<u8>> {
     let mut comments_rels = Rels::default();
     let comments = (!doc.comments.is_empty())
         .then(|| parts::comments(&mut w, &doc.comments, &mut comments_rels));
+    if w.over {
+        return Err(Error::TooLarge("memory"));
+    }
     if footnotes.is_some() {
         rels.add(&format!("{REL_BASE}/footnotes"), "footnotes.xml", false);
     }

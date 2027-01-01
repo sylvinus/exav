@@ -59,7 +59,10 @@ The grammar is `path: [reason ][CATEGORY ]STATUS`, with the status last, where
   [built-in password](/scanner/reference/formats/#encryption-and-passwords), is scanned like
   any other and does not make the file `PARTIAL`. A ZIP member marked encrypted
   that no password opens is reported even when its stored bytes read as plain
-  content, which is scanned too.
+  content, which is scanned too. Encrypted mail (S/MIME, PGP),
+  Office files under rights management, and BitLocker and LUKS disks are
+  `PASSWORD-PROTECTED` too, though no password opens them here: to let encrypted
+  mail through, set `--partial-as password-protected=ok`.
   `--partial-as password-protected=found` is separate: it reports any
   encryption, decrypted or not (see
   [`--partial-as`](/scanner/reference/cli/#what-an-unscannable-object-becomes)).
@@ -94,6 +97,15 @@ the code `--partial-as` gives `LIMITS-EXCEEDED` (`3` by default). Under
 files were left unscanned; a policy you give decides it as it does without the
 preset.
 
+A folder scan of several files at once (`--workers N`) does not end in the
+middle of its output. The results that are done are printed, in the order of
+the files, and each file of the folder that was not scanned is named, as
+`path: not scanned, --max-scan-secs was reached LIMITS-EXCEEDED PARTIAL` (as an
+`ERROR` where the exit code is `2`), in JSON and in `--log` too. That line is
+never an `OK`, whatever `--partial-as` says: the option decides the exit code
+only. No summary is printed, and the paths and split archives that came after
+the folder are not scanned.
+
 ## On the clamd wire
 
 `clamd`'s vocabulary is `OK`, `FOUND` and `ERROR`. `clamdscan` 1.4.3 rewrites a
@@ -125,6 +137,59 @@ terminator is a plain `ERROR` whatever the policy: the object never fully
 arrived, and `--partial-as ok` would otherwise answer `OK` to any client that
 hangs up after a harmless first chunk.
 
+## On the ICAP wire
+
+ICAP has no scan status of its own: a proxy acts on the response, and other
+clients read its headers. A `PARTIAL` is therefore blocked by default, as a
+detection is, and the headers say why. An encrypted archive gives:
+
+```text
+ICAP/1.0 200 OK
+X-Infection-Found: Type=0; Resolution=2; Threat=Heuristics.Exav.PasswordProtected;
+X-Exav-Status: PARTIAL
+X-Exav-Category: PASSWORD-PROTECTED
+X-Exav-Reason: <what could not be examined>
+```
+
+The body is a block page, which the proxy serves with an HTTP `403` in place of
+the object.
+
+- **`X-Exav-Status`, `X-Exav-Category` and `X-Exav-Reason`** are the status,
+  category and reason of the result line. The reason is cut at 200 characters,
+  and anything but printable ASCII in it becomes `_`.
+- **`X-Infection-Found`** is there for clients that read only that header and
+  take its absence for clean. The threat is named after the category
+  (`Heuristics.Exav.LimitsExceeded`, `.Unscannable`, `.PasswordProtected`), so it
+  cannot be taken for a signature.
+  [`?infection-header=detections`](/scanner/guides/icap/#if-the-header-should-mean-a-database-hit-only)
+  leaves it out.
+
+A detection carries `X-Infection-Found` with the signature name and no
+`X-Exav-*` header. A scan that failed is blocked too, with
+`X-Exav-Status: ERROR`, a reason and no category, and
+`Heuristics.Exav.ScanError` in `X-Infection-Found` under `?infection-header=blocks`.
+
+`--partial-as` decides here as well:
+
+| Value | The object | Headers |
+|---|---|---|
+| `partial` *(default)* | blocked | as above |
+| `error` | blocked | as above, still `PARTIAL`: a proxy told of errors may stop using the scanner |
+| `found` | blocked | `X-Infection-Found` alone, as for a detection |
+| `ok` | delivered: `204`, or `200` with the message when the client sent no `Allow: 204` | the three `X-Exav-*`, never `X-Infection-Found` |
+
+One case is blocked even under `ok`: an object larger than exav could hold, from
+a client that sent no `Allow: 204`, since there is no full copy to send back.
+[Delivering what exav could not examine](/scanner/guides/icap/#delivering-what-exav-could-not-examine)
+has the details.
+
+## Over HTTP
+
+The [HTTP server](/scanner/guides/http/) answers `200` for `OK`, `406` for
+`FOUND`, `422` for `PARTIAL` and `500` for `ERROR`, with the fields below in the
+body. `--partial-as` changes the status, and the code with it. A request with
+`?keepalive=` is always answered `202`: read `status` in the body.
+
 ## In JSON
 
 `--json` and the daemon's `EXINSTREAM` use the same field names:
@@ -134,6 +199,6 @@ hangs up after a harmless first chunk.
   `PARTIAL`, and on an `ERROR` that `--partial-as error` made from one. A real
   failure has none.
 - **`reason`**: the explanation (`signature` instead, on a `FOUND`).
-
-Over ICAP the same verdicts become responses and `X-Exav-*` headers; see the
-[ICAP verdict mapping](/scanner/guides/icap/#verdict-mapping).
+- **`location`**: on a `FOUND` inside an archive or a document, the path of the
+  member it is in, such as `inner.zip/evil.exe`. A scan that hands its files to a
+  daemon with `--connect` has none.

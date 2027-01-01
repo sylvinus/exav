@@ -1,4 +1,3 @@
 H:paypal.com
 H:examplebank.test
-R:.+\.examplebank\.test:.*
-R:.*login.*:.*
+H:login.examplebank.test

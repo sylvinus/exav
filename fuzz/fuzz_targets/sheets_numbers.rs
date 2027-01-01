@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => return,
         }
     };
-    if let Ok(c) = convert(&doc, Format::Numbers, &limits) {
+    if let Ok(c) = sheets_check::held(&limits, || convert(&doc, Format::Numbers, &limits)) {
         sheets_check::xlsx(&c.xlsx, &limits);
     }
 });

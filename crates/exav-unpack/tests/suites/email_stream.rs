@@ -220,6 +220,205 @@ fn a_transfer_encoding_is_read_by_its_first_token() {
 /// A message five times the buffer limit: every leaf reached, read as it
 /// goes, decoded as the in-memory reader decodes it, the signature at the
 /// end of the attachment there.
+/// `data` in yEnc lines (yenc.org, 1.3).
+fn yenc(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in data.chunks(64) {
+        for &b in line {
+            let c = b.wrapping_add(42);
+            if matches!(c, 0 | b'\n' | b'\r' | b'=') {
+                out.extend_from_slice(&[b'=', c.wrapping_add(64)]);
+            } else {
+                out.push(c);
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// yEnc attachments are decoded, from the body as it lies (a text part's
+/// charset not applied), and the parts of one file that a message holds are
+/// joined, whichever comes first. Both readers: the message in memory, and the
+/// one read part by part.
+#[test]
+fn yenc_attachments_are_decoded() {
+    let whole: Vec<u8> = (0..=255u8).chain(*b"the end").collect();
+    let file = attachment(400);
+    let (first, second) = file.split_at(410);
+    let part = |n: usize, begin: usize, data: &[u8]| {
+        let mut p = format!(
+            "=ybegin part={n} total=2 line=64 size={} name=two parts.bin\r\n\
+             =ypart begin={begin} end={}\r\n",
+            file.len(),
+            begin + data.len() - 1
+        )
+        .into_bytes();
+        p.extend(yenc(data));
+        p.extend_from_slice(format!("=yend size={} part={n}\r\n", data.len()).as_bytes());
+        p
+    };
+    let mut single = b"Here it is.\r\n=ybegin line=64 size=263 name=one.bin\r\n".to_vec();
+    single.extend(yenc(&whole));
+    single.extend_from_slice(b"=yend size=263\r\n");
+    let mut blob = b"From: a@b\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=B\r\n"
+        .to_vec();
+    for body in [single, part(2, 411, second), part(1, 1, first)] {
+        blob.extend_from_slice(b"\r\n--B\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n");
+        blob.extend(body);
+    }
+    blob.extend_from_slice(b"\r\n--B--\r\n");
+    let check = |got: Vec<(&str, &[u8])>| {
+        let of = |name: &str| -> Vec<&[u8]> {
+            got.iter().filter(|g| g.0 == name).map(|g| g.1).collect()
+        };
+        assert_eq!(of("one.bin"), [whole.as_slice()]);
+        assert_eq!(of("two parts.bin"), [file.as_slice()]);
+    };
+    let entries =
+        exav_unpack::extract(Format::Email, &blob, &mut Budget::new(Limits::default())).unwrap();
+    check(
+        entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.data.as_slice()))
+            .collect(),
+    );
+    // Past the buffer limit, which each part is within.
+    let (got, end) = walk(&blob, blob.len() as u64 - 1);
+    end.unwrap();
+    assert!(got.iter().any(|g| g.2), "read part by part");
+    check(got.iter().map(|g| (g.0.as_str(), g.1.as_slice())).collect());
+}
+
+/// The members of `blob` as `(name, data)`, read in memory, then part by part.
+fn both_readers(blob: &[u8]) -> [Vec<(String, Vec<u8>)>; 2] {
+    let entries =
+        exav_unpack::extract(Format::Email, &blob, &mut Budget::new(Limits::default())).unwrap();
+    let (got, end) = walk(blob, blob.len() as u64 - 1);
+    end.unwrap();
+    [
+        entries.into_iter().map(|e| (e.name, e.data)).collect(),
+        got.into_iter().map(|g| (g.0, g.1)).collect(),
+    ]
+}
+
+/// A yEnc file in a part with a transfer encoding is decoded, whatever charset
+/// the part names, and so is one that starts before another was ended.
+#[test]
+fn a_yenc_file_behind_a_transfer_encoding_or_an_unended_one_is_decoded() {
+    let file: Vec<u8> = (0..=255u8).collect();
+    let mut body = b"=ybegin line=64 size=9 name=cut.bin\r\nabc\r\n\
+        =ybegin line=64 size=256 name=one.bin\r\n"
+        .to_vec();
+    body.extend(yenc(&file));
+    body.extend_from_slice(b"=yend size=256\r\n");
+    for charset in ["", "; charset=iso-8859-1"] {
+        let blob = format!(
+            "From: a@b\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+             Content-Type: text/plain{charset}\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {}\r\n--B--\r\n",
+            b64(&body)
+        );
+        for got in both_readers(blob.as_bytes()) {
+            let one = got.iter().find(|g| g.0 == "one.bin").expect("the file");
+            assert!(one.1 == file, "{charset}");
+        }
+    }
+}
+
+/// A part that is not the text its type says is handed over byte for byte, as
+/// is base64 without its padding, by both readers. With a charset, the text
+/// comes too.
+#[test]
+fn a_binary_file_sent_as_text_keeps_its_bytes() {
+    let file: Vec<u8> = b"MZ".iter().copied().chain(0..=255).collect();
+    let padded = b64(&file);
+    let bare = b64(&file[..256]);
+    let bare = bare.trim_end().trim_end_matches('=');
+    let quoted: String = file.iter().map(|b| format!("={b:02X}")).collect();
+    for (kind, encoding, body, want) in [
+        ("text/plain; name=a.exe", "base64", &*padded, &file[..]),
+        ("text/html; charset=iso-8859-1", "base64", &padded, &file),
+        ("text/plain", "quoted-printable", &quoted, &file),
+        ("application/octet-stream", "base64", bare, &file[..256]),
+    ] {
+        let blob = format!(
+            "From: a@b\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+             Content-Type: {kind}\r\nContent-Transfer-Encoding: {encoding}\r\n\
+             Content-Disposition: attachment; filename=a.exe\r\n\r\n{body}\r\n--B--\r\n"
+        );
+        let [held, parts] = both_readers(blob.as_bytes());
+        for got in [&held, &parts] {
+            let part = got.iter().find(|g| g.0 == "email-part-1").unwrap();
+            assert!(part.1 == want, "{kind}: {:?}", part.1);
+        }
+        let blob = blob.as_bytes();
+        let entries =
+            exav_unpack::extract(Format::Email, &blob, &mut Budget::new(Limits::default()));
+        let text = entries.unwrap().into_iter().find(|e| e.same_member);
+        let text = text.map(|e| e.name);
+        let want = kind.contains("8859").then_some("email-part-1-text");
+        assert_eq!(text.as_deref(), want, "{kind}");
+    }
+}
+
+/// A file uuencoded into the text of a part is decoded in a message read part
+/// by part as in one read whole: in plain text longer than the limit, and in a
+/// part with a transfer encoding.
+#[cfg(feature = "uuencode")]
+#[test]
+fn a_uuencoded_file_is_decoded_in_a_message_read_part_by_part() {
+    let uu = |name: &str, data: &[u8]| {
+        let mut out = format!("begin 644 {name}\r\n").into_bytes();
+        for line in data.chunks(45) {
+            let enc = |v: u8| if v == 0 { b'`' } else { v + 0x20 };
+            out.push(enc(line.len() as u8));
+            for group in line.chunks(3) {
+                let g = [0, 1, 2].map(|i| group.get(i).copied().unwrap_or(0));
+                out.push(enc(g[0] >> 2));
+                out.push(enc(((g[0] << 4) | (g[1] >> 4)) & 0x3f));
+                out.push(enc(((g[1] << 2) | (g[2] >> 6)) & 0x3f));
+                out.push(enc(g[2] & 0x3f));
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"`\r\nend\r\n");
+        out
+    };
+    let first: Vec<u8> = (0..=255u8).collect();
+    let second = b"held in an encoded part".to_vec();
+    let mut blob = b"From: a@b\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+        Content-Type: text/plain\r\n\r\n"
+        .to_vec();
+    blob.extend(b"a line of the letter\r\n".repeat(200));
+    blob.extend(uu("first.bin", &first));
+    blob.extend_from_slice(
+        b"\r\n--B\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n",
+    );
+    blob.extend(uu("second.bin", &second).iter().flat_map(|&b| match b {
+        b'=' => b"=3D".to_vec(),
+        _ => vec![b],
+    }));
+    blob.extend_from_slice(b"\r\n--B--\r\n");
+
+    let (got, end) = walk(&blob, 1024);
+    end.unwrap();
+    assert!(got.iter().any(|g| g.2), "read part by part");
+    assert_eq!(find(&got, "first.bin").1, first);
+    assert_eq!(find(&got, "second.bin").1, second);
+
+    let entries =
+        exav_unpack::extract(Format::Email, &blob, &mut Budget::new(Limits::default())).unwrap();
+    for (name, data) in [("first.bin", &first), ("second.bin", &second)] {
+        let held = entries.iter().find(|e| e.name == name).unwrap();
+        assert_eq!(&held.data, data);
+    }
+}
+
 #[test]
 fn a_message_past_the_limit_is_read_part_by_part() {
     let att = attachment(250_000);
@@ -372,6 +571,18 @@ fn a_header_block_past_the_limit_is_a_limit() {
     blob.push_str("\r\nbody\r\n");
     let (_, end) = walk(blob.as_bytes(), CAP);
     assert!(end.unwrap_err().contains("header block"));
+}
+
+/// A text past the limit that starts like a mail and has no empty line has no
+/// header block to hold: it is read as the text it is, and nothing is a limit.
+#[test]
+fn a_text_with_no_empty_line_past_the_limit_is_not_a_limit() {
+    let mut blob = String::from("From: a@example.com\r\n");
+    for i in 0..4000 {
+        blob.push_str(&format!("X-Filler-{i}: {}\r\n", "y".repeat(40)));
+    }
+    let (_, end) = walk(blob.as_bytes(), CAP);
+    assert_eq!(end, Ok(()));
 }
 
 /// A byte outside the base64 alphabet is skipped, as the mail readers do: `-`
@@ -736,6 +947,35 @@ fn a_boundary_folded_onto_the_next_line_is_read_by_both_readers() {
     }
 }
 
+/// A boundary with no `;` before it, on the line or the next one, after the
+/// type or a parameter: both readers tell the parts apart. Inside quotes, or
+/// as the value of a parameter, the word is no boundary.
+#[test]
+fn a_boundary_with_no_semicolon_before_it_is_read_by_both_readers() {
+    for ct in [
+        "multipart/mixed boundary=XYZ",
+        "multipart/mixed   Boundary = \"XYZ\"",
+        "multipart/mixed\r\n boundary=\"XYZ\"",
+        "multipart/mixed\r\n\tboundary=\r\n XYZ",
+        "multipart/mixed; charset=utf-8 boundary=XYZ",
+        "multipart/mixed; name=\"a b\"\r\n  boundary=XYZ",
+    ] {
+        let blob = mime(ct, &two_parts("XYZ"));
+        assert_told_apart(&format!("in memory, {ct}"), &in_memory(&blob));
+        assert_told_apart(&format!("by parts, {ct}"), &reported(&blob));
+    }
+    for ct in [
+        "multipart/mixed; name=\"a boundary=XYZ\"",
+        "multipart/mixed; name= boundary=XYZ",
+    ] {
+        let blob = mime(ct, &two_parts("XYZ"));
+        for got in [in_memory(&blob), reported(&blob)] {
+            assert_eq!(got.len(), 1, "{ct}: {:?}", brief(&got));
+            assert!(got[0].1.is_some_and(|r| r.contains("not found")), "{ct}");
+        }
+    }
+}
+
 /// A fold next to the `=` of a `name` that comes before the boundary in the
 /// same header.
 #[test]
@@ -1072,6 +1312,47 @@ fn attached_messages_are_read_as_they_are_in_memory() {
         let signed = !matches!(what, "headers folded" | "empty" | "a digest inside");
         assert_eq!(has(&reported(&blob), EICAR), signed, "{what}");
         assert_read_alike(what, &blob);
+    }
+}
+
+/// Messages that are each the whole body of the one around it end at one
+/// delimiter. The parts of the multiparts they are in, before them and after
+/// them, are all read.
+#[test]
+fn the_parts_around_messages_that_end_together_are_all_read() {
+    let part = |s: &str| format!("Content-Type: text/plain\r\n\r\n{s}\r\n");
+    let filler = part(&"x".repeat(100_000));
+    for levels in 1..=4usize {
+        for kind in ["rfc822", "Global"] {
+            for inner in ["From: c@example.com\r\n\r\ninnermost", ""] {
+                let chain = format!("Content-Type: message/{kind}\r\n\r\n").repeat(levels) + inner;
+                let inn = format!(
+                    "--INN\r\n{}--INN\r\n{chain}\r\n--INN\r\n{}--INN--\r\n",
+                    part("first"),
+                    part("second")
+                );
+                // Alone in its multipart, where nothing tells its end but the
+                // closing delimiter.
+                let alone = format!("--INN\r\n{chain}\r\n--INN--\r\n");
+                for (inn, marks) in [(inn, &["first", "second"][..]), (alone, &[])] {
+                    let parts = format!(
+                        "--OUT\r\n{}--OUT\r\nContent-Type: multipart/mixed; boundary=\"INN\"\r\n\r\n\
+                         {inn}--OUT\r\n{}--OUT\r\n{filler}--OUT--\r\n",
+                        part("before"),
+                        part("after")
+                    );
+                    let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+                    let what = format!("{levels} {kind} {} {marks:?}", inner.len());
+                    let got = in_memory(&blob);
+                    for mark in marks.iter().chain(&["before", "after"]) {
+                        let n = got.iter().filter(|m| m.2 == mark.as_bytes()).count();
+                        assert_eq!(n, 1, "{what}: {mark}, {:?}", brief(&got));
+                    }
+                    assert_eq!(has(&got, b"innermost"), !inner.is_empty(), "{what}");
+                    assert_read_alike(&what, &blob);
+                }
+            }
+        }
     }
 }
 

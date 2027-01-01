@@ -57,6 +57,7 @@ pub(crate) fn apply(report: &mut ScanReport, policy: PartialAs) {
     if report.verdict.category() != VerdictCategory::Partial {
         return;
     }
+    policy.decide(report);
     let tag = report.verdict.status_tag();
     match policy.for_tag(tag) {
         PartialStatus::Partial | PartialStatus::Error => {}
@@ -69,6 +70,7 @@ pub(crate) fn apply(report: &mut ScanReport, policy: PartialAs) {
                 report.verdict.detail().unwrap_or_default()
             );
             report.verdict = Verdict::Clean;
+            report.also_partial.clear();
         }
         PartialStatus::Found => {
             report.verdict = Verdict::Infected {
@@ -76,6 +78,7 @@ pub(crate) fn apply(report: &mut ScanReport, policy: PartialAs) {
                 offset: 0,
                 method: exav_core::Method::Heuristic,
             };
+            report.also_partial.clear();
         }
     }
 }
@@ -233,6 +236,29 @@ impl PartialAs {
             .position(|(_, wire)| *wire == tag)
             .map(|i| self.per_tag[i])
             .unwrap_or(PartialStatus::Partial)
+    }
+
+    /// Make the verdict of a partial `report` the one of its categories with
+    /// the strictest status: `found` over `error` over `partial` over `ok`,
+    /// between equals the report's own. So a category let through never
+    /// delivers an object that another category holds back.
+    pub(crate) fn decide(&self, report: &mut ScanReport) {
+        let rank = |v: &Verdict| match self.for_tag(v.status_tag()) {
+            PartialStatus::Ok => 0,
+            PartialStatus::Partial => 1,
+            PartialStatus::Error => 2,
+            PartialStatus::Found => 3,
+        };
+        let mut top = rank(&report.verdict);
+        let mut strictest = None;
+        for (i, other) in report.also_partial.iter().enumerate() {
+            if rank(other) > top {
+                (top, strictest) = (rank(other), Some(i));
+            }
+        }
+        if let Some(i) = strictest {
+            std::mem::swap(&mut report.verdict, &mut report.also_partial[i]);
+        }
     }
 
     /// Whether any condition is set to `pass`, for the line a listener
@@ -495,6 +521,42 @@ mod tests {
             p.to_string(),
             "limits-exceeded=found,unscannable=partial,password-protected=ok"
         );
+    }
+
+    /// The verdict of a partial report under `policy`, and what is left of its
+    /// other categories.
+    fn decided(policy: &str) -> (String, usize) {
+        let reason = || "r".to_string();
+        let mut report =
+            ScanReport::new(Verdict::PasswordProtected { reason: reason() }, Vec::new());
+        report.add_partial(Verdict::Unscannable { reason: reason() });
+        report.add_partial(Verdict::LimitsExceeded { reason: reason() });
+        apply(&mut report, PartialAs::parse(policy).unwrap());
+        (
+            report.verdict.status_tag().to_string(),
+            report.also_partial.len(),
+        )
+    }
+
+    /// The strictest of the categories met decides, `found` over `error` over
+    /// `partial` over `ok`; between equals the order is password, limits,
+    /// unscannable.
+    #[test]
+    fn the_strictest_category_met_decides() {
+        for (policy, tag) in [
+            ("partial", "PASSWORD-PROTECTED"),
+            ("error", "PASSWORD-PROTECTED"),
+            ("password-protected=ok", "LIMITS-EXCEEDED"),
+            ("password-protected=ok,limits-exceeded=ok", "UNSCANNABLE"),
+            ("unscannable=error", "UNSCANNABLE"),
+        ] {
+            assert_eq!(decided(policy), (tag.to_string(), 2), "{policy}");
+        }
+        assert_eq!(
+            decided("unscannable=found,limits-exceeded=error").0,
+            "FOUND"
+        );
+        assert_eq!(decided("ok"), ("OK".to_string(), 0));
     }
 
     #[test]

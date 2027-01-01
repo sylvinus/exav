@@ -124,3 +124,87 @@ fn an_iso_that_begins_with_an_archive_magic_is_walked_as_the_iso_it_is() {
     let img = iso_with(b"PK\x03\x04", &file);
     assert!(is_infected(&verdict(&img)), "{:?}", verdict(&img));
 }
+
+/// The start an image leaves free can hold a picture's or an envelope's.
+#[test]
+fn an_iso_that_begins_as_a_picture_or_an_envelope_is_walked_as_well() {
+    let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\xff\xd9";
+    let envelope = include_bytes!("../../../exav-unpack/tests/fixtures/p7m/tiny.p7m");
+    for start in [&jpeg[..], envelope] {
+        let img = iso_with(start, &uuencoded());
+        assert!(is_infected(&verdict(&img)), "{:?}", verdict(&img));
+    }
+}
+
+/// The payload uuencoded, which no carving finds: only the image's own reader
+/// does.
+fn uuencoded() -> Vec<u8> {
+    let mut file = b"begin 644 e.com\n".to_vec();
+    // The image gives its file one sector.
+    for line in payload()[..690].chunks(45) {
+        let code = |v: u32| (v & 0x3F) as u8 + 0x20;
+        file.push(code(line.len() as u32));
+        for c in line.chunks(3) {
+            let at = |i: usize| u32::from(*c.get(i).unwrap_or(&0));
+            let n = (at(0) << 16) | (at(1) << 8) | at(2);
+            file.extend([code(n >> 18), code(n >> 12), code(n >> 6), code(n)]);
+        }
+        file.push(b'\n');
+    }
+    file.extend_from_slice(b"`\nend\n");
+    file
+}
+
+/// A bootable image can start with an executable's magic: it is read as the
+/// executable and as the disc image.
+#[test]
+fn an_iso_that_begins_with_an_executable_magic_is_walked_as_well() {
+    let file = uuencoded();
+    for magic in [&b"MZ"[..], b"\x7fELF"] {
+        let img = iso_with(magic, &file);
+        assert!(
+            is_infected(&verdict(&img)),
+            "{magic:?}: {:?}",
+            verdict(&img)
+        );
+    }
+    // What follows the image is still carved, as out of any executable.
+    let tail = [iso_with(b"MZ", b"x"), gzip(&payload())].concat();
+    assert!(is_infected(&verdict(&tail)), "{:?}", verdict(&tail));
+}
+
+/// A PDF or RTF reader passes over an archive after the document, which an
+/// archive tool opens: it is read, or said.
+#[test]
+fn an_archive_after_a_pdf_or_rtf_header_is_read() {
+    let load = |name: &str| {
+        let p = format!(
+            "{}/../exav-unpack/tests/fixtures/7z/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        exav_core::unpack::read_fixture(&p).unwrap_or_else(|e| panic!("read {p}: {e}"))
+    };
+    let eicar = load("lzma2_eicar.7z");
+    // Its filter is not one that is read.
+    let unread = load("ppc_filter.7z");
+    for head in [&b"%PDF-1.7\n"[..], b"{\\rtf1 x}\n"] {
+        for archive in [&eicar, &gzip(&payload())] {
+            let found = verdict(&[head, archive].concat());
+            assert!(is_infected(&found), "{head:?}: {found:?}");
+        }
+        let said = verdict(&[head, &unread].concat());
+        assert!(
+            matches!(said, Verdict::Unscannable { .. }),
+            "{head:?}: {said:?}"
+        );
+        // A ZIP with much more of the document after it, which no record at the
+        // end of the file finds, and the ZIP stored in a disc image.
+        let zip = zip_with_payload();
+        let middle = [head, &zip, &b"the document goes on\n".repeat(100_000)].concat();
+        let disc = [head, &iso_with(&[], &zip)].concat();
+        for file in [middle, disc] {
+            let found = verdict(&file);
+            assert!(is_infected(&found), "{head:?}: {found:?}");
+        }
+    }
+}

@@ -91,6 +91,48 @@ fn a_named_directory_is_scanned_all_the_way_down() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_signature_file_that_is_left_out_is_warned_of_in_one_line() {
+    let (db, dir) = tree();
+    std::os::unix::fs::symlink("gone.ndb", db.path().join("broken.ndb")).unwrap();
+    let out = exav()
+        .arg("-d")
+        .arg(db.path())
+        .arg(dir.path())
+        .output()
+        .expect("run exav");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warned: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("were not loaded"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{stderr}");
+    assert!(warned[0].contains("broken.ndb: "), "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "the scan goes on: {stderr}");
+}
+
+/// What follows a bare `--` is a path, whatever it starts with: `-r` is a flag
+/// of clamscan's that is refused elsewhere.
+#[test]
+fn a_file_named_as_a_flag_is_scanned_after_two_dashes() {
+    let (db, dir) = tree();
+    std::fs::write(dir.path().join("-r"), eicar()).unwrap();
+    let out = exav()
+        .current_dir(dir.path())
+        .arg("-d")
+        .arg(db.path())
+        .args(["--", "-r"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("-r: Eicar-Test-Signature FOUND"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn an_infected_file_in_the_directory_itself_exits_1() {
     let (db, dir) = tree();
@@ -142,6 +184,86 @@ fn exclude_applies_at_the_top_level_too() {
     assert_eq!(code, 0, "{stdout}");
 }
 
+/// One clean file among entries a walk does not scan: links to a file, to
+/// nothing and to a directory, a FIFO and a socket.
+#[cfg(unix)]
+fn tree_of_skipped() -> (TempDir, TempDir) {
+    use std::os::unix::fs::symlink;
+    let db = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("plain"), b"nothing bad here\n").unwrap();
+    std::fs::create_dir(at("sub")).unwrap();
+    symlink("plain", at("link")).unwrap();
+    symlink("nowhere", at("dangling")).unwrap();
+    symlink("sub", at("dirlink")).unwrap();
+    let made = Command::new("mkfifo").arg(at("fifo")).status().unwrap();
+    assert!(made.success());
+    drop(std::os::unix::net::UnixListener::bind(at("sock")).unwrap());
+    (db, dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_walk_names_what_it_does_not_scan() {
+    let (db, dir) = tree_of_skipped();
+    let line = |name: &str, what: &str| format!("{}: {what}\n", dir.path().join(name).display());
+    let (code, stdout) = scan(&db, &dir, &[]);
+    for name in ["link", "dangling", "dirlink"] {
+        assert!(stdout.contains(&line(name, "Symbolic link")), "{stdout}");
+    }
+    for name in ["fifo", "sock"] {
+        assert!(
+            stdout.contains(&line(name, "Not supported file type")),
+            "{stdout}"
+        );
+    }
+    // Named, and counted nowhere, as clamscan.
+    assert!(stdout.contains("Scanned files: 1\n"), "{stdout}");
+    assert!(!stdout.contains("Total errors"), "{stdout}");
+    assert_eq!(code, 0, "{stdout}");
+
+    let (code, stdout) = scan(&db, &dir, &["--quiet"]);
+    assert_eq!((code, stdout.as_str()), (0, ""));
+
+    // What is excluded is not named either.
+    let (_, stdout) = scan(&db, &dir, &["--exclude", "link$"]);
+    assert!(!stdout.contains(&line("link", "Symbolic link")), "{stdout}");
+
+    // Under `--json` stdout holds records only.
+    let out = exav()
+        .arg("-d")
+        .arg(db.path())
+        .arg("--json")
+        .arg(dir.path())
+        .output()
+        .expect("run exav");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.lines().all(|l| l.starts_with('{')), "{stdout}");
+    assert!(stderr.contains(&line("link", "Symbolic link")), "{stderr}");
+}
+
+/// A link named on the command line is followed, and the directory behind it is
+/// counted like any other.
+#[cfg(unix)]
+#[test]
+fn a_linked_directory_named_as_the_root_is_walked_and_counted() {
+    let (db, dir) = tree();
+    let holder = TempDir::new().unwrap();
+    let root = holder.path().join("root");
+    std::os::unix::fs::symlink(dir.path(), &root).unwrap();
+    let out = exav()
+        .arg("-d")
+        .arg(db.path())
+        .arg(&root)
+        .output()
+        .expect("run exav");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Scanned directories: 2\n"), "{stdout}");
+    assert!(!stdout.contains("Symbolic link"), "{stdout}");
+}
+
 /// An empty directory is a scan of nothing, not an error: clamscan reports zero
 /// files and exits 0.
 #[test]
@@ -151,4 +273,29 @@ fn an_empty_directory_is_clean() {
     let (code, stdout) = scan(&db, &dir, &[]);
     assert!(stdout.contains("Scanned files: 0"), "{stdout}");
     assert_eq!(code, 0, "{stdout}");
+}
+
+#[test]
+fn several_workers_give_the_output_of_one() {
+    let db = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    // The first file takes the longest, so that the others finish before it.
+    std::fs::write(dir.path().join("a"), vec![b'x'; 16 << 20]).unwrap();
+    for i in 0..12 {
+        let body: &[u8] = if i % 5 == 0 { eicar() } else { b"clean" };
+        std::fs::write(dir.path().join(format!("b{i:02}")), body).unwrap();
+    }
+    // All but the summary's time, which is the last line.
+    let lines = |args: &[&str]| {
+        let (code, stdout) = scan(&db, &dir, args);
+        let kept: Vec<String> = stdout
+            .lines()
+            .filter(|l| !l.starts_with("Time:"))
+            .map(str::to_string)
+            .collect();
+        (code, kept)
+    };
+    let one = lines(&[]);
+    assert_eq!(one.0, 1, "{:?}", one.1);
+    assert_eq!(lines(&["--workers", "4"]), one);
 }

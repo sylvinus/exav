@@ -48,9 +48,9 @@ pub struct Text {
     pub links_cut: bool,
     /// Why the text is not all of the document's, when something other than
     /// the cap and the bound on links cut it: a link nested deeper than the
-    /// readers keep open, content nested deeper than a reader follows, a
-    /// document of a compound file that could not be read. `truncated` is set
-    /// with it.
+    /// readers keep open, content nested deeper than a reader follows, a list
+    /// longer than the converters' `max_items`, a document of a compound file
+    /// that could not be read. `truncated` is set with it.
     pub cut: Option<String>,
     /// Each link whose label is not its target, as `(label, target)`. At most
     /// the bound on links ([`DEFAULT_MAX_PAGE_LINKS`] unless the caller sets one).
@@ -88,6 +88,8 @@ pub(crate) struct Out {
     /// How deep a reader follows tables, shapes and runs, when content nested
     /// deeper was left out.
     deep: Option<u32>,
+    /// What the reader of the document left out for a limit.
+    not_read: Option<String>,
     /// Where each open link's label starts, and its target.
     open: Vec<(usize, String)>,
     /// Links begun past the open bound: their ends close nothing.
@@ -107,6 +109,7 @@ impl Out {
             links_over: false,
             nested: None,
             deep: None,
+            not_read: None,
             open: Vec::new(),
             left_out: 0,
             sections: Vec::new(),
@@ -116,6 +119,13 @@ impl Out {
     /// Keeps at most `n` links instead of [`DEFAULT_MAX_PAGE_LINKS`].
     pub(crate) fn with_max_links(mut self, n: u64) -> Out {
         self.max_links = usize::try_from(n).unwrap_or(usize::MAX);
+        self
+    }
+
+    /// What the reader left out of the document before its text was taken: the
+    /// text is not whole.
+    pub(crate) fn with_left_out(mut self, what: Option<&str>) -> Out {
+        self.not_read = what.map(crate::formats::office::common::limits::not_read);
         self
     }
 
@@ -246,13 +256,16 @@ impl Out {
                 });
             }
         }
+        let truncated =
+            self.truncated || self.links_cut || self.deep.is_some() || self.not_read.is_some();
         let cut = self
             .nested
             .map(nested_links)
-            .or_else(|| self.deep.map(nested_content));
+            .or_else(|| self.deep.map(nested_content))
+            .or(self.not_read);
         Text {
             text: self.text,
-            truncated: self.truncated || self.links_cut || self.deep.is_some(),
+            truncated,
             links_cut: self.links_over,
             cut,
             links: self.links,

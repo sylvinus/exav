@@ -1,5 +1,6 @@
 import { checkPackageLimits, checkSniffBytes, checksDirectory, createDetector, HEAD_BYTES, readsHead } from "./detect.js";
 import { FormatMismatch } from "./mismatch.js";
+import { prefetchFormats, type Prefetched } from "./prefetch.js";
 import { createInspector, createOfficer, createSniffer } from "./sniff-engine.js";
 import { createSourceReader, type FilePart, type OwnedSourceReader } from "./source.js";
 import { writable } from "./store.js";
@@ -49,7 +50,10 @@ const FORMAT_ERROR_CODES: Record<BuiltinFormat, BuiltinErrorCode> = {
   zonerdraw: "office",
   wpg: "office",
   text: "text",
+  invoice: "file",
+  dicom: "image",
   ifc: "model",
+  step: "model",
   stl: "model",
   obj: "model",
   ply: "model",
@@ -68,9 +72,6 @@ export function errorCode(format: FormatId | null): ViewerError["code"] {
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof DOMException && error.name === "AbortError");
 }
-
-/** Assets fetched per format by `prefetch`, a few at a time. */
-const PREFETCH_BATCH = 6;
 
 /** One document of a session: its bytes' reader, and what stops its reads. */
 interface Document {
@@ -93,7 +94,7 @@ export function createViewer(config: ViewerConfig): Viewer {
   // A load that failed is forgotten, so that one lost connection does not
   // break every later file of that format in the tab.
   const loads = new Map<FormatId, Promise<Renderer<unknown>>>();
-  const prefetched = new Set<FormatId>();
+  const prefetched: Prefetched = new Set();
 
   const load = (plugin: FormatPlugin<unknown>) => {
     let p = loads.get(plugin.id);
@@ -332,6 +333,8 @@ export function createViewer(config: ViewerConfig): Viewer {
         // Not mounted yet, or an engine that cannot: the caller starts over.
         if (ended || !handle?.replace || !next.source) return false;
         replacing?.abort.abort();
+        // The password of the one superseded is no longer wanted.
+        if (replacing && status.get().phase === "password") status.set({ phase: "ready" });
         const incoming = begin(next);
         replacing = incoming;
         try {
@@ -358,6 +361,8 @@ export function createViewer(config: ViewerConfig): Viewer {
         replacing = null;
         close(doc);
         doc = incoming;
+        // An error, or a question about a password, was of a document no longer there.
+        if (status.get().phase !== "ready") status.set({ phase: "ready" });
         return true;
       },
       resize: () => handle?.resize?.(),
@@ -379,30 +384,7 @@ export function createViewer(config: ViewerConfig): Viewer {
 
   const prefetch = async (formats: readonly FormatId[]) => {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    for (const id of formats) {
-      const plugin = plugins.find((p) => p.id === id);
-      if (!plugin || prefetched.has(id)) continue;
-      prefetched.add(id);
-      try {
-        await load(plugin);
-        const urls = (await plugin.prefetch?.(assetBase)) ?? [];
-        let failed = false;
-        for (let i = 0; i < urls.length; i += PREFETCH_BATCH) {
-          await Promise.all(
-            urls.slice(i, i + PREFETCH_BATCH).map((u) =>
-              fetch(u)
-                .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-                .catch(() => (failed = true)),
-            ),
-          );
-        }
-        // The rest is fetched anyway; the format is tried again next time.
-        if (failed) prefetched.delete(id);
-      } catch {
-        // Offline or blocked: the next call tries again.
-        prefetched.delete(id);
-      }
-    }
+    await prefetchFormats(plugins, formats, load, assetBase, prefetched);
   };
 
   return { ...detector, plugins, assetBase, mount, prefetch };

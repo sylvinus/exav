@@ -4,7 +4,10 @@ use super::decode_fastest::decode_fastest;
 use super::encryption::ArjEncryption;
 use super::local_file_header::{CompressionMethod, LocalFileHeader};
 use super::main_header::MainHeader;
-use delharc::decode::Decoder;
+use crate::formats::lzh::{Decoder, Method};
+use crate::kdf::Kdf;
+use std::io::Read;
+use std::sync::Arc;
 
 const MAX_HEADER_SIZE: usize = 2600;
 const ARJ_MAGIC_1: u8 = 0x60;
@@ -67,7 +70,10 @@ fn read_header(data: &[u8], pos: &mut usize, strict: bool) -> Option<Vec<u8>> {
     Some(header_bytes)
 }
 
-fn read_extended_headers(data: &[u8], pos: &mut usize) -> bool {
+/// Go past the extended headers at `pos`, to the member's data. As in
+/// [`read_header`], a CRC-32 that does not hold counts only when `strict`.
+/// `false`: where the data starts is not known.
+fn read_extended_headers(data: &[u8], pos: &mut usize, strict: bool) -> bool {
     loop {
         if *pos + 2 > data.len() {
             return false;
@@ -90,7 +96,7 @@ fn read_extended_headers(data: &[u8], pos: &mut usize) -> bool {
 
         let checksum = crc32fast::hash(header);
         let expected = u32::from_le_bytes(crc);
-        if checksum != expected {
+        if strict && checksum != expected {
             return false;
         }
     }
@@ -100,6 +106,8 @@ pub struct ArjArchive {
     data: Vec<u8>,
     pos: usize,
     passwords: Vec<String>,
+    /// What GOST key setups are charged to.
+    kdf: Option<Arc<Kdf>>,
     /// Set when header parsing failed part-way rather than reaching the archive's
     /// end marker. The iterator can only say "no more entries", so without this
     /// the caller cannot tell a clean end from a walk that stopped early — and
@@ -107,6 +115,8 @@ pub struct ArjArchive {
     stopped_early: bool,
     /// A header whose CRC-32 does not hold is refused.
     strict: bool,
+    /// How many bytes [`Self::read`] decrypted and decoded.
+    pub work: u64,
 }
 
 impl ArjArchive {
@@ -119,20 +129,25 @@ impl ArjArchive {
             return None;
         }
         let _header = MainHeader::load_from(&header_bytes)?;
-        read_extended_headers(&data, &mut pos);
+        // The first member's header is searched for from where this stops.
+        read_extended_headers(&data, &mut pos, strict);
 
         Some(Self {
             data,
             pos,
             passwords: Vec::new(),
+            kdf: None,
             stopped_early: false,
             strict,
+            work: 0,
         })
     }
 
-    /// Candidate passwords tried against garbled (encrypted) members.
-    pub fn set_passwords(&mut self, passwords: &[String]) {
-        self.passwords = passwords.to_vec();
+    /// Candidate passwords tried against garbled (encrypted) members, and the
+    /// bound their GOST key setups count in.
+    pub fn set_passwords(&mut self, passwords: Vec<String>, kdf: Arc<Kdf>) {
+        self.passwords = passwords;
+        self.kdf = Some(kdf);
     }
 
     pub fn get_encryption_type(&self) -> Option<ArjEncryption> {
@@ -157,7 +172,10 @@ impl ArjArchive {
             self.stopped_early = true;
             return None;
         };
-        read_extended_headers(&self.data, &mut self.pos);
+        if !read_extended_headers(&self.data, &mut self.pos, self.strict) {
+            self.stopped_early = true;
+            return None;
+        }
         Some(hdr)
     }
 
@@ -201,12 +219,19 @@ impl ArjArchive {
             let enc = self.get_encryption_type();
             let ftime: u32 = header.date_time_modified.into();
             for pw in &self.passwords {
+                if enc == Some(ArjEncryption::Gost40)
+                    && self.kdf.as_ref().is_some_and(|k| !k.charge_gost40())
+                {
+                    break;
+                }
                 let mut buf = raw.clone();
                 decrypt_arj_data(&mut buf, enc, pw, header.password_modifier, ftime);
-                if let Some(out) = self.decompress_chunk(
+                self.work += buf.len() as u64;
+                if let Some(out) = decompress_chunk(
                     &buf,
                     header.original_size as usize,
                     &header.compression_method,
+                    &mut self.work,
                 ) && out.len() == header.original_size as usize
                     && crc32fast::hash(&out) == header.original_crc32
                 {
@@ -216,10 +241,11 @@ impl ArjArchive {
             return None;
         }
 
-        let uncompressed = self.decompress_chunk(
+        let uncompressed = decompress_chunk(
             &raw,
             header.original_size as usize,
             &header.compression_method,
+            &mut self.work,
         )?;
 
         if uncompressed.len() != header.original_size as usize {
@@ -236,32 +262,42 @@ impl ArjArchive {
 
         Some(uncompressed)
     }
+}
 
-    fn decompress_chunk(
-        &self,
-        compressed: &[u8],
-        original_size: usize,
-        method: &CompressionMethod,
-    ) -> Option<Vec<u8>> {
-        match method {
-            CompressionMethod::Stored => Some(compressed.to_vec()),
-            CompressionMethod::CompressedMost
-            | CompressionMethod::Compressed
-            | CompressionMethod::CompressedFaster => {
-                let mut decoder = delharc::decode::DecoderAny::new_from_compression(
-                    delharc::CompressionMethod::Lh6,
-                    compressed,
-                );
-                let mut decompressed_buffer = vec![0; original_size];
-                decoder.fill_buffer(&mut decompressed_buffer).ok()?;
-                Some(decompressed_buffer)
-            }
-            CompressionMethod::CompressedFastest => decode_fastest(compressed, original_size),
-            CompressionMethod::NoDataNoCrc
-            | CompressionMethod::NoData
-            | CompressionMethod::Unknown(_) => None,
+/// The content of a member. What decodes, before a failure too, is added to
+/// `work`.
+fn decompress_chunk(
+    compressed: &[u8],
+    original_size: usize,
+    method: &CompressionMethod,
+    work: &mut u64,
+) -> Option<Vec<u8>> {
+    let mut content = Vec::new();
+    let whole = match method {
+        CompressionMethod::Stored => {
+            content = compressed.to_vec();
+            Some(())
         }
-    }
+        CompressionMethod::CompressedMost
+        | CompressionMethod::Compressed
+        | CompressionMethod::CompressedFaster => {
+            let mut packed = compressed;
+            content.reserve(crate::cap_prealloc(original_size));
+            Decoder::new(Method::Lh7, &mut packed, original_size as u64)
+                .read_to_end(&mut content)
+                .ok()
+                .map(|_| ())
+        }
+        CompressionMethod::CompressedFastest => {
+            content.reserve(crate::cap_prealloc(original_size));
+            decode_fastest(compressed, original_size, &mut content)
+        }
+        CompressionMethod::NoDataNoCrc
+        | CompressionMethod::NoData
+        | CompressionMethod::Unknown(_) => None,
+    };
+    *work += content.len() as u64;
+    whole.map(|()| content)
 }
 
 #[cfg(test)]

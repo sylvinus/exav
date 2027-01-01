@@ -39,6 +39,45 @@ fn window(dict: u32, expected: usize, max_buffer: u64) -> Result<u32, LimitHit> 
     }
 }
 
+/// The dictionary or model `coder` declares, 0 for one that has none.
+fn declared_memory(coder: &Coder) -> u64 {
+    let p = &coder.properties;
+    let le = |at: usize| p.get(at..at + 4).and_then(|b| b.try_into().ok());
+    match coder.method_id.as_slice() {
+        x if x == ID_LZMA || x == ID_PPMD => le(1).map_or(0, |b| u32::from_le_bytes(b).into()),
+        x if x == ID_LZMA2 => p.first().filter(|&&bits| bits <= 40).map_or(0, |&bits| {
+            ((2 | u64::from(bits & 1)) << (bits / 2 + 11)).min(u32::MAX.into())
+        }),
+        _ => 0,
+    }
+}
+
+/// The dictionaries of a folder's coders are held together: up to four times
+/// what one may take, each counted up to the bytes its coder gives.
+pub(super) fn check_dictionaries(
+    block: &super::header::Block,
+    max_buffer: u64,
+) -> Result<(), LimitHit> {
+    let mut out = 0u64;
+    let mut held = 0u64;
+    for coder in &block.coders {
+        let size = usize::try_from(out)
+            .ok()
+            .and_then(|i| block.unpack_sizes.get(i))
+            .copied()
+            .unwrap_or(u64::MAX);
+        out = out.saturating_add(coder.num_out_streams);
+        held = held.saturating_add(declared_memory(coder).min(size));
+    }
+    if held > max_buffer.max(crate::XZ_MAX_DICT).saturating_mul(4) {
+        return Err(LimitHit::new(DICTS_OVER_LIMIT.into()));
+    }
+    Ok(())
+}
+
+const DICTS_OVER_LIMIT: &str = "7z folder's dictionaries are together over four times 64 MiB \
+     and the buffer limit (--max-object-bytes)";
+
 /// Wrap a coder around an existing reader, returning a new boxed reader.
 /// `password` is the passphrase to try for an AES-encrypted coder (ignored by
 /// every other codec); `None` (or a build without the `decrypt` feature) leaves
@@ -59,6 +98,9 @@ pub(super) fn wrap_coder<'a>(
             let reader = super::aes::Aes7zReader::new(inner, &coder.properties, password)?;
             Ok(Box::new(reader))
         }
+        // Told from a codec that is not known: its content is encrypted.
+        #[cfg(not(feature = "decrypt"))]
+        x if x == ID_AES => Err(LimitHit::corrupt("7z: AES-256 encryption".into())),
 
         x if x == ID_LZMA => {
             if coder.properties.is_empty() {
@@ -359,6 +401,35 @@ impl<R: Read> Read for DeltaFilter<R> {
             self.pos += 1;
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::*;
+    use crate::formats::sevenz::header::Block;
+
+    #[test]
+    fn a_folders_dictionaries_are_held_together() {
+        let block = |coders: usize| Block {
+            coders: (0..coders)
+                .map(|_| Coder {
+                    method_id: ID_LZMA2.to_vec(),
+                    num_in_streams: 1,
+                    num_out_streams: 1,
+                    // 64 MiB.
+                    properties: vec![30],
+                })
+                .collect(),
+            bind_pairs: Vec::new(),
+            packed_streams: Vec::new(),
+            unpack_sizes: vec![64 << 20; coders],
+            num_unpack_sub_streams: 1,
+            has_crc: false,
+            crc: 0,
+        };
+        assert!(check_dictionaries(&block(4), 1 << 20).is_ok());
+        assert!(check_dictionaries(&block(5), 1 << 20).is_err());
     }
 }
 

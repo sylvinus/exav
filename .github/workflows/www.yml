@@ -58,6 +58,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      # Before any other cargo call, the cache's included: see
+      # scripts/check-locked.sh.
+      - name: Refuse an out-of-date Cargo.lock
+        run: scripts/check-locked.sh Cargo.toml crates/exav-unpack-wasm/Cargo.toml crates/exav-viewer/Cargo.toml
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -70,7 +74,7 @@ jobs:
           tool: wasm-bindgen@0.2.129,wasm-pack
       - name: Build the viewer demo
         run: |
-          (cd crates/exav-unpack-wasm && wasm-pack build --release --target web)
+          (cd crates/exav-unpack-wasm && wasm-pack build --release --target web -- --locked)
           cd crates/exav-viewer
           npm ci
           npm run build:wasm

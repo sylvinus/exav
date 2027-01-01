@@ -9,6 +9,7 @@ const OG_ALT = 'exav: Memory-safe tools for untrusted files.';
 
 export default defineConfig({
   site: SITE,
+  server: { port: 3214 },
   redirects: {
     // Folded into Design principles; keep old links working.
     '/concepts/never-silent/': '/scanner/concepts/design-principles/#never-a-silent-clean',
@@ -161,6 +162,9 @@ export default defineConfig({
                   { label: 'Prebuilt database', slug: 'scanner/guides/prebuilt-database' },
                   { label: 'Daemon mode', slug: 'scanner/guides/daemon' },
                   { label: 'ICAP server', slug: 'scanner/guides/icap' },
+                  { label: 'HTTP server', slug: 'scanner/guides/http' },
+                  { label: 'Check files as they are opened', slug: 'scanner/guides/on-access' },
+                  { label: 'Mail servers', slug: 'scanner/guides/mail' },
                   { label: 'Docker', slug: 'scanner/guides/docker' },
                   { label: 'Kubernetes', slug: 'scanner/guides/kubernetes' },
                   { label: 'Sizing a server', slug: 'scanner/guides/sizing' },

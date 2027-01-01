@@ -136,9 +136,9 @@ securityContext:
 probes:
   # Address of the health listener the three probes ask (--listen-health, set
   # as EXAV_LISTEN_HEALTH). The probes run `/exav --ping`, which probes this
-  # address when it is set. A scan worker answers a PING only between jobs, so
-  # with every worker busy a ping to the scan port waits and a loaded pod would
-  # be restarted. The health listener waits for no worker. It is bound only
+  # address when it is set. The scan port holds no more than its
+  # ?max-connections=, so a ping to a full one would time out and a loaded pod
+  # be restarted. The health listener has connections of its own. It is bound only
   # after the signatures are loaded, so the startup and readiness probes still
   # fail until the pod serves. Keep it on the loopback address: the probes run
   # inside the pod, and nothing else needs to reach it. An http:// address also
@@ -168,8 +168,13 @@ probes:
     # Consecutive readiness probe failures before the pod is marked not ready.
     failureThreshold: 3
 
-# Seconds the pod gets to shut down after SIGTERM.
+# Seconds the pod gets to shut down, the pre-stop sleep included.
 terminationGracePeriodSeconds: 30
+
+# Seconds the pod keeps serving before SIGTERM, while the Service stops sending
+# it connections: a stopping daemon takes no new ones. Needs Kubernetes 1.30;
+# ignored before it. 0 turns it off.
+preStopSleepSeconds: 5
 
 # Deployment update strategy. Empty object computes a default from persistence and accessModes.
 updateStrategy: {}

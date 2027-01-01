@@ -14,7 +14,7 @@
  * (`text_binary`).
  */
 import { textMatcher, type TextKind } from "../core/formats.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export type { TextKind };
 
@@ -38,12 +38,13 @@ export interface TextOptions {
 }
 
 /** Throws a `RangeError` for a kind or an extension that is not valid. */
-export const text = (options: TextOptions = {}): FormatPlugin<TextOptions> => ({
+export const text = (options: TextOptions = {}): BuiltinPlugin<TextOptions> => ({
   id: "text",
   match: textMatcher(options),
   capabilities: ["highlights"],
   options,
   load: () => import("./renderer.js").then((m) => m.renderer),
+  prefetch: () => import("./renderer.js").then((m) => m.prefetch()),
 });
 
 export { MAX_BYTES, MAX_LINES, MAX_LINE } from "./decode.js";

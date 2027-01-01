@@ -283,6 +283,42 @@ fn a_truncated_jpeg_2000_or_jbig2_file_is_reported_unread() {
     }
 }
 
+/// A fax cut before its last row is searched as far as it goes, and the rest
+/// is said not read.
+#[cfg(feature = "ccitt")]
+#[test]
+fn a_damaged_fax_is_said_read_in_part() {
+    let path = format!(
+        "{}/tests/fixtures/images/bilevel.g4",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let data = std::fs::read(&path).unwrap();
+    let raster = |height, k| Raster {
+        width: 83,
+        height,
+        bits: 1,
+        codec: Some(exav_unpack::RasterCodec::Ccitt {
+            k,
+            end_of_line: false,
+            encoded_byte_align: false,
+            black_is_1: false,
+            columns: 83,
+            rows: 0,
+        }),
+        ..Raster::default()
+    };
+    let read = |data: &[u8], height, k| search(data, Some(&raster(height, k)), &unlimited());
+    assert_eq!(read(&data, 37, -1), Some(Found::default()));
+    // The stream ends with its end of block: no row of it is missing.
+    assert_eq!(read(&data, 50, -1), Some(Found::default()));
+    let mut damaged = data.clone();
+    damaged[60..].fill(0);
+    for data in [&data[..data.len() / 2], &damaged] {
+        let unread = read(data, 37, -1).unwrap().unread;
+        assert!(unread.unwrap().contains("read in part"));
+    }
+}
+
 #[test]
 fn a_search_under_a_callers_settings_says_why_it_was_cut() {
     let png = encoded(DynamicImage::ImageLuma8(grey(URL)), ImageFormat::Png);
@@ -386,6 +422,81 @@ fn unlimited() -> Settings {
     }
 }
 
+/// A SpreadsheetML workbook whose filled cells, 6 points a side, draw `payload`.
+#[cfg(all(feature = "office-draw", feature = "builtin-fonts"))]
+fn sheet(payload: &str) -> Vec<u8> {
+    let (side, dark) = modules(payload, 1);
+    let columns = r#"<Column ss:Width="6"/>"#.repeat(side as usize);
+    let rows: String = dark
+        .chunks(side as usize)
+        .map(|row| {
+            let cells: String = row
+                .iter()
+                .enumerate()
+                .filter(|&(_, &dark)| dark)
+                .map(|(x, _)| format!(r#"<Cell ss:Index="{}" ss:StyleID="d"/>"#, x + 1))
+                .collect();
+            format!(r#"<Row ss:AutoFitHeight="0" ss:Height="6">{cells}</Row>"#)
+        })
+        .collect();
+    format!(
+        r##"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Styles><Style ss:ID="d"><Interior ss:Color="#000000" ss:Pattern="Solid"/></Style></Styles><Worksheet ss:Name="A"><Table>{columns}{rows}</Table></Worksheet></Workbook>"##
+    )
+    .into_bytes()
+}
+
+#[test]
+#[cfg(all(feature = "office-draw", feature = "builtin-fonts"))]
+fn a_code_drawn_by_the_cells_of_a_sheet_is_read() {
+    let file = sheet(URL);
+    assert!(wants(&file, None));
+    let found = search(&file, None, &unlimited()).unwrap();
+    assert_eq!(found.payloads, [URL], "{found:?}");
+    assert_eq!(found.cut, None);
+
+    let none = Settings {
+        max_pages: Some(0),
+        ..unlimited()
+    };
+    let found = search(&file, None, &none).unwrap();
+    assert!(found.payloads.is_empty());
+    assert!(found.cut.unwrap().contains("more than 0 pages"));
+
+    let small = Settings {
+        max_buffer_bytes: 64,
+        ..unlimited()
+    };
+    let found = search(&file, None, &small).unwrap();
+    assert!(found.cut.unwrap().contains("more than 64 bytes"));
+}
+
+#[test]
+#[cfg(all(feature = "office-draw", feature = "builtin-fonts"))]
+fn an_office_file_past_the_page_limit_says_so() {
+    let settings = Settings {
+        max_pages: Some(1),
+        ..unlimited()
+    };
+    let one = search(br"{\rtf1\ansi One\par}", None, &settings).unwrap();
+    assert_eq!(one.cut, None);
+    let two = search(br"{\rtf1\ansi One\page Two\par}", None, &settings).unwrap();
+    assert!(two.cut.unwrap().contains("more than 1 pages"));
+}
+
+#[test]
+#[cfg(feature = "office-draw")]
+fn an_archive_or_an_encrypted_package_is_not_drawn() {
+    use exav_unpack::zip_write::{FileOptions, ZipWriter};
+    use std::io::Write;
+
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("a.txt", FileOptions::default()).unwrap();
+    zip.write_all(b"hello").unwrap();
+    assert!(!wants(&zip.finish().unwrap().into_inner(), None));
+    let locked = exav_unpack::cfb::build(&[("EncryptionInfo", b"x"), ("EncryptedPackage", b"y")]);
+    assert!(!wants(&locked, None));
+}
+
 /// What a caller does with a file: ask [`wants`] of its first 64 bytes, then
 /// search it. The decoder alone must read it too, so that a failure is the
 /// gate's.
@@ -462,7 +573,7 @@ fn qr_jpeg(payload: &str) -> Vec<u8> {
 
 /// A camera RAW file is not read as one image through its largest preview:
 /// its pictures are its members (exav-unpack's walk of the file), each read
-/// as the picture it is, so [`wants`] refuses the file. The families have a
+/// as the picture it is. These have no sensor data. The families have a
 /// signature of their own (or, for ORF and RW2, a TIFF header with another
 /// magic number), then the JPEG preview with the code.
 #[test]
@@ -487,8 +598,15 @@ fn a_raw_file_whose_preview_holds_a_code_is_read_as_a_member() {
         })
         .collect();
     for (name, file) in &files {
-        assert!(!wants(&file[..64], None), "{name}: the gate");
-        assert_eq!(search(file, None, &unlimited()), None, "{name}");
+        assert!(wants(&file[..64], None), "{name}: the gate");
+        let found = search(file, None, &unlimited());
+        if matches!(*name, "raf" | "mrw") {
+            // Known by its header, and cut before the sensor data. No
+            // sensor data is found in the others.
+            assert!(found.unwrap().unread.is_some(), "{name}");
+        } else {
+            assert_eq!(found, None, "{name}");
+        }
         // The preview is a member of the file, which is read.
         let format = exav_unpack::detect(file).expect(name);
         let mut budget = exav_unpack::Budget::new(exav_unpack::Limits::default());
@@ -505,6 +623,50 @@ fn a_raw_file_whose_preview_holds_a_code_is_read_as_a_member() {
         assert_eq!(members, std::slice::from_ref(&jpeg), "{name}");
         gated_read(name, &members[0]);
     }
+}
+
+/// The photograph of a camera file shows a code its previews do not.
+#[cfg(feature = "raw")]
+#[test]
+fn a_code_in_the_sensor_data_of_a_camera_file_is_read() {
+    let (side, dark) = modules(URL, 8);
+    let samples: Vec<u8> = dark
+        .iter()
+        .flat_map(|&dark| (if dark { 1_000u16 } else { 60_000 }).to_le_bytes())
+        .collect();
+    let entries: [(u16, u16, u32, u32); 14] = [
+        (254, 4, 1, 0),
+        (256, 4, 1, side),
+        (257, 4, 1, side),
+        (258, 3, 1, 16),
+        (259, 3, 1, 1),
+        (262, 3, 1, 32803),
+        (273, 4, 1, 0),
+        (277, 3, 1, 1),
+        (278, 4, 1, side),
+        (279, 4, 1, samples.len() as u32),
+        (33421, 3, 2, 2 | 2 << 16),
+        (33422, 1, 4, u32::from_le_bytes([0, 1, 1, 2])),
+        (50706, 1, 4, 0x0000_0401),
+        (50717, 4, 1, 65_535),
+    ];
+    let at = 8 + 2 + entries.len() as u32 * 12 + 4;
+    let mut dng = b"II*\0\x08\0\0\0".to_vec();
+    dng.extend((entries.len() as u16).to_le_bytes());
+    for (tag, kind, count, value) in entries {
+        dng.extend(tag.to_le_bytes());
+        dng.extend(kind.to_le_bytes());
+        dng.extend(count.to_le_bytes());
+        dng.extend(if tag == 273 { at } else { value }.to_le_bytes());
+    }
+    dng.extend(0u32.to_le_bytes());
+    dng.extend(samples);
+    assert!(wants(&dng[..64], None));
+    let f = search(&dng, None, &unlimited()).expect("the sensor data is read");
+    assert_eq!(
+        (f.payloads, f.cut, f.unread),
+        (vec![URL.to_string()], None, None)
+    );
 }
 
 /// A camera file that is a TIFF structure is not read as the TIFF it also is,
@@ -894,6 +1056,47 @@ fn the_pages_of_a_jbig2_file_past_the_first_are_said_not_read() {
     );
 }
 
+/// The time limit stops the decoder too, which can take minutes over a small
+/// JBIG2 or JPEG 2000 image.
+#[cfg(all(feature = "jbig2", feature = "jp2"))]
+#[test]
+fn the_time_limit_covers_the_decoding() {
+    use exav_unpack::RasterCodec;
+    let settings = Settings {
+        max_millis: Some(0),
+        ..unlimited()
+    };
+    let raster = Raster {
+        width: 8,
+        height: 8,
+        bits: 1,
+        codec: Some(RasterCodec::Jbig2 {
+            globals: None,
+            globals_unread: false,
+        }),
+        ..Raster::default()
+    };
+    let file = jbig2_pages(1);
+    let jp2 = std::fs::read(format!(
+        "{}/tests/fixtures/images/rgb.jp2",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for (data, raster) in [
+        (&file[..], None),
+        // The segments of the file, as a PDF has them.
+        (&file[13..], Some(&raster)),
+        (&jp2[..], None),
+    ] {
+        assert!(search(data, raster, &unlimited()).unwrap().cut.is_none());
+        let found = search(data, raster, &settings).unwrap();
+        assert_eq!(
+            found.cut.as_deref(),
+            Some("QR codes: an image took over 0 ms to decode")
+        );
+    }
+}
+
 /// The entries of an icon file are each read, the smaller ones too.
 #[test]
 fn every_entry_of_an_icon_file_is_read() {
@@ -1052,6 +1255,101 @@ mod drawn {
         read_pdf(file, &unlimited())
     }
 
+    /// A DXF whose model space draws the code of [`URL`] as one filled SOLID
+    /// to each dark module, on layer `0`, which is off when `off`.
+    fn drawing(off: bool) -> Vec<u8> {
+        let (n, dark) = modules(URL, 1);
+        let colour = if off { -7 } else { 7 };
+        let mut dxf = format!(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\n0\n70\n0\n62\n{colour}\n\
+             0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+        );
+        for (at, _) in dark.iter().enumerate().filter(|(_, dark)| **dark) {
+            let (x, y) = (at as u32 % n, n - at as u32 / n);
+            let (x1, y1) = (x + 1, y + 1);
+            dxf += &format!(
+                "0\nSOLID\n8\n0\n10\n{x}\n20\n{y}\n11\n{x1}\n21\n{y}\n12\n{x}\n22\n{y1}\n\
+                 13\n{x1}\n23\n{y1}\n"
+            );
+        }
+        (dxf + "0\nENDSEC\n0\nEOF\n").into_bytes()
+    }
+
+    #[test]
+    fn a_code_drawn_in_a_dxf_is_read() {
+        for off in [false, true] {
+            let file = drawing(off);
+            assert!(exav_render::qr::wants("code.dxf", &file.as_slice(), None));
+            let limits = exav_unpack::Limits::default();
+            let f = exav_render::qr::search("code.dxf", &file, None, &unlimited(), &limits)
+                .expect("a drawing is searched");
+            assert_eq!(f.payloads, [URL], "off: {off}");
+            assert_eq!((f.cut, f.unread), (None, None), "off: {off}");
+            let both =
+                exav_render::text::document("code.dxf", &file, 1 << 20, &limits, &unlimited())
+                    .expect("one reading for both");
+            assert_eq!(both.codes.payloads, [URL], "off: {off}");
+        }
+    }
+
+    /// The code of [`URL`] in half-block characters, two rows of modules to a
+    /// line, as TEXT entities set a line pitch apart, or as one MTEXT.
+    fn block_drawing(mtext: bool) -> Vec<u8> {
+        let (n, dark) = modules(URL, 1);
+        let at = |x: u32, y: u32| y < n && dark[(y * n + x) as usize];
+        let lines: Vec<String> = (0..n)
+            .step_by(2)
+            .map(|y| {
+                (0..n)
+                    .map(|x| match (at(x, y), at(x, y + 1)) {
+                        (true, true) => '\u{2588}',
+                        (true, false) => '\u{2580}',
+                        (false, true) => '\u{2584}',
+                        (false, false) => ' ',
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut dxf = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+                       0\nSECTION\n2\nENTITIES\n"
+            .to_string();
+        if mtext {
+            let text = lines.join("\\P");
+            dxf += &format!("0\nMTEXT\n8\n0\n10\n0\n20\n0\n40\n1\n1\n{text}\n");
+        } else {
+            for (i, line) in lines.iter().enumerate() {
+                let y = -(i as f64) * 5.0 / 3.0;
+                dxf += &format!("0\nTEXT\n8\n0\n10\n0\n20\n{y}\n40\n1\n1\n{line}\n");
+            }
+        }
+        (dxf + "0\nENDSEC\n0\nEOF\n").into_bytes()
+    }
+
+    #[test]
+    fn a_code_of_block_characters_in_a_dxf_is_read() {
+        for mtext in [false, true] {
+            let file = block_drawing(mtext);
+            let limits = exav_unpack::Limits::default();
+            let f = exav_render::qr::search("code.dxf", &file, None, &unlimited(), &limits)
+                .expect("a drawing is searched");
+            assert_eq!(f.payloads, [URL], "mtext: {mtext}");
+            assert_eq!((f.cut, f.unread), (None, None), "mtext: {mtext}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_over_the_draw_ops_limit_is_cut_and_says_so() {
+        let few = Settings {
+            max_draw_ops: Some(100),
+            ..unlimited()
+        };
+        let limits = exav_unpack::Limits::default();
+        let f = exav_render::qr::search("code.dxf", &drawing(false), None, &few, &limits)
+            .expect("a drawing is searched");
+        let cut = f.cut.unwrap();
+        assert!(cut.contains("fill corners"), "{cut}");
+    }
+
     #[test]
     fn a_code_drawn_as_filled_squares_is_read() {
         let file = page_pdf(&squares(), "", "", &[]);
@@ -1064,6 +1362,47 @@ mod drawn {
     /// A code drawn light on a dark ground, as a picture of one is read: one
     /// black square for the code and its quiet zone, then a white square to
     /// each dark module.
+    /// Neither half of the code is one a reader finds, so reading the stored
+    /// pictures alone misses it.
+    #[test]
+    fn a_code_cut_in_two_stored_pictures_is_read() {
+        let (side, dark) = modules(URL, 8);
+        let (side, half) = (side as usize, side as usize / 2);
+        let strip = |rows: std::ops::Range<usize>| {
+            let hex: String = dark[rows.start * side..rows.end * side]
+                .iter()
+                .map(|&dark| if dark { "00" } else { "FF" })
+                .collect();
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {side} /Height {} /BitsPerComponent 8 \
+                     /ColorSpace /DeviceGray /Filter /ASCIIHexDecode",
+                    rows.len()
+                ),
+                &(hex + ">"),
+            )
+        };
+        let first = first_extra(1);
+        let (w, top) = (200.0, 200.0 * half as f64 / side as f64);
+        let content = format!(
+            "q {w} 0 0 {top} 50 {} cm /A Do Q\nq {w} 0 0 {} 50 50 cm /B Do Q\n",
+            50.0 + w - top,
+            w - top
+        );
+        let resources = format!("/XObject << /A {first} 0 R /B {} 0 R >>", first + 1);
+        let file = page_pdf(
+            &content,
+            &resources,
+            "",
+            &[strip(0..half), strip(half..side)],
+        );
+        let f = read_whole(&file);
+        assert_eq!(
+            (f.payloads, f.cut, f.unread),
+            (vec![URL.to_string()], None, None)
+        );
+    }
+
     #[test]
     fn a_code_drawn_light_on_a_dark_ground_is_read() {
         let (n, dark) = dark_modules();
@@ -1268,6 +1607,23 @@ mod drawn {
         assert_eq!(f.payloads, [URL]);
     }
 
+    /// A curve that ends at its last control point, which kurbo strokes into
+    /// NaN, must not take the rest of its path with it.
+    #[test]
+    fn a_code_stroked_in_one_path_with_a_pinched_curve_is_read() {
+        let (n, dark) = dark_modules();
+        // Drawn at 0.8, so that a line 5 wide is a module of 4.
+        let mut content = String::from("0.8 0 0 0.8 0 0 cm 0 G 5 w 0 J 1 j\n");
+        for m in dark {
+            let (x, y) = corner(n, m);
+            let (x, y, end) = (x * 1.25, (y + 2.0) * 1.25, (x + 4.0) * 1.25);
+            content += &format!("{x} {y} m {end} {y} l\n");
+        }
+        content += "22.75 48.063 m 22.75 45.812 24.875 46.337 y S\n";
+        let f = read_whole(&page_pdf(&content, "", "", &[]));
+        assert_eq!(f.payloads, [URL]);
+    }
+
     /// A line to a row of the code, dashed where the row is light.
     #[test]
     fn a_code_drawn_as_dashed_lines_is_read() {
@@ -1350,8 +1706,8 @@ mod drawn {
     }
 
     #[test]
-    fn a_page_that_draws_a_layer_hidden_by_default_says_so() {
-        let content = format!("{}/OC /MC0 BDC 0 0 10 10 re f EMC\n", squares());
+    fn a_code_in_a_layer_hidden_by_default_is_read_and_nothing_is_said() {
+        let content = format!("/OC /MC0 BDC\n{}EMC\n", squares());
         let catalog = "/OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >>";
         let layer = "<< /Type /OCG /Name (hidden) >>";
         let f = read_whole(&page_pdf(
@@ -1360,18 +1716,18 @@ mod drawn {
             catalog,
             &[layer.into()],
         ));
-        assert!(f.unread.unwrap().contains("hidden by default"));
+        assert_eq!(f.payloads, [URL]);
+        assert_eq!((f.cut, f.unread), (None, None));
     }
 
-    /// A form hidden by its own `/OC` entry is skipped by the interpreter
-    /// without a word to the reader of the page: the page says so. One whose
-    /// group is on is drawn, and is not said.
+    /// A form hidden by its own `/OC` entry is interpreted like any other: its
+    /// code is read, and a form whose group is on is the same.
     #[test]
-    fn a_form_hidden_by_its_own_oc_entry_says_so() {
+    fn a_code_in_a_form_hidden_by_its_own_oc_entry_is_read() {
         let form = |oc: &str| {
             stream(
                 &format!("/Type /XObject /Subtype /Form /BBox [0 0 300 300] /OC {oc}"),
-                "0 g 0 0 10 10 re f",
+                &squares(),
             )
         };
         let catalog = "/OCProperties << /OCGs [6 0 R 7 0 R] /D << /OFF [6 0 R] >> >>";
@@ -1379,102 +1735,13 @@ mod drawn {
             "<< /Type /OCG /Name (hidden) >>",
             "<< /Type /OCG /Name (on) >>",
         ];
-        let page = |oc: &str| {
+        for oc in ["6 0 R", "7 0 R"] {
             let extra = [form(oc), layers[0].into(), layers[1].into()];
-            page_pdf(&squares(), "/XObject << /Fm1 5 0 R >>", catalog, &extra)
-        };
-        let hidden = read_whole(&page("6 0 R"));
-        assert_eq!(hidden.payloads, [URL]);
-        assert!(hidden.unread.unwrap().contains("hidden by default"));
-        assert_eq!(read_whole(&page("7 0 R")).unread, None);
-    }
-
-    /// The resources of the forms among a page's are looked into too: an image
-    /// hidden by its own `/OC` entry, in the resources of a form that a form
-    /// of the page's names, is found.
-    #[test]
-    fn a_hidden_image_in_the_resources_of_a_form_is_found() {
-        let catalog = "/OCProperties << /OCGs [8 0 R] /D << /OFF [8 0 R] >> >>";
-        let form = |name: &str, next: &str| {
-            stream(
-                &format!(
-                    "/Type /XObject /Subtype /Form /BBox [0 0 300 300] \
-                     /Resources << /XObject << /{name} {next} 0 R >> >>"
-                ),
-                "",
-            )
-        };
-        let image = stream(
-            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
-             /ColorSpace /DeviceGray /OC 8 0 R",
-            "x",
-        );
-        let layer = "<< /Type /OCG /Name (hidden) >>";
-        let file = page_pdf(
-            &squares(),
-            "/XObject << /A 5 0 R >>",
-            catalog,
-            &[form("B", "6"), form("Im", "7"), image, layer.into()],
-        );
-        let f = read_whole(&file);
-        assert!(f.unread.unwrap().contains("hidden by default"));
-    }
-
-    /// A form is followed once, however many names it has: a chain of forms
-    /// that each name the next twice is walked in a few steps, not in as many
-    /// as there are ways down it.
-    #[test]
-    fn a_form_the_resources_name_twice_is_followed_once() {
-        let forms = 20;
-        let layer = 5 + forms;
-        let catalog =
-            format!("/OCProperties << /OCGs [{layer} 0 R] /D << /OFF [{layer} 0 R] >> >>");
-        let mut objects: Vec<String> = (0..forms)
-            .map(|i| {
-                let next = 6 + i;
-                stream(
-                    &format!(
-                        "/Type /XObject /Subtype /Form /BBox [0 0 300 300] \
-                         /Resources << /XObject << /a {next} 0 R /b {next} 0 R >> >>"
-                    ),
-                    "",
-                )
-            })
-            .collect();
-        objects.push("<< /Type /OCG /Name (hidden) >>".into());
-        let file = page_pdf(&squares(), "/XObject << /F 5 0 R >>", &catalog, &objects);
-        let few = Settings {
-            max_draw_ops: Some(10_000),
-            ..unlimited()
-        };
-        let f = read_pdf(&file, &few);
-        assert_eq!((f.cut, f.unread), (None, None));
-    }
-
-    /// What the page's resources hold counts toward its shapes: a page that
-    /// names more forms than the limit lets it draw is cut, and says so.
-    #[test]
-    fn looking_into_the_resources_of_a_page_is_bounded_by_its_draw_ops() {
-        let catalog = "/OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >>";
-        let layer = "<< /Type /OCG /Name (hidden) >>";
-        let names: String = (0..50).map(|i| format!("/F{i} 5 0 R ")).collect();
-        let file = page_pdf(
-            "0 g\n",
-            &format!("/XObject << {names} >>"),
-            catalog,
-            &[layer.into()],
-        );
-        let few = Settings {
-            max_draw_ops: Some(10),
-            ..unlimited()
-        };
-        assert!(
-            read_pdf(&file, &few)
-                .cut
-                .unwrap()
-                .contains("--max-qr-draw-ops")
-        );
-        assert_eq!(read_whole(&file).cut, None);
+            let file = page_pdf("/Fm1 Do\n", "/XObject << /Fm1 5 0 R >>", catalog, &extra);
+            let f = read_whole(&file);
+            assert_eq!(f.payloads, [URL], "{oc}");
+            assert_eq!((f.cut, f.unread), (None, None), "{oc}");
+        }
     }
 
     /// A PDF encrypted with a user password is not read, and says so.
@@ -1593,17 +1860,18 @@ mod drawn {
             assert_eq!(f.payloads, [URL], "{name}");
             assert_eq!((f.cut, f.unread), (None, None), "{name}");
         }
+        // A name nothing defines is drawn as grey, one sample a pixel.
         let dict = format!("/W {w} /H {h} /BPC 8 /CS /Absent /F /AHx");
         let f = read_whole(&page_pdf(&inline(&dict, &data), &resources, "", &[profile]));
-        assert!(f.payloads.is_empty());
-        assert!(f.unread.unwrap().contains("inline picture"));
+        assert_eq!(f.payloads, [URL]);
+        assert_eq!((f.cut, f.unread), (None, None));
     }
 
     /// The `/ColorSpace` entry of a resources dictionary that gives `Pal` as an
-    /// indexed grey palette: the identity, or the reversed one (another meaning).
-    fn pal(reversed: bool) -> String {
+    /// indexed grey palette: the identity, or one that makes all of it white.
+    fn pal(blank: bool) -> String {
         let palette: String = (0..=255u8)
-            .map(|i| format!("{:02x}", if reversed { 255 - i } else { i }))
+            .map(|i| format!("{:02x}", if blank { 255 } else { i }))
             .collect();
         format!("/ColorSpace << /Pal [/Indexed /DeviceGray 255 <{palette}>] >>")
     }
@@ -1618,16 +1886,14 @@ mod drawn {
         )
     }
 
-    /// hayro takes the colour space an inline picture names from the resources
-    /// in force where it is drawn: those of a form, an annotation's appearance,
-    /// a tiling pattern or a Type 3 glyph, when it has some. The page's
-    /// definition of the name is used only when none of these defines it
-    /// otherwise; if one does, the picture is not read and the page says so.
+    /// An inline picture takes the colour space it names from the resources in
+    /// force where it is drawn: those of a form, an annotation's appearance, a
+    /// tiling pattern or a Type 3 glyph, when it has some, and not the page's.
+    /// Here the page's definition makes the code blank.
     #[test]
-    fn an_inline_picture_is_not_read_when_an_object_it_may_be_in_defines_its_colour_space_otherwise()
-     {
+    fn an_inline_picture_takes_its_colour_space_from_where_it_is_drawn() {
         let (dict, data) = pal_picture();
-        let page = pal(false);
+        let page = pal(true);
         let drawn = inline(&dict, &data);
         // What a glyph draws: the picture over its unit square.
         let glyph = format!("1000 0 d0\nq 1000 0 0 1000 0 0 cm\nBI {dict} ID {data} EI Q\n");
@@ -1640,8 +1906,8 @@ mod drawn {
             )
         };
         let text = "BT /F1 132 Tf 60 60 Td (a) Tj ET\n";
-        let file = |route: &str, same: bool| {
-            let own = format!("/Resources << {} >>", pal(!same));
+        let file = |route: &str| {
+            let own = format!("/Resources << {} >>", pal(false));
             let form = format!("/Type /XObject /Subtype /Form /BBox [0 0 300 300] {own}");
             match route {
                 "form" => page_pdf(
@@ -1696,79 +1962,13 @@ mod drawn {
             "type 3 font",
             "type 3 glyph",
         ] {
-            let same = read_whole(&file(route, true));
-            assert_eq!(same.payloads, [URL], "{route}, the same definition");
-            let other = read_whole(&file(route, false));
-            assert!(other.payloads.is_empty(), "{route}");
-            let unread = other.unread.unwrap_or_default();
-            assert!(unread.contains("inline picture"), "{route}: {unread:?}");
+            let f = read_whole(&file(route));
+            assert_eq!(f.payloads, [URL], "{route}");
+            assert_eq!((f.cut, f.unread), (None, None), "{route}");
         }
-    }
-
-    /// Looking for a colour space another object defines otherwise follows a
-    /// form once, however many names it has: a chain of forms that each name
-    /// the next twice is walked in a few steps, not in as many as there are
-    /// ways down it.
-    #[test]
-    fn the_colour_space_walk_follows_a_form_the_resources_name_twice_once() {
-        let forms = 20;
-        let mut objects: Vec<String> = (0..forms)
-            .map(|i| {
-                let next = 6 + i;
-                stream(
-                    &format!(
-                        "/Type /XObject /Subtype /Form /BBox [0 0 300 300] \
-                         /Resources << {} /XObject << /a {next} 0 R /b {next} 0 R >> >>",
-                        pal(false)
-                    ),
-                    "",
-                )
-            })
-            .collect();
-        objects.push(stream(
-            "/Type /XObject /Subtype /Form /BBox [0 0 300 300]",
-            "",
-        ));
-        let (dict, data) = pal_picture();
-        let file = page_pdf(
-            &inline(&dict, &data),
-            &format!("{} /XObject << /F 5 0 R >>", pal(false)),
-            "",
-            &objects,
-        );
-        let few = Settings {
-            max_draw_ops: Some(10_000),
-            ..unlimited()
-        };
-        let f = read_pdf(&file, &few);
-        assert_eq!(f.payloads, [URL]);
-        assert_eq!((f.cut, f.unread), (None, None));
-    }
-
-    /// What the walk looks at counts toward the page's shapes: a page that
-    /// names more forms than the limit lets it draw is cut, and says so, where
-    /// without the limit its picture is read.
-    #[test]
-    fn looking_for_a_colour_space_defined_otherwise_is_bounded_by_the_draw_ops() {
-        let names: String = (0..50).map(|i| format!("/F{i} 5 0 R ")).collect();
-        let (dict, data) = pal_picture();
-        let file = page_pdf(
-            &inline(&dict, &data),
-            &format!("{} /XObject << {names} >>", pal(false)),
-            "",
-            &[stream(
-                "/Type /XObject /Subtype /Form /BBox [0 0 300 300]",
-                "",
-            )],
-        );
-        let few = Settings {
-            max_draw_ops: Some(10),
-            ..unlimited()
-        };
-        let f = read_pdf(&file, &few);
-        assert!(f.payloads.is_empty());
-        assert!(f.cut.unwrap().contains("--max-qr-draw-ops"));
-        assert_eq!(read_whole(&file).payloads, [URL]);
+        // Under the page's own definition it shows nothing.
+        let blank = read_whole(&page_pdf(&drawn, &page, "", &[]));
+        assert!(blank.payloads.is_empty());
     }
 
     /// An inline picture that does not decode is not read, and the page says
@@ -1798,7 +1998,24 @@ mod drawn {
         assert_eq!(f.unread, None);
     }
 
-    /// A page with more shapes than the limit lets it have is not read whole.
+    /// A grey JPEG 2000 of 64 by 64 with a size of 32 in it, which fits a
+    /// limit that the whole one does not.
+    #[test]
+    fn an_inline_picture_decoded_smaller_is_not_taken_as_read() {
+        let jpx = "ff4fff510029000000000040000000400000000000000000000000400000004000000000\
+000000000001070101ff52000c00000001000204040001ff5c000a4040484850484850ff6400250001437265617465\
+64206279204f70656e4a5045472076657273696f6e20322e352e33ff90000a00000000001a0001ff93c7d40e115054\
+aff4c87f8080ffd9>";
+        let dict = "/W 64 /H 64 /BPC 8 /CS /G /F [/AHx /JPXDecode]";
+        let file = page_pdf(&inline(dict, jpx), "", "", &[]);
+        let mut limits = exav_unpack::Limits::default();
+        limits.max_buffer_bytes = 30_000;
+        let f = exav_render::qr::search("code.pdf", &file, None, &unlimited(), &limits).unwrap();
+        assert!(f.cut.unwrap().contains("--max-object-bytes"));
+    }
+
+    /// A page with more shapes than the limit lets it have is not searched
+    /// closely, and says so; a code large enough on it is read all the same.
     #[test]
     fn a_page_over_the_draw_ops_limit_is_cut_and_says_so() {
         let file = page_pdf(&squares(), "", "", &[]);
@@ -1807,7 +2024,7 @@ mod drawn {
             ..unlimited()
         };
         let f = read_pdf(&file, &few);
-        assert!(f.payloads.is_empty());
+        assert_eq!(f.payloads, [URL]);
         assert!(f.cut.unwrap().contains("--max-qr-draw-ops"));
         let enough = Settings {
             max_draw_ops: Some(100_000),
@@ -1837,17 +2054,17 @@ mod drawn {
         assert_eq!((f.payloads, f.cut), (vec![URL.to_string()], None));
     }
 
-    /// A code that needs more cells than the limit lets a grid have is not
-    /// read, and the search says why.
+    /// A place that needs more cells than the limit lets a grid have is not
+    /// searched closely, and the search says why; the whole page still is.
     #[test]
-    fn a_drawn_code_over_the_grid_cells_limit_is_not_read_and_says_so() {
+    fn a_drawn_code_over_the_grid_cells_limit_is_cut_and_says_so() {
         let file = page_pdf(&squares(), "", "", &[]);
         let small = Settings {
             max_grid_cells: Some(1000),
             ..unlimited()
         };
         let f = read_pdf(&file, &small);
-        assert!(f.payloads.is_empty());
+        assert_eq!(f.payloads, [URL]);
         assert!(f.cut.unwrap().contains("--max-qr-grid-cells"));
         let enough = Settings {
             max_grid_cells: Some(4000),
@@ -1859,6 +2076,319 @@ mod drawn {
     /// The seeds of `fuzz/seeds/qr_drawn`: a page for each way the tests above
     /// draw a code, and pages that hide a layer or a form, each read whole.
     /// Written, from the repository's root, with
+    /// Reads `file` and asserts it is cut for a reason naming `why`.
+    fn cut_for(file: &[u8], settings: &Settings, limits: &exav_unpack::Limits, why: &str) {
+        let f = exav_render::qr::search("code.pdf", file, None, settings, limits).unwrap();
+        let cut = f.cut.unwrap_or_default();
+        assert!(cut.contains(why), "{why}: {cut:?}");
+    }
+
+    fn deflated(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    #[test]
+    fn a_page_over_the_time_limit_is_cut_and_says_so() {
+        let file = page_pdf(&squares(), "", "", &[]);
+        let none = Settings {
+            max_millis: Some(0),
+            ..unlimited()
+        };
+        cut_for(&file, &none, &Default::default(), "--max-qr-millis");
+    }
+
+    #[test]
+    fn a_drawing_over_the_pixel_limit_is_cut_and_says_so() {
+        let file = page_pdf(&squares(), "", "", &[]);
+        let few = Settings {
+            max_pixels: Some(100),
+            ..unlimited()
+        };
+        cut_for(&file, &few, &Default::default(), "100-pixel limit");
+    }
+
+    #[test]
+    fn a_drawing_past_the_object_limit_is_cut_and_says_so() {
+        let file = page_pdf(&squares(), "", "", &[]);
+        let small = Settings {
+            max_buffer_bytes: 1000,
+            ..unlimited()
+        };
+        cut_for(&file, &small, &Default::default(), "object limit");
+    }
+
+    #[test]
+    fn the_inline_pictures_over_the_pixel_and_total_limits_are_cut() {
+        let data = format!("{}>", hex(&deflated(&[0; 100_000])));
+        let dict = "/W 100 /H 1000 /BPC 8 /CS /G /F [/AHx /Fl]";
+        let file = page_pdf(&inline(dict, &data), "", "", &[]);
+        let few = Settings {
+            max_pixels: Some(1000),
+            ..unlimited()
+        };
+        cut_for(&file, &few, &Default::default(), "--max-qr-pixels");
+        let mut limits = exav_unpack::Limits::default();
+        limits.max_extracted_bytes = 50_000;
+        cut_for(&file, &unlimited(), &limits, "--max-extracted-bytes");
+    }
+
+    /// A content stream that the walk by headers does not see (an object the
+    /// cross-reference table points into the data of another) is cut at
+    /// `--max-object-bytes` by the decoder, and the page says so.
+    #[test]
+    fn a_stream_cut_at_the_object_limit_is_said() {
+        let z = deflated(&vec![b' '; 4 << 20]);
+        let mut inner = format!(
+            "4 0 obj<</Length {}/Filter/FlateDecode>>\nstream\n",
+            z.len()
+        )
+        .into_bytes();
+        inner.extend_from_slice(&z);
+        inner.extend_from_slice(b"\nendstream\nendobj\n");
+        let mut file = b"%PDF-1.4\n".to_vec();
+        let mut at = Vec::new();
+        for body in [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>",
+        ] {
+            at.push(file.len());
+            file.extend_from_slice(format!("{} 0 obj{body}endobj\n", at.len()).as_bytes());
+        }
+        file.extend_from_slice(format!("6 0 obj<</Length {}>>\nstream\n", inner.len()).as_bytes());
+        at.push(file.len());
+        file.extend_from_slice(&inner);
+        file.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = file.len();
+        file.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for o in &at {
+            file.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        file.extend_from_slice(
+            format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let mut limits = exav_unpack::Limits::default();
+        limits.max_buffer_bytes = 1 << 20;
+        cut_for(&file, &unlimited(), &limits, "a stream of page 1");
+    }
+
+    /// Content that does not decode is not read, and the page says so.
+    #[test]
+    fn content_that_does_not_decode_is_said() {
+        let file = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".into(),
+            stream("/Filter /FlateDecode", "not deflated"),
+        ]);
+        let unread = read_whole(&file).unread.unwrap_or_default();
+        assert!(unread.contains("part of the content"), "{unread:?}");
+    }
+
+    /// Patterns whose cells are painted with the next one are followed to a
+    /// bound, on a thread with half the stack of a Windows main thread.
+    #[test]
+    fn tiling_patterns_nested_too_deep_are_said() {
+        let n = 200;
+        let extra: Vec<String> = (0..n)
+            .map(|i| {
+                let (resources, content) = if i + 1 < n {
+                    (
+                        format!("/Resources << /Pattern << /P1 {} 0 R >> >>", 6 + i),
+                        "/Pattern cs /P1 scn 10 10 30 30 re f",
+                    )
+                } else {
+                    (String::new(), "10 10 30 30 re f")
+                };
+                stream(
+                    &format!(
+                        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                         /BBox [0 0 50 50] /XStep 50 /YStep 50 {resources}"
+                    ),
+                    content,
+                )
+            })
+            .collect();
+        let file = page_pdf(
+            "/Pattern cs /P1 scn 10 10 30 30 re f\n",
+            "/Pattern << /P1 5 0 R >>",
+            "",
+            &extra,
+        );
+        let f = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || read_whole(&file))
+            .unwrap()
+            .join()
+            .unwrap();
+        let unread = f.unread.unwrap_or_default();
+        assert!(unread.contains("nests"), "{unread:?}");
+    }
+
+    /// A form that draws itself is left out, and the page says so.
+    #[test]
+    fn a_form_that_draws_itself_is_said() {
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 300] \
+             /Resources << /XObject << /Me 5 0 R >> >>",
+            "/Me Do",
+        );
+        let file = page_pdf("/Fm Do\n", "/XObject << /Fm 5 0 R >>", "", &[form]);
+        let unread = read_whole(&file).unread.unwrap_or_default();
+        assert!(unread.contains("nests"), "{unread:?}");
+    }
+
+    /// Where no shape is left out, nothing is said: a colour space nothing
+    /// defines, an object no resource names.
+    #[test]
+    fn what_takes_nothing_from_a_page_says_nothing() {
+        for extra in ["/Nowhere cs\n", "/Nobody Do\n", "/Nothing gs /Nowhere sh\n"] {
+            let content = format!("{extra}{}", squares());
+            let f = read_whole(&page_pdf(&content, "", "", &[]));
+            assert_eq!(f.payloads, [URL], "{extra}");
+            assert_eq!((f.cut, f.unread), (None, None), "{extra}");
+        }
+    }
+
+    /// A form that does not load is left out, and the page says so.
+    #[test]
+    fn a_form_that_does_not_load_is_said() {
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Filter /FlateDecode",
+            "0 0 10 10 re f",
+        );
+        let file = page_pdf("/Fm Do\n", "/XObject << /Fm 5 0 R >>", "", &[form]);
+        let unread = read_whole(&file).unread.unwrap_or_default();
+        assert!(unread.contains("could not be read"), "{unread:?}");
+    }
+
+    /// A form with no `/BBox` is drawn, clipped by nothing.
+    #[test]
+    fn a_code_in_a_form_with_no_box_is_read() {
+        let form = stream("/Type /XObject /Subtype /Form", &squares());
+        let file = page_pdf("/Fm Do\n", "/XObject << /Fm 5 0 R >>", "", &[form]);
+        let f = read_whole(&file);
+        assert_eq!(f.payloads, [URL]);
+        assert_eq!((f.cut, f.unread), (None, None));
+    }
+
+    /// A form drawn again is kept once in the scene: the search looks at each
+    /// place it is drawn at, not the first only.
+    #[test]
+    fn a_code_in_a_form_drawn_off_the_page_and_again_on_it_is_read() {
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 300]",
+            &squares(),
+        );
+        let content = "q 1 0 0 1 1000 0 cm /Fm Do Q /Fm Do\n";
+        let file = page_pdf(content, "/XObject << /Fm 5 0 R >>", "", &[form]);
+        assert_eq!(read_whole(&file).payloads, [URL]);
+    }
+
+    /// A letter that cannot be drawn hides no code.
+    #[test]
+    fn text_in_a_font_that_is_not_there_says_nothing_of_the_codes() {
+        let content = format!("{}BT /F9 12 Tf 10 10 Td (stand-in) Tj ET\n", squares());
+        let f = read_whole(&page_pdf(&content, "", "", &[]));
+        assert_eq!(f.payloads, [URL]);
+        assert_eq!((f.cut, f.unread), (None, None));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_or_is_damaged_or_screened_says_so() {
+        let f = read_whole(b"%PDF-1.4\nnothing here\n%%EOF\n");
+        let unread = f.unread.unwrap_or_default();
+        assert!(unread.contains("cannot be opened"), "{unread:?}");
+
+        // No table, and `<<` after `<<` ahead of the objects: the rebuild does
+        // not read all of them to the end.
+        let mut damaged = b"%PDF-1.4\n".to_vec();
+        damaged.extend_from_slice(&b"<< ".repeat(100_000));
+        for (n, body) in [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_string(),
+            stream("", &squares()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            damaged.extend_from_slice(format!("\n{} 0 obj\n{body}\nendobj", n + 1).as_bytes());
+        }
+        cut_for(&damaged, &unlimited(), &Default::default(), "is damaged");
+
+        let huge = "<< /Type /XObject /Subtype /Image /Width 100000 /Height 100000 \
+                    /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\n\
+                    stream\nx\nendstream";
+        let file = page_pdf(&squares(), "", "", &[huge.to_string()]);
+        cut_for(
+            &file,
+            &unlimited(),
+            &Default::default(),
+            "past the reading limits",
+        );
+    }
+
+    /// A page is read as a reader shows it too: decoy modules that a layer
+    /// hidden by default paints over the code do not keep it from being read.
+    #[test]
+    fn a_code_under_a_layer_hidden_by_default_is_read() {
+        let (n, dark) = dark_modules();
+        // Dark squares on every light module of the code.
+        let mut decoys = String::from("/OC /Off BDC 0 g\n");
+        for row in 0..n {
+            for column in 0..n {
+                if !dark.contains(&(column, row)) {
+                    let (x, y) = corner(n, (column, row));
+                    decoys += &format!("{x} {y} 4 4 re f\n");
+                }
+            }
+        }
+        decoys += "EMC\n";
+        let file = page_pdf(
+            &(squares() + &decoys),
+            "/Properties << /Off 5 0 R >>",
+            "/OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >>",
+            &["<< /Type /OCG /Name (off) >>".to_string()],
+        );
+        let f = read_whole(&file);
+        assert_eq!(f.payloads, [URL]);
+        assert_eq!((f.cut, f.unread), (None, None));
+    }
+
+    /// Coordinates, matrices, dashes and pattern steps of any size end, and
+    /// the code beside them is read.
+    #[test]
+    fn absurd_numbers_in_a_page_end() {
+        let huge = "1".to_string() + &"0".repeat(38);
+        let cell = stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] \
+             /XStep 0.000001 /YStep 100000000000",
+            "0 0 5 5 re f",
+        );
+        let content = format!(
+            "q {huge} 0 0 {huge} 0 0 cm 1 1 1 1 re f Q\n\
+             {huge} {huge} {huge} {huge} re f\n\
+             q [{huge} {huge}] 0 d 0 0 m {huge} 0 l S Q\n\
+             q [0.000001] 0 d 0 0 m 300 300 l S Q\n\
+             q /Pattern cs /P1 scn -{huge} -{huge} {huge} {huge} re f Q\n\
+             q {huge} w 0 0 m 1 1 l S Q\n{}",
+            squares()
+        );
+        let file = page_pdf(&content, "/Pattern << /P1 5 0 R >>", "", &[cell]);
+        let settings = Settings {
+            max_draw_ops: Some(100_000),
+            max_millis: Some(5000),
+            ..unlimited()
+        };
+        let limits = exav_unpack::Limits::default();
+        let f = exav_render::qr::search("code.pdf", &file, None, &settings, &limits).unwrap();
+        assert!(f.cut.is_some() || f.payloads == [URL], "{f:?}");
+    }
+
     /// `EXAV_DEBUG_WRITE_SEEDS=$PWD/fuzz/seeds/qr_drawn cargo test -p
     /// exav-render --features qr,text-pdf --test qr write_the_fuzz_seeds --
     /// --ignored`.

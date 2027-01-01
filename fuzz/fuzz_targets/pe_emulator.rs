@@ -25,6 +25,7 @@
 //!
 //! Seed corpus: `fuzz/corpus/pe_emulator/`, small packed PEs, so the mutator
 //! starts inside a stub rather than rediscovering the PE header.
+use exav_fuzz_support::alloc::bounded;
 use exav_pe_emu::{EmuLimits, unpack};
 use libfuzzer_sys::fuzz_target;
 
@@ -38,7 +39,8 @@ fuzz_target!(|data: &[u8]| {
         max_dump: 4 << 20,
         ..Default::default()
     };
-    let report = unpack(data, &limits);
+    // The address space and the dump above, and as much again for the rest.
+    let report = bounded(64 << 20, || unpack(data, &limits));
 
     // Whatever came back has to be self-consistent: the emulator promises that
     // an image it hands over parses as a PE, because the scanner treats it as

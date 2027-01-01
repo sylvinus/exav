@@ -26,7 +26,8 @@ YARA support lives **inside `exav-core`**, behind the default-on `yara` feature:
 ```
 crates/exav-core/src/yara/
   mod.rs        public API + `YaraDb` (DB integration, YARA.<id> naming, rejection accounting)
-  compiler.rs   yara-x-parser AST → owned IR lowering
+  parser/       tokenizer, parser and AST, vendored from yara-x-parser
+  compiler.rs   parser AST → owned IR lowering
   ir.rs         owned condition tree (`Cond`/`Value`) + the native tree-walk evaluator
   matcher.rs    string matching (Literal / Regex / Hex / Base64) → all (offset,length) matches
   scanner.rs    Rules / Scanner / ScanResults, rule references, global/private gating
@@ -45,7 +46,7 @@ and a consumer who wants YARA alone reaches it through `exav_core::yara`.
 Pipeline:
 
 ```
-source → yara-x-parser AST (borrows source) → lower to owned IR
+source → parser AST (borrows source) → lower to owned IR
        → Rules → Scanner: match strings over the buffer, then tree-evaluate each rule's condition
 ```
 
@@ -53,8 +54,9 @@ Because the parser AST is lifetime-bound to the source (`<'src>`), the compiler
 **lowers it into an owned IR** so `Rules` is `'static` and cacheable. That
 lowering (`compiler.rs`) is the bulk of the work.
 
-- **Front-end (reused):** the `yara-x-parser` crate (tokenizer + AST). It is the
-  light half of yara-x (no wasmtime). We do not reimplement the grammar.
+- **Front-end (reused):** yara-x's tokenizer, parser and AST, vendored in
+  [`parser/`](../crates/exav-core/src/yara/parser/README.md). It is the light
+  half of yara-x (no wasmtime). We do not reimplement the grammar.
 - **Strings (`matcher.rs`):** each pattern compiles to a matcher that returns
   **every** `(offset, length)` match, as required for `#a` (count), `@a[i]`
   (offset), `!a[i]` (length), `$a at N`, `$a in (a..b)`. Text patterns handle
@@ -113,8 +115,8 @@ as-is. Until then, the matcher and the `Cond` evaluator stay in `yara/`.
 ## Dependency footprint
 
 With the `yara` feature on, exav-core's YARA path adds only light, pure-Rust
-crates: `yara-x-parser` (which brings `bstr`), `regex-automata`, `base64` and
-`elf` (and reuses exav-core's existing hash/`crc32fast`/`memchr`). There is **no
+crates: `logos` (the lexer), `num-traits`, `bitflags`, `regex-automata`,
+`base64` and `elf` (and reuses exav-core's existing hash/`crc32fast`/`memchr`). There is **no
 wasmtime, no Cranelift, no `walrus`, no `rsa`**; the ~200-crate heavy subtree the
 old `yara-x` dependency pulled is gone. A non-`yara` build compiles all of this
 away.
@@ -129,6 +131,10 @@ string-ops/`matches`); `for … in`/`for … of`/`with`; integer reads
 (`filename`/`filepath`/`extension`); rule references; global/private rules; and
 the `pe`/`math`/`hash`/`string`/`time`/`elf`/`dotnet` modules.
 
+**Global rules** apply to the rules of their own source only (one rule file, or
+one `Compiler::add_source` call), where yara-x applies them to a namespace.
+A rule of a later source that names a rule so gated sees it as not matching.
+
 **External variables** are declared string-typed by default (`Compiler::new`
 pre-declares the five standard ones; `Compiler::define_external` adds more) and
 set per scan (`Scanner::set_global`; exav-core threads the filename from
@@ -142,13 +148,14 @@ mis-evaluated** (per exav's never-silent-incompleteness rule): the
 `macho`/`dex`/`cuckoo`/`androguard`/… modules; `include`; `floatN()` reads;
 a bare regexp used as a whole condition; `xor`/`base64` on a regexp pattern;
 the unimplemented `pe.` fields (`rich_signature`, `version_info`, resources,
-`signatures`, regexp `imports`/`exports` overloads); `dotnet.classes`; and
-`.len()` on a string (`pe.sections[0].name.len()`).
+`signatures`, regexp `imports`/`exports` overloads); and `.len()` on a string
+variable of `for` or `with`.
 
 `.len()` on an array or a map of a module (`pe.sections.len()`,
 `elf.dynsym.len()`, `dotnet.streams.len()`, also on an array bound by `for` or
 `with`) is a function of the engine, not of a module: it is the number of
-elements, 0 for an array the file does not have, and it takes no argument.
+elements, 0 for an array the file does not have, and it takes no argument. On a
+string of a module (`pe.sections[0].name.len()`) it is the number of bytes.
 
 ## The `elf` module
 
@@ -218,7 +225,8 @@ that is not UTF-8 replaced, then lowercased as text and sorted.
   symbols are not in yara-x and not here. It is undefined for a file that is
   not an ELF, for under 50 bytes of names, and when yara-x's TLSH gives nothing
   (see below).
-- The TLSH is `modules/tlsh.rs`, not the crate of `fuzzy`: yara-x gives a
+- The TLSH is `src/tlsh.rs`, shared with the fuzzy signatures, with a second
+  mode for this module: yara-x gives a
   digest for a sparse input (the reference wants more than half of its buckets
   used), and its search for the first and third quartile leaves them 0 for
   about one input in twenty. A first quartile of 0 shows as a 0 in the digest
@@ -228,7 +236,7 @@ that is not UTF-8 replaced, then lowercased as text and sorted.
 
 `tests/yara_difftest.rs` compares both functions with `yr` on 400 written
 files (`differential_elf_import_md5_and_telfhash`), and the unit tests of
-`modules/tlsh.rs` hold digests of `yr` for the quartile cases.
+`src/tlsh.rs` hold digests of `yr` for the quartile cases.
 
 ## The `pe` module: bounds of yara-x
 
@@ -254,8 +262,8 @@ yara-x, not the numbers of the tables:
   starts the resource. It is undefined for a resource of another file
   (`Implementation` not 0), for one that starts past the end of the directory,
   and when the directory is in no section; such a resource still counts in
-  `number_of_resources`. yara-x also gives `resources[].length`, which exav does
-  not.
+  `number_of_resources`. `resources[].length` is that length, undefined when
+  the data does not fit.
 
 ## The `dotnet` module on damaged assemblies
 
@@ -305,10 +313,10 @@ copies of assemblies; `tests/dotnet_damaged/mod.rs` holds a case for each, and
   gives values (TypeDef, Constant, ModuleRef, FieldRVA, AssemblyRef or
   ManifestResource) of more than 15,000 rows that is read, with a rule that
   imports `dotnet`, is marked incomplete (`LIMITS-EXCEEDED`), and the reason
-  names the bound.
-
-Not implemented, and compile errors in a rule: `dotnet.classes`,
-`dotnet.typelib`, `dotnet.assembly.culture` and `dotnet.resources[].length`.
+  names the bound. So is one past a bound of `classes`: a row past 15,000 that
+  another row names, a method of 1,000 parameters or more, a type nested more
+  than 16 deep or with a name over 16 KiB, or method signatures of more than
+  32 MiB in all.
 
 ## Rule-rejection accounting (never silent)
 
@@ -317,6 +325,19 @@ A real `.yar` feed may contain rules using unsupported constructs. exav compiles
 whole feed, and every rejection is recorded in `YaraDb.rejected` (name + reason)
 and logged (`WARN`) at database-build time. The coverage gap is always visible,
 never an invisibly-missing rule.
+
+A syntax error is handled the same way (`yara/cut.rs`): the rule that holds it
+is left out, with its line and the reason, and so is every rule that names it in
+its condition, directly or through others. The rest of the file works. Each one
+is printed at start. The whole file is dropped, and said to be, when the bad
+rule is `global` (without it, every other rule would match more than its author
+wrote) or when the file cannot be cut into rules around the error: text outside
+any rule, a comment or string left open, a misspelt `private` or `global`, a
+rule header inside the broken region.
+
+`yara` and `yr` refuse such a file whole. `yr compile --ignore-invalid-rules`
+skips bad rules and those that depend on them, which is the closest to what
+exav does.
 
 ## Condition step budget
 
@@ -394,6 +415,11 @@ How it works:
   (`xor`, whose bytes are transformed; `/a*/`, optional/alternation branches, `/.abc/`
   with no fixed prefix/suffix) the pattern is **ungated** and always scanned. On
   that vendor ruleset all 1437 patterns gated, 0 ungated, hence the speedup.
+- **Over an object not held in memory**, a regexp or hex pattern is followed by
+  a lazy DFA as the bytes are read. Where the pattern has a longest distance
+  from a match's start to one of its atoms, the sweep tells the DFA where the
+  atoms are and it skips the stretches no match can begin in, whether or not
+  the pattern begins with a literal.
 - Two independent matcher fixes: `anchored_matches` went **O(n²) → O(matches)**
   (leftmost-first unanchored sweep, same overlapping set), and literals use
   `memchr::memmem` SIMD search (advancing by 1 byte to keep YARA's overlapping
@@ -425,7 +451,8 @@ does not recompile.)
   test-yara-diff` fails instead when `yr` is not found or when
   `EXAV_DEBUG_YARA_CORPUS` (a directory of rule files, for the corpus suite
   below) is not set. CI, which has no corpus, runs `make test-yara-diff-rules`
-  with the `yr` release of the version of `yara-x-parser`.
+  with the `yr` release of the version of `yara-x-parser` in `Cargo.lock`, the
+  one the parser is vendored from.
 - **Corpus coverage** (`examples/yara_coverage.rs`,
   `tests/yara_coverage_difftest.rs`): the coverage and at-scale correctness
   measurement above.

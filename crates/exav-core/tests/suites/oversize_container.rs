@@ -160,6 +160,30 @@ fn an_oversize_streamed_container_or_member_is_a_limit() {
     }
 }
 
+/// A ZIP over the object limit that lost its end has the members that are left
+/// scanned, alone and in a gzip member.
+#[test]
+fn an_oversize_zip_cut_short_has_its_members_scanned() {
+    let build = |payload: Vec<u8>| {
+        let mut members = vec![("a.txt".to_string(), payload)];
+        members.extend((0..8).map(|i| (format!("{i}.bin"), noise(1500, i + 1))));
+        let mut zip = zip_deflated(&members);
+        zip.truncate(9000);
+        zip
+    };
+    let bad = build(exav_core::unpack::eicar().to_vec());
+    let good = build(b"hello".to_vec());
+    assert!(bad.len() as u64 > tiny_object_limit().limits.max_buffer_bytes);
+    let mut spilling = tiny_object_limit();
+    spilling.spill = Some(Arc::new(MemSpill::new()));
+    for opts in [tiny_object_limit(), spilling] {
+        assert_eq!(first_match(&bad, &opts), Got::Found);
+        assert_eq!(all_matches(&bad, &opts), Got::Found);
+        assert_eq!(first_match(&gzip_of(&bad), &opts), Got::Found);
+        assert_eq!(first_match(&good, &opts), Got::Clean);
+    }
+}
+
 /// A DMG is walked off its source, decompressing only what the filesystem
 /// reaches, so its files are scanned at any size.
 #[cfg(feature = "all-formats")]
@@ -306,6 +330,7 @@ enum Got {
     Clean,
     Limits(String),
     Unscannable(String),
+    Several(Vec<Verdict>),
     Other(String),
 }
 
@@ -345,6 +370,7 @@ fn all_matches(blob: &[u8], opts: &ScanOptions) -> Got {
         AllMatchOutcome::Complete => Got::Clean,
         AllMatchOutcome::LimitsExceeded(r) => Got::Limits(r),
         AllMatchOutcome::Unscannable(r) => Got::Unscannable(r),
+        AllMatchOutcome::Several(all) => Got::Several(all),
         other => Got::Other(format!("{other:?}")),
     }
 }
@@ -541,8 +567,15 @@ fn a_byte_split_set_in_a_tar_with_every_part_over_the_hold_limit_is_never_ok() {
                 ("first match", first_match(&tar, &opts)),
                 ("all matches", all_matches(&tar, &opts)),
             ] {
+                // Without a spill the all-matches walk names the views that
+                // were not made too, after the set.
                 let ok = match &got {
                     Got::Unscannable(r) => r.contains("could not be held for rejoining"),
+                    Got::Several(all) => {
+                        !spill
+                            && matches!(&all[0], Verdict::Unscannable { reason }
+                                if reason.contains("could not be held for rejoining"))
+                    }
                     _ => false,
                 };
                 if !ok {

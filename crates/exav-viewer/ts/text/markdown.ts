@@ -57,9 +57,12 @@ function unsafeChar(c: number): boolean {
 export function safeTarget(dest: string): string | null {
   if (dest.length === 0 || dest.length > 2048) return null;
   for (let i = 0; i < dest.length; i++) if (unsafeChar(dest.charCodeAt(i))) return null;
+  // What CommonMark percent-encodes and `URL` does not: a backslash would
+  // become a slash. After the host only, which is left as the browser reads it.
+  const host = /^[a-z][a-z0-9+.-]*:(?:\/\/[^/?#\\]*[/\\]?)?/i.exec(dest)?.[0] ?? "";
   let url: URL;
   try {
-    url = new URL(dest);
+    url = new URL(host + dest.slice(host.length).replace(/[\\[\]^|]/g, encodeURIComponent));
   } catch {
     return null;
   }

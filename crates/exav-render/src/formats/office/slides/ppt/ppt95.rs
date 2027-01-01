@@ -72,18 +72,17 @@ struct Rec<'a> {
 struct Recs<'a> {
     d: &'a [u8],
     p: usize,
-    n: usize,
 }
 
 fn recs(d: &[u8]) -> Recs<'_> {
-    Recs { d, p: 0, n: 0 }
+    Recs { d, p: 0 }
 }
 
 impl<'a> Iterator for Recs<'a> {
     type Item = Rec<'a>;
 
     fn next(&mut self) -> Option<Rec<'a>> {
-        if self.p + 16 > self.d.len() || self.n >= 1 << 20 {
+        if self.p + 16 > self.d.len() {
             return None;
         }
         let mut c = Cur::at(self.d, self.p);
@@ -94,7 +93,6 @@ impl<'a> Iterator for Recs<'a> {
         let start = self.p + 16;
         let end = start.saturating_add(len).min(self.d.len());
         self.p = end;
-        self.n += 1;
         Some(Rec {
             typ,
             flag,
@@ -125,7 +123,7 @@ fn find_all<'a>(r: &Rec<'a>, typ: u32, depth: u32, out: &mut Vec<Rec<'a>>) {
             out.push(k);
         }
         // A string is a record with the container flag but holds text.
-        if k.container() && k.typ != 0x0FBA && depth < 16 && out.len() < 4096 {
+        if k.container() && k.typ != 0x0FBA && depth < 16 {
             find_all(&k, typ, depth + 1, out);
         }
     }
@@ -167,7 +165,7 @@ pub(crate) fn read(stream: &[u8], budget: &mut Budget) -> Result<Presentation> {
     // The fonts, in the order the runs name them.
     let mut ents = vec![];
     find_all(&doc, 0x0FB7, 0, &mut ents);
-    for e in ents.iter().take(4096) {
+    for e in &ents {
         let name = e.data.get(28..60).unwrap_or(&[]);
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         r.fonts
@@ -292,13 +290,14 @@ impl Reader<'_> {
         budget: &mut Budget,
         depth: u32,
     ) -> Result<()> {
-        for k in list.kids().take(1 << 16) {
+        for k in budget.first(list.kids(), "drawings of a slide") {
             match k.typ {
                 0x0BB9 if depth < 16 => {
                     if let Some(inner) = k.child(0x0BB8) {
                         self.shapes(&inner, scheme, master, out, budget, depth + 1)?;
                     }
                 }
+                0x0BB9 => budget.cut_deep("groups of drawings", 16),
                 0x0BC0 | 0x0BC2 | 0x0BC4 => {
                     budget.shape(0)?;
                     out.extend(self.boxed(&k, scheme, master, budget)?);
@@ -410,19 +409,12 @@ impl Reader<'_> {
             h: ((f64::from(y1) - f64::from(y2)).abs() * MASTER_UNIT).round() as Emu,
             ..Xfrm::default()
         };
-        let (a, b) = (
-            (
-                (x1 - x1.min(x2)) as i64 * 100,
-                (y1 - y1.min(y2)) as i64 * 100,
-            ),
-            (
-                (x2 - x1.min(x2)) as i64 * 100,
-                (y2 - y1.min(y2)) as i64 * 100,
-            ),
-        );
+        let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(i64::from);
+        let at = |x: i64, y: i64| ((x - x1.min(x2)) * 100, (y - y1.min(y2)) * 100);
+        let (a, b) = (at(x1, y1), at(x2, y2));
         let path = Path {
-            w: (i64::from((x1 - x2).abs()) * 100).max(1),
-            h: (i64::from((y1 - y2).abs()) * 100).max(1),
+            w: ((x1 - x2).abs() * 100).max(1),
+            h: ((y1 - y2).abs() * 100).max(1),
             fill: false,
             stroke: true,
             cmds: vec![PathCmd::Move(a.0, a.1), PathCmd::Line(b.0, b.1)],
@@ -502,7 +494,7 @@ impl Reader<'_> {
             }
         }
         budget.alloc(chars.len() as u64 * 16)?;
-        let text: Vec<u8> = chars.iter().take(1 << 20).copied().collect();
+        let text: Vec<u8> = chars.to_vec();
         if text.iter().all(|&b| b == b'\r' || b == 0) {
             return Ok(None);
         }
@@ -517,6 +509,7 @@ impl Reader<'_> {
                 .map_or(text.len(), |i| start + i);
             let pp = run_at(&para_runs, &para_ends, start);
             let first = run_at(&char_runs, &char_ends, start).map(|p| self.run_props(p, scheme));
+            budget.alloc(size_of::<Paragraph>() as u64)?;
             let size = first.as_ref().and_then(|r| r.size).unwrap_or(1800);
             let props = self.para_props(pp, size, scheme);
             let mut runs: Vec<Run> = vec![];
@@ -531,10 +524,13 @@ impl Reader<'_> {
                         kind: RunKind::Text(prev),
                         props,
                     }) if *props == rp => prev.push_str(&s),
-                    _ => runs.push(Run {
-                        kind: RunKind::Text(s),
-                        props: rp,
-                    }),
+                    _ => {
+                        budget.alloc(size_of::<Run>() as u64)?;
+                        runs.push(Run {
+                            kind: RunKind::Text(s),
+                            props: rp,
+                        });
+                    }
                 }
                 i = stop;
             }
@@ -543,7 +539,7 @@ impl Reader<'_> {
                 runs,
                 end: first.unwrap_or_default(),
             });
-            if end >= text.len() || paras.len() >= 1 << 16 {
+            if end >= text.len() || !budget.item(paras.len(), "paragraphs of a text") {
                 break;
             }
             start = end + 1;
@@ -585,7 +581,7 @@ impl Reader<'_> {
             baseline: if flags & 0x400 != 0 {
                 Some(pos.clamp(-100, 100) * 1000)
             } else if flags & 0x800 != 0 {
-                Some(-pos.abs().clamp(0, 100) * 1000)
+                Some(-pos.saturating_abs().min(100) * 1000)
             } else {
                 None
             },
@@ -790,6 +786,67 @@ mod tests {
         v
     }
 
+    fn reader<'a>() -> Reader<'a> {
+        Reader {
+            fonts: vec![],
+            width: 5760,
+            height: 4320,
+            p: Presentation::default(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[test]
+    fn numbers_at_their_ends_do_not_overflow() {
+        let ends = [i32::MIN, i32::MAX, i32::MAX, i32::MIN];
+        let mut data = rec(0x0BC7, 0, 0, &ends.map(i32::to_le_bytes).concat());
+        let mut look = [0u8; 56];
+        look[7] = 0xFE;
+        data.extend(rec(0x0BBD, 0, 0, &look));
+        let line = Rec {
+            typ: 0x0BC6,
+            flag: 0xFFFF,
+            id: 0,
+            data: &data,
+        };
+        let shape = reader().line(&line, &DEFAULT_SCHEME).unwrap();
+        let ShapeKind::Sp(sp) = shape.kind else {
+            panic!("a line")
+        };
+        let Geometry::Custom(paths) = sp.geom else {
+            panic!("a path")
+        };
+        let all = i64::from(u32::MAX) * 100;
+        assert_eq!((paths[0].w, paths[0].h), (all, all));
+        // A subscript as far down as can be.
+        let mut props = [0u8; 20];
+        props[8..10].copy_from_slice(&0x800u16.to_le_bytes());
+        props[16..20].copy_from_slice(&i32::MIN.to_le_bytes());
+        let rp = reader().run_props(&props, &DEFAULT_SCHEME);
+        assert_eq!(rp.baseline, Some(-100_000));
+    }
+
+    /// A paragraph of one byte is held as a paragraph.
+    #[test]
+    fn paragraphs_count_in_the_memory_at_what_they_take() {
+        let mut chars = vec![b'\r'; 20_000];
+        chars.push(b'x');
+        let body = rec(0x07EE, 0, 53, &chars);
+        let data = rec(0x0FA2, 0xFFFF, 0, &rec(0x0FE0, 0xFFFF, 0, &body));
+        let t = Rec {
+            typ: 0x0FA1,
+            flag: 0xFFFF,
+            id: 0,
+            data: &data,
+        };
+        let within = |mib: u64| {
+            let mut budget = Budget::new(Limits::default().with_max_memory(mib << 20));
+            reader().text(&t, &DEFAULT_SCHEME, None, &mut budget).err()
+        };
+        assert_eq!(within(2), Some(Error::TooLarge("memory")));
+        assert_eq!(within(64), None);
+    }
+
     /// Counts that fill a `usize` (4 billion characters in a run on a 32-bit
     /// target): the characters left in a run are its end minus the place, not
     /// a sum of the start and the count that overflows.
@@ -859,13 +916,7 @@ mod tests {
             id: 0,
             data: &data,
         };
-        let mut reader = Reader {
-            fonts: vec![],
-            width: 5760,
-            height: 4320,
-            p: Presentation::default(),
-            _marker: std::marker::PhantomData,
-        };
+        let mut reader = reader();
         let mut budget = Budget::new(Limits::default());
         PROBES.with(|c| c.set(0));
         let text = reader

@@ -474,7 +474,9 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
                         "R" => row = coord(v, MAX_ROW),
                         "C" => col = coord(v, MAX_COL),
                         "M" => {
-                            if let Ok(t) = v.trim().parse::<f64>() {
+                            if let Ok(t) = v.trim().parse::<f64>()
+                                && t.is_finite()
+                            {
                                 let h = (t / 20.0).clamp(0.0, 409.0);
                                 match row {
                                     Some(r) => {
@@ -527,6 +529,8 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
                                     font.size = s
                                         .trim()
                                         .parse::<f64>()
+                                        .ok()
+                                        .filter(|t| t.is_finite())
                                         .map_or(10.0, |t| (t / 20.0).clamp(1.0, 409.0));
                                 } else if let Some(s) = g.strip_prefix('S') {
                                     font.bold = s.contains('B');
@@ -718,6 +722,11 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
                 Some(a1) => formula = Some(a1.into_boxed_str()),
                 None => bad_formulas += 1,
             }
+        }
+        if base.is_some() {
+            // What a record shares is held again by each cell.
+            let shared = value.text_len() + formula.as_ref().map_or(0, |f| f.len());
+            budget.alloc(shared as u64)?;
         }
         if let (Some((r2, c2)), true) = (d.array, formula.is_some()) {
             sheet.arrays.insert(

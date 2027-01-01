@@ -4,11 +4,7 @@ import init, { officeFormat, zipTail } from "../../wasm/exav_viewer_sniff.js";
 import { serve } from "../core/worker-host.js";
 import type { ZipRequest, ZipTailRead } from "./zip-engine.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<ZipRequest, ZipTailRead | string>(async (request) => {
-  ready ??= init();
-  await ready;
+serve<ZipRequest, ZipTailRead | string>(init, async (request) => {
   if ("bytes" in request) return { value: officeFormat(request.converter, new Uint8Array(request.bytes), new Uint8Array(request.names)) };
   const read = zipTail(new Uint8Array(request.tail), request.size);
   try {

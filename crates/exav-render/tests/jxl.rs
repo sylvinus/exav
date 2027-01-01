@@ -269,20 +269,37 @@ fn the_callers_budget_is_the_decoders_limit() {
     }
 }
 
+/// Three extra channels: alpha, depth and a selection mask (`cjxl -d 0` from a
+/// PAM of 8x8, each pixel (32x, 32y, 100) under an opaque alpha). Their number
+/// is no limit; the memory they take is counted.
+#[test]
+fn extra_channels_are_held_by_the_memory_budget_only() {
+    let data = fixture("extra-channels.jxl");
+    let p = decode_any(&data, DECODE_MAX).unwrap();
+    assert_eq!((p.width, p.height, p.channels), (8, 8, Channels::Rgba));
+    assert_eq!(&u8s(&p)[4 * 9..4 * 10], [32, 32, 100, 255]);
+    // 64 pixels of 31 bytes.
+    assert_eq!(
+        decode(&data, Format::Jxl, 64 * 31 - 1).map(|_| ()),
+        Err(Error::TooLarge)
+    );
+}
+
 /// A decoder this size on hostile bytes: cut short and damaged at many places,
 /// every file ends in a pixel result or an error, with no panic (which
 /// `decode` would report as `Undecodable`, so the hook watches for one).
 #[test]
 fn damaged_files_are_errors_not_panics() {
-    watch_panics();
-    for file in [
+    let files = [
         "rgb-lossless.jxl",
         "rgb-lossy.jxl",
         "rgb-lossy-e3.jxl",
         "rgba-lossless.jxl",
         "grey-lossless.jxl",
         "rgb-container.jxl",
-    ] {
+    ];
+    let check = |file: &str| {
+        watch_panics();
         let data = fixture(file);
         for cut in (0..data.len()).step_by(7) {
             let _ = decode_any(&data[..cut], 64 << 20);
@@ -296,5 +313,11 @@ fn damaged_files_are_errors_not_panics() {
                 assert!(!panicked(), "{file}: byte {at} xor {flip:#x}");
             }
         }
-    }
+    };
+    std::thread::scope(|s| {
+        for file in files {
+            let check = &check;
+            s.spawn(move || check(file));
+        }
+    });
 }

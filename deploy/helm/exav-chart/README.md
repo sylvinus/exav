@@ -252,11 +252,11 @@ readiness probes. This checks a protocol answer, not only a TCP accept.
 
 The probe asks a health listener, not the scan port. The chart sets
 `EXAV_LISTEN_HEALTH` to `probes.healthListen` (`clamd://127.0.0.1:3311`), and
-`--ping` probes that address when the environment names one. A scan worker
-answers a `PING` only between jobs, so with every worker in a long scan a ping
-to the scan port waits, times out, and the liveness probe restarts a pod that is
-only busy, losing the scans in progress. The health listener waits for no
-worker. It binds only after the signatures are loaded, so the startup and
+`--ping` probes that address when the environment names one. The scan port holds
+no more than its `?max-connections=`, so a ping to a full one waits, times out,
+and the liveness probe restarts a pod that is only busy, losing the scans in
+progress. The health listener has connections of its own and needs no worker. It
+binds only after the signatures are loaded, so the startup and
 readiness probes fail until the pod is serving, as the scan port did.
 
 The chart keeps an exec probe over an `httpGet` on `/healthz` for three reasons.
@@ -301,12 +301,23 @@ the image `CMD`.
 waits for another container to fill `/var/lib/exav`.
 
 A signature hot reload keeps the listener open, so it does not fail a
-readiness probe. The daemon replaces the workers at once, so a scan in
-flight loses its connection.
+readiness probe. New workers take the new signatures, and a scan in flight
+finishes on the old ones.
 
-A SIGTERM stops all in-flight scans at once; the daemon does not wait for
-them to finish. `terminationGracePeriodSeconds` is 30 by default. A scan
-that is in progress at shutdown does not complete.
+## Shutdown
+
+On SIGTERM exav takes no new connections, closes the idle ones, finishes the
+scans in progress and exits. It waits 8 seconds at most
+(`EXAV_SHUTDOWN_WAIT_SECS`, set it through `extraEnv`); a scan still running
+then is answered with `ERROR`, or `503` over ICAP.
+
+Kubernetes removes a terminating pod from the Service at the same time as it
+signals it, so for a moment clients are still sent to a pod that would refuse
+them. The chart's `preStop` sleep (`preStopSleepSeconds`, 5) delays the SIGTERM
+for that. The `sleep` hook needs Kubernetes 1.30; on an older cluster the chart
+leaves it out, and a rolling update can refuse a few connections.
+
+Keep `terminationGracePeriodSeconds` (30) above the sleep plus the wait.
 
 ## Security posture
 
@@ -484,7 +495,8 @@ each time.
 | `probes.readiness.periodSeconds` | int | `10` | Seconds between readiness probe checks. |
 | `probes.readiness.timeoutSeconds` | int | `5` | Seconds before a readiness probe check times out. |
 | `probes.readiness.failureThreshold` | int | `3` | Consecutive readiness probe failures before the pod is marked not ready. |
-| `terminationGracePeriodSeconds` | int | `30` | Seconds the pod gets to shut down after SIGTERM. |
+| `terminationGracePeriodSeconds` | int | `30` | Seconds the pod gets to shut down, the pre-stop sleep included. |
+| `preStopSleepSeconds` | int | `5` | Seconds the pod keeps serving before SIGTERM. Kubernetes 1.30 or later. `0` turns it off. See [Shutdown](#shutdown). |
 | `updateStrategy` | object | `{}` | Deployment update strategy. Empty object computes a default from persistence and accessModes. |
 | `podDisruptionBudget.enabled` | bool | `false` | Create a PodDisruptionBudget. |
 | `podDisruptionBudget.minAvailable` | int | `1` | Minimum available pods. Set at most one of `minAvailable` and `maxUnavailable`. A `null` value counts as unset. With `replicaCount: 1`, a value of 1 blocks node drains. |

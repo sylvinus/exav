@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     } else {
         Format::Fods
     };
-    if let Ok(c) = convert(data, format, &limits) {
+    if let Ok(c) = sheets_check::held(&limits, || convert(data, format, &limits)) {
         sheets_check::xlsx(&c.xlsx, &limits);
     }
 });

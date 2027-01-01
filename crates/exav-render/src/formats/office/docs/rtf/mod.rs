@@ -46,6 +46,10 @@ pub(crate) enum Dest {
     Bookmark(bool),
     LevelNumbers,
     Upr,
+    /// A property of a shape: only the picture of `pib` is read.
+    ShapeProp,
+    /// The name of that property.
+    PropName,
 }
 
 impl Dest {
@@ -66,6 +70,12 @@ pub(crate) struct St {
     pub ilvl: u32,
     pub intbl: bool,
     pub dest: Dest,
+    /// The group set its destination itself: its end is the destination's.
+    pub own: bool,
+    /// In a shape: the pictures read before it.
+    pub shape: Option<u32>,
+    /// Text under a tracked change: whether deleted.
+    pub revision: Option<bool>,
     pub uc: u32,
     pub cp: u16,
     pub tab_kind: TabKind,
@@ -88,6 +98,9 @@ impl St {
             ilvl: 0,
             intbl: false,
             dest: Dest::Body,
+            own: false,
+            shape: None,
+            revision: None,
             uc: 1,
             cp,
             tab_kind: TabKind::Left,
@@ -164,7 +177,8 @@ struct TblState {
     rows: Vec<RowIn>,
     cells: Vec<CellIn>,
     cur: Vec<Block>,
-    cell_defs: Vec<CellDef>,
+    /// The table's properties: those of its first row.
+    props: Option<TableProps>,
 }
 
 #[derive(Default)]
@@ -206,6 +220,8 @@ pub(crate) struct Parser<'a> {
     pub next_bookmark: u32,
     pub bookmarks: HashMap<String, u32>,
     pub pict: Option<pict::Pict>,
+    /// Pictures put in the text so far.
+    pub pictures: u32,
     pub note_endnote: bool,
     pub color_cur: [i32; 3],
     pub color_any: bool,
@@ -254,6 +270,7 @@ pub(crate) fn read(input: &[u8], budget: &mut Budget) -> Result<Document> {
         next_bookmark: 1,
         bookmarks: HashMap::new(),
         pict: None,
+        pictures: 0,
         note_endnote: false,
         color_cur: [0; 3],
         color_any: false,
@@ -281,6 +298,13 @@ impl Parser<'_> {
         }
         let n = self.stack.len();
         &mut self.stack[n - 1]
+    }
+
+    /// The innermost group's state, for the group to set its destination.
+    fn enter(&mut self) -> &mut St {
+        let st = self.top();
+        st.own = true;
+        st
     }
 
     fn run(&mut self) -> Result<()> {
@@ -313,6 +337,7 @@ impl Parser<'_> {
                         Some(s) => {
                             let mut c = s.clone();
                             c.story_pushed = false;
+                            c.own = false;
                             c
                         }
                         None => St::new(self.default_cp),
@@ -427,9 +452,8 @@ impl Parser<'_> {
         } else {
             Color::Auto
         };
-        if self.colors.len() < 1024 {
-            self.colors.push(c);
-        }
+        self.charge(size_of::<Color>());
+        self.colors.push(c);
         self.color_cur = [0; 3];
         self.color_any = false;
     }
@@ -465,12 +489,12 @@ impl Parser<'_> {
                         {
                             f.name = name;
                         }
-                        self.top().dest = Dest::FontTable;
+                        self.enter().dest = Dest::FontTable;
                     }
                     None => self.buf.push_str(s),
                 }
             }
-            Dest::StyleEntry(_) | Dest::Bookmark(_) => self.buf.push_str(s),
+            Dest::StyleEntry(_) | Dest::Bookmark(_) | Dest::PropName => self.buf.push_str(s),
             Dest::FldInst => {
                 if let Some(f) = self.fields.last_mut() {
                     f.instr.push_str(s);
@@ -514,7 +538,10 @@ impl Parser<'_> {
             _ => 0,
         };
         self.charge(text);
-        let rp = self.top().chp.clone();
+        let mut rp = self.top().chp.clone();
+        if let Some(deleted) = self.top().revision {
+            rp.revision(deleted);
+        }
         let content = self.content_mut();
         if let Some(Inline::Run(r)) = content.last_mut()
             && r.props == rp
@@ -569,7 +596,7 @@ impl Parser<'_> {
                     Some(Tok::Word(w, n)) => {
                         let known = words::star_destination(self, w, n);
                         if !known {
-                            self.top().dest = Dest::Skip;
+                            self.enter().dest = Dest::Skip;
                         }
                     }
                     _ => self.lex.p = save,
@@ -601,6 +628,9 @@ impl Parser<'_> {
         let Some(st) = self.stack.pop() else {
             return Ok(());
         };
+        if !st.own {
+            return Ok(());
+        }
         match &st.dest {
             Dest::FontEntry(n) => {
                 let name = self.buf.trim().trim_end_matches(';').trim().to_string();
@@ -699,7 +729,7 @@ impl Parser<'_> {
                 rows: vec![],
                 cells: vec![],
                 cur: vec![],
-                cell_defs: vec![],
+                props: None,
             });
             t.cur.push(b);
             return Ok(());
@@ -738,9 +768,7 @@ impl Parser<'_> {
         if t.rows.is_empty() {
             return;
         }
-        let first = t.cell_defs.first().cloned();
-        let _ = first;
-        let table = grid::build(t.rows, TableProps::default());
+        let table = grid::build(t.rows, t.props.unwrap_or_default());
         self.story().blocks.push(Block::Table(table));
     }
 
@@ -765,7 +793,7 @@ impl Parser<'_> {
             rows: vec![],
             cells: vec![],
             cur: vec![],
-            cell_defs: vec![],
+            props: None,
         });
         let content = std::mem::take(&mut t.cur);
         t.cells.push(CellIn {
@@ -781,13 +809,23 @@ impl Parser<'_> {
         if self.story().para.is_some() {
             self.close_para(false)?;
         }
-        let def = self.row.clone();
+        // A row takes the definitions of the cells it has, and leaves the
+        // others uncopied: the definition can be longer, for many rows.
+        let filled = self
+            .story()
+            .table
+            .as_ref()
+            .map_or(0, |t| t.cells.len() + usize::from(!t.cur.is_empty()));
+        let defined = std::mem::take(&mut self.row.cells);
+        let mut def = self.row.clone();
+        def.cells = defined.iter().take(filled).cloned().collect();
+        self.row.cells = defined;
         let story = self.story();
         let t = story.table.get_or_insert_with(|| TblState {
             rows: vec![],
             cells: vec![],
             cur: vec![],
-            cell_defs: vec![],
+            props: None,
         });
         let mut cells = std::mem::take(&mut t.cells);
         if !t.cur.is_empty() {
@@ -868,7 +906,21 @@ impl Parser<'_> {
             let last = row.edges.last().copied().unwrap_or(0);
             row.edges.push(last + 1000);
         }
-        t.cell_defs = def.cells.clone();
+        t.props.get_or_insert_with(|| {
+            // `\trgaph` is half the space between the text of two cells.
+            let gap = Some(def.gap).filter(|g| *g > 0);
+            TableProps {
+                indent: Some(def.left).filter(|l| *l != 0),
+                borders: def.borders,
+                cell_margins: Margins {
+                    left: gap,
+                    right: gap,
+                    ..Margins::default()
+                },
+                bidi: def.bidi,
+                ..TableProps::default()
+            }
+        });
         t.rows.push(row);
         Ok(())
     }
@@ -959,8 +1011,7 @@ impl Parser<'_> {
             return Ok(vec![]);
         }
         self.close_para_in_story()?;
-        let mut s = self.stories.pop().unwrap_or_default();
-        let _ = &mut s;
+        let s = self.stories.pop().unwrap_or_default();
         let mut t = Story {
             blocks: s.blocks,
             para: None,

@@ -69,10 +69,10 @@ members, and nesting is the same step applied to what comes out.
     <text x="395" y="64" text-anchor="middle">start · end · a search</text>
     <text x="24" y="218">decoded as it is read: a reader,</text>
     <text x="24" y="236">nothing resident but what is read</text>
-    <text x="24" y="254">zip · tar · cab · iso · gzip · …</text>
+    <text x="24" y="254">zip · tar · 7z · rar · iso · ole · gzip · …</text>
     <text x="390" y="218">read whole, bounded before it is</text>
     <text x="390" y="236">allocated, up to --max-object-bytes</text>
-    <text x="390" y="254">rar · 7z · ole · pdf · chm · …</text>
+    <text x="390" y="254">pdf · arj · arc · zoo · …</text>
     <text x="395" y="408" text-anchor="middle">metadata, content, same Budget</text>
     <text x="395" y="444" text-anchor="middle">one Budget for the whole tree, not per container</text>
     <text x="757" y="120" text-anchor="end">each member re-enters</text>
@@ -134,11 +134,12 @@ sets each; the crate's, the command's and the WebAssembly package's are under
 Reserving first keeps the peak bounded: a "1 GB from 4 KB" member never
 allocates 1 GB and then gets rejected.
 
-`exav-unpack` itself never writes to disk. The scanner may write a member too
-large to hold to a temporary file (see
-[Streaming & memory](/scanner/concepts/streaming-memory/)). That file is created with
-`O_EXCL`, mode `0600`, under a name exav chooses, never the member's path, so
-zip-slip, path traversal and symlink attacks still have nowhere to write.
+The `exav-unpack` library writes no member under its own path (the
+[command](/unpack/cli/) extracts, under rules of its own). The scanner may write
+a member too large to hold to a temporary file (see
+[Streaming & memory](/scanner/concepts/streaming-memory/)). That file has mode
+`0600` and, on Linux, no name (`O_TMPFILE`); elsewhere exav creates it under a
+random name of its own, never the member's path, so zip-slip, path traversal and symlink attacks still have nowhere to write.
 
 ## Containers have two indexes
 
@@ -204,7 +205,7 @@ If nothing matches, the verdict is `OK`. exav is not a file-integrity validator:
 a scan is `PARTIAL` only when bytes present in the file were not read. When a
 stream runs out of input at the end of the file, every byte that exists was
 decoded and scanned, and the missing tail is absent rather than hidden. The same
-holds for a bzip2, Zstandard, xz or lzip file cut short, and for the last member
+holds for a bzip2, Zstandard, xz, lzip or `.lzma` file cut short, and for the last member
 of a ZIP, NSIS, EGG, ALZ, XAR, SWF, HWP 3.0 or UPX file cut short, or the last
 grain or cluster of a VMDK or qcow2 image. bzip2 and Zstandard decode by block,
 so the block the cut falls in gives nothing: its content went with the cut.
@@ -252,8 +253,8 @@ is caught by name even when its content is unreadable.
 exav decrypts ZIP, 7z, RAR, DMG, PDF, Office and garbled ARJ members; the
 schemes are listed in [Supported formats](/unpack/formats/#encryption-support).
 Office documents are tried with `VelvetSweatshop`, Excel's built-in default
-password, and ZIP and RAR archives with a short list of passwords malware
-distribution uses (`infected`, `virus`, …), so neither needs configuration.
+password, and ZIP, RAR and ARJ archives with a short list of passwords malware
+distribution uses (`infected`, `virus`, …), so none needs configuration.
 `--passwords` and ClamAV `.pwdb` databases add your own.
 
 An archive that stays encrypted is still a signal: "this member is encrypted" can

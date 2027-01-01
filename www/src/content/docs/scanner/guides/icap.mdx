@@ -71,7 +71,8 @@ the host's RAM can back). See [Limits](/scanner/reference/limits/).
 The ICAP listener is a dedicated child of the supervisor, sharing the loaded
 database copy-on-write. It gets its own process rather than a pool slot because
 ICAP connections are keep-alive and long-lived, and idle proxy connections would
-otherwise occupy every worker. The child parses the requests, receives each
+otherwise occupy every worker; the clamd connections are held the same way, by a
+child of their own. The child parses the requests, receives each
 body (in memory up to `--spill-threshold-bytes`, in a temporary file past it),
 and answers. It hands only the scan to a worker, which takes it as a job and
 scans it under the limits of any other job. ICAP and clamd share the workers: a
@@ -79,8 +80,8 @@ burst of clamd scans delays ICAP's, and the other way round.
 
 The time the client takes to send an object is not part of the scan: the child
 receives the object first, bounded by `?request-secs=` (600 s by default), and
-`--max-scan-secs` starts when a worker takes the job. A preview's head is scanned
-early, as a small job of its own.
+`--max-scan-secs` starts when a worker takes the job. A preview is not scanned on
+its own: exav asks for the rest of the object and scans it whole.
 
 What the proxy gets when a scan does not simply finish:
 
@@ -125,23 +126,6 @@ adaptation_access exav_req allow all
 
 Keep `bypass=off`: with `bypass=on`, a scanner that is down lets traffic through
 unscanned.
-
-### Compressed pages
-
-exav scans a body as it was sent and does not read its `Content-Encoding`. A body
-in `gzip` or `zstd` is unpacked all the same, because exav knows those formats. A
-body in `br` (Brotli) or `deflate` is not: only the compressed bytes are scanned,
-and the answer can be `OK`. Have the proxy ask servers for uncompressed bodies, in
-Squid:
-
-```ini
-request_header_access Accept-Encoding deny all
-request_header_replace Accept-Encoding identity
-```
-
-Every client can read such a body, which is not so of `gzip`: Squid would hand it
-to a client that did not ask for it. A server can still answer in another
-encoding.
 
 ## Verdict mapping
 
@@ -191,6 +175,29 @@ The object is still blocked, but a client that reads only `X-Infection-Found` wi
 report it as clean. Use this only when every client reads the response body or
 `X-Exav-Category`.
 </Aside>
+
+## Compressed bodies
+
+A body with a `Content-Encoding` is scanned as it came and decoded. exav reads
+`gzip`, `deflate`, `br` (RFC 7932, not large-window streams) and `zstd`, and
+several of them applied in turn. Any other coding, or a body that does not
+decode to its end, is `UNSCANNABLE`, which is blocked by default.
+
+Decoding stops at `--max-extracted-bytes`, `--max-input-bytes`,
+`--max-compression-ratio` (past `--max-object-bytes`) and `--max-unpack-depth`
+codings.
+
+## Web forms
+
+The files of a `multipart/form-data` request (`REQMOD`) are each scanned as an
+object of its own, as the members of an archive are and under the same limits,
+beside the body as a whole. A compressed body is decoded first. The log line of
+a block names the file the detection is in.
+
+A form that cannot be fully split is `PARTIAL`: no or a repeated boundary, no
+closing delimiter, more parts than `--max-members`, or a line that starts as
+the delimiter and is not one. A form that a client cuts across several
+requests (a resumable or chunked upload) is scanned request by request.
 
 ## Delivering what exav could not examine
 
@@ -269,7 +276,7 @@ to `--max-spill-bytes`) and scanned like a file, so the limits that apply are
 the same as for every other input: `--max-input-bytes` (unset by default, the
 `clamscan --max-filesize` equivalent), the spill ceilings, and
 `--max-object-bytes`, past which the checks that parse an object whole (PE
-structure, RAR, OLE) do not run (see
+structure, PDF) do not run (see
 [Streaming & memory](/scanner/concepts/streaming-memory/)). Past `--max-input-bytes` or
 a spill ceiling the object is `LIMITS-EXCEEDED`, and past `--max-object-bytes`
 too when one of those checks applied, unless something was found. Never quietly
@@ -350,19 +357,21 @@ at least N`). The clamd listener drains `INSTREAM` the same way (see
 
 ## Caching and the `ISTag`
 
-ICAP clients cache results against the `ISTag`. exav derives it from its version
-and the loaded signature set (database version, build time, signature count), so
-a reload changes the tag and invalidates cached verdicts downstream. Signatures
+ICAP clients cache results against the `ISTag`. exav derives it from its version,
+a fingerprint of the signature files and the settings that change an answer, so
+an edited signature changes the tag at the reload and invalidates cached verdicts
+downstream. Servers with the same version, files and settings give the same tag;
+a folder and the `.exavdb` built from it do not. Signatures
 hot-reload as in [daemon mode](/scanner/guides/daemon/#hot-reloading-signatures).
 
 ## What `OPTIONS` advertises
 
 ```http
 ICAP/1.0 200 OK
-Server: exav/0.0.4
+Server: exav/0.0.5
 ISTag: "exav-ae0b21d4572e711f"
 Methods: REQMOD, RESPMOD
-Service: exav/0.0.4 ICAP service
+Service: exav/0.0.5 ICAP service
 Allow: 204
 Max-Connections: 100
 Preview: 4096
@@ -374,8 +383,6 @@ Encapsulated: null-body=0
 
 ## Not implemented yet
 
-* **`Content-Encoding`**: a body in `br` or `deflate` is scanned compressed
-  ([Compressed pages](#compressed-pages)).
 * **Trickling** (`SendPercentData` / `StartSendPercentDataAfter`): c-icap can send
   part of a body while scanning so a slow download does not time out. exav
   buffers the whole object first.

@@ -40,9 +40,8 @@ export interface Engine {
 export const ENGINES: Readonly<Record<string, Engine>> = {
   pdf: {
     formats: ["pdf"],
-    entries: ["ts/pdf/", "node_modules/pdfjs-dist/"],
-    files: ["pdfjs.worker.js", "exav-viewer/pdfjs/**"],
-    notices: ["pdfjs-dist"],
+    entries: ["ts/pdf/renderer.ts", "ts/pdf/exav/"],
+    files: ["exav.worker.js", "exav_viewer_pdf_bg.wasm", "fonts/**", "licenses/fonts/**"],
   },
   image: {
     formats: ["image"],
@@ -61,6 +60,8 @@ export const ENGINES: Readonly<Record<string, Engine>> = {
   meshes: { formats: [], files: ["model.worker.js", "exav_viewer_model_bg.wasm"] },
   meshes3mf: { formats: [], files: ["threemf.worker.js", "exav_viewer_threemf_bg.wasm"] },
   ifc: { formats: ["ifc"], needs: ["three", "meshes"], entries: ["ts/ifc/"] },
+  // STEP draws with IFC's renderer.
+  step: { formats: ["step"], needs: ["ifc"], entries: ["ts/step/"] },
   model: { formats: ["stl", "obj", "ply", "gltf"], needs: ["three", "meshes"], entries: ["ts/model/models.ts"] },
   model3mf: { formats: ["3mf"], needs: ["three", "meshes3mf"], entries: ["ts/model/threemf.ts"] },
   // exav's detection of what a file is, which tells the host what a file is
@@ -68,13 +69,13 @@ export const ENGINES: Readonly<Record<string, Engine>> = {
   // page asks where a DOCX or a PPTX ends and how large it is: one module, in
   // a worker for each call. In every frame.
   sniff: { formats: [], files: ["sniff.worker.js", "exav_viewer_sniff_bg.wasm"] },
-  // The page the Office viewers share, its worker that reads a ZIP's
-  // directory, and their licence.
-  office: { formats: [], needs: ["sniff"], entries: ["ts/office/renderer.ts"], files: ["zip.worker.js"], notices: ["@silurus/ooxml"] },
-  docx: { formats: ["docx"], needs: ["office"], entries: ["node_modules/@silurus/ooxml/dist/docx.mjs"], files: ["docx_parser_bg.wasm"] },
+  // The views of the Office files, the worker that reads a ZIP's directory, and
+  // the fonts the files are laid out with.
+  office: { formats: [], needs: ["sniff"], entries: ["ts/office/exav/"], files: ["zip.worker.js", "fonts/**", "licenses/fonts/**"] },
+  docx: { formats: ["docx"], needs: ["office"], files: ["word.worker.js", "exav_viewer_office_docx_bg.wasm"] },
   // A CSV is made an XLSX by the worker that has the table module.
-  xlsx: { formats: ["xlsx", "csv"], needs: ["office"], entries: ["node_modules/@silurus/ooxml/dist/xlsx.mjs"], files: ["table.worker.js", "exav_viewer_table_bg.wasm", "xlsx_parser_bg.wasm"] },
-  pptx: { formats: ["pptx"], needs: ["office"], entries: ["node_modules/@silurus/ooxml/dist/pptx.mjs"], files: ["pptx_parser_bg.wasm"] },
+  xlsx: { formats: ["xlsx", "csv"], needs: ["office"], files: ["table.worker.js", "exav_viewer_table_bg.wasm", "sheet.worker.js", "exav_viewer_office_xlsx_bg.wasm"] },
+  pptx: { formats: ["pptx"], needs: ["office"], files: ["deck.worker.js", "exav_viewer_office_pptx_bg.wasm"] },
   // A file the external converter converts is shown as a PDF or an XLSX, so
   // these two come with every converted format where one is set.
   convert: {
@@ -86,6 +87,10 @@ export const ENGINES: Readonly<Record<string, Engine>> = {
   slides: { formats: ["ppt", "odp", "keynote", "odg", "visio"], needs: ["convert", "pptx"], shows: ["pptx"], files: ["slides.worker.js", "exav_viewer_slides_bg.wasm"] },
   docs: { formats: ["rtf", "doc", "odt", "pages"], needs: ["convert", "docx"], shows: ["docx"], files: ["docs.worker.js", "exav_viewer_docs_bg.wasm"] },
   text: { formats: ["text"], entries: ["ts/text/"], files: ["text.worker.js", "exav_viewer_text_bg.wasm"] },
+  // An encapsulated document is shown by whichever engine has it.
+  dicom: { formats: ["dicom"], needs: ["sniff"], entries: ["ts/dicom/"], files: ["dicom.worker.js", "exav_viewer_dicom_bg.wasm"] },
+  // The page of an invoice; its XML is shown by the text engine, and a packed file by whichever engine has it.
+  invoice: { formats: ["invoice"], needs: ["sniff", "text"], entries: ["ts/invoice/"], files: ["invoice.worker.js", "exav_viewer_invoice_bg.wasm"] },
   archive: {
     formats: ["archive"],
     needs: ["sniff"],

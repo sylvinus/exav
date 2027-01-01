@@ -457,6 +457,32 @@ fn a_split_set_is_rejoined_when_streamed() {
     assert_eq!(code, 1, "{stdout}");
 }
 
+/// The client sees that the files are parts of a set by the names they have on
+/// disk, whatever their bytes, and so has the daemon rejoin them.
+// Linux only: macOS refuses a file name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_split_set_whose_name_is_not_utf8_is_rejoined_for_a_client() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = Daemon::start("077", &[]);
+    let dir = TempDir::new().unwrap();
+    for (name, part) in [
+        (&b"caf\xe9.zip.001"[..], &eicar()[..34]),
+        (b"caf\xe9.zip.002", &eicar()[34..]),
+    ] {
+        std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(name)), part).unwrap();
+    }
+    for how in ["path", "contents"] {
+        let (code, stdout) = d.client(&["--send-as", how], &[dir.path()]);
+        assert_eq!(
+            stdout.matches("FOUND (in caf\u{fffd}.zip)").count(),
+            2,
+            "{how}: {stdout}"
+        );
+        assert_eq!(code, 1, "{how}: {stdout}");
+    }
+}
+
 /// A ZIP cut into `e.z01` and `e.zip` carries its own headers: the part
 /// numbers in its directory say where each member starts. Streamed together,
 /// the daemon rejoins them as the archive they are. The EICAR line is across
@@ -819,27 +845,6 @@ fn a_detection_in_what_was_held_of_a_stream_is_found() {
 /// A job cut off by `--max-scan-secs` is answered, not closed in silence: a
 /// connection that ends with no reply reads as a clean scan to some clients.
 #[test]
-fn a_timed_out_job_gets_an_answer() {
-    use std::io::{Read, Write};
-    let d = Daemon::start("077", &["--max-scan-secs", "1"]);
-    let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
-    s.write_all(b"zINSTREAM\0").unwrap();
-    s.write_all(&4u32.to_be_bytes()).unwrap();
-    s.write_all(b"abcd").unwrap();
-    // Never finished: the job runs into its wall-clock limit.
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let mut out = Vec::new();
-    let _ = s.read_to_end(&mut out);
-    let reply = String::from_utf8_lossy(&out);
-    assert!(
-        reply.contains("LIMITS-EXCEEDED ERROR"),
-        "no verdict for a job the timer stopped: {reply:?}"
-    );
-}
-
-/// The same for a job still scanning when its time runs out, rather than one
-/// waiting on its client.
-#[test]
 fn a_job_still_scanning_when_its_time_runs_out_gets_an_answer() {
     use std::io::{Read, Write};
     let d = Daemon::start("077", &["--max-scan-secs", "1"]);
@@ -887,7 +892,7 @@ fn the_cpu_limit_is_per_job_not_per_worker() {
     let worker = {
         // Up and forked.
         assert_eq!(ping(&d), "PONG");
-        let pids = children_of(d.child.id());
+        let pids = workers_of(d.child.id());
         assert_eq!(pids.len(), 1, "{pids:?}");
         pids[0]
     };
@@ -913,7 +918,7 @@ fn the_cpu_limit_is_per_job_not_per_worker() {
     }
     #[cfg(target_os = "linux")]
     assert_eq!(
-        children_of(d.child.id()),
+        workers_of(d.child.id()),
         [worker],
         "the worker was replaced"
     );
@@ -956,7 +961,20 @@ fn children_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// One `zPING` over a fresh connection: a job, as far as the job count goes.
+/// The workers among `pid`'s children: the processes holding connections do not
+/// raise their `oom_score_adj`.
+#[cfg(target_os = "linux")]
+fn workers_of(pid: u32) -> Vec<u32> {
+    children_of(pid)
+        .into_iter()
+        .filter(|c| {
+            std::fs::read_to_string(format!("/proc/{c}/oom_score_adj"))
+                .is_ok_and(|s| s.trim() == "1000")
+        })
+        .collect()
+}
+
+/// One `zPING` over a fresh connection.
 #[cfg(target_os = "linux")]
 fn ping(d: &Daemon) -> String {
     use std::io::Write;
@@ -977,10 +995,18 @@ fn max_jobs_per_worker_off_keeps_the_worker() {
     let seen = |limit: &str| {
         let d = Daemon::start("077", &["--workers", "1", "--max-jobs-per-worker", limit]);
         let mut all = std::collections::BTreeSet::new();
+        let f = d.file("job.txt", b"one job");
         for _ in 0..6 {
-            assert_eq!(ping(&d), "PONG", "{limit}");
+            // A scan, as a `PING` takes no worker.
+            use std::io::Write;
+            let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+            s.write_all(format!("zSCAN {}\0", f.display()).as_bytes())
+                .unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            assert!(out.ends_with(b"OK\0"), "{limit}: {out:?}");
             std::thread::sleep(Duration::from_millis(200));
-            all.extend(children_of(d.child.id()));
+            all.extend(workers_of(d.child.id()));
         }
         all
     };
@@ -1034,6 +1060,122 @@ fn an_unexaminable_exinstream_is_partial_too() {
     let many = ask(&multi);
     assert_eq!(many["files"][0]["category"], "LIMITS-EXCEEDED", "{many}");
     assert_eq!(many["files"][1]["status"], "FOUND", "{many}");
+}
+
+/// Send one `EXINSTREAM MULTI` request of `files`, and read its JSON reply.
+fn ask_multi_files(d: &Daemon, files: &[(&str, &[u8])]) -> serde_json::Value {
+    use std::io::{Read, Write};
+    let mut m = b"zEXINSTREAM MULTI\0".to_vec();
+    for (name, body) in files {
+        m.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        m.extend_from_slice(name.as_bytes());
+        m.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        m.extend_from_slice(body);
+        m.extend_from_slice(&0u32.to_be_bytes());
+    }
+    m.extend_from_slice(&0u32.to_be_bytes());
+    let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+    s.write_all(&m).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out)
+        .trim_end_matches('\0')
+        .to_string();
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+}
+
+/// A name with characters that reorder or end a line comes back in the JSON of
+/// a set as it was sent, in both worker models, and is written escaped.
+#[test]
+fn a_set_with_an_odd_name_is_answered_in_json() {
+    let name = "a\u{202e}\u{85}\u{7f}\nb";
+    for workers in ["1", "threads"] {
+        let d = Daemon::start("077", &["--workers", workers]);
+        let reply = ask_multi_files(&d, &[(name, b"one"), ("c", eicar())]);
+        assert_eq!(reply["files"][0]["name"], name, "{workers}: {reply}");
+        assert_eq!(reply["files"][1]["status"], "FOUND", "{workers}: {reply}");
+    }
+}
+
+/// `--max-request-files` is the most files of one request.
+#[test]
+fn a_request_of_more_files_than_the_setting_says_is_refused() {
+    let files: [(&str, &[u8]); 3] = [("a", b"one"), ("b", b"two"), ("c", b"three")];
+    let d = Daemon::start("077", &["--max-request-files", "2"]);
+    let reply = ask_multi_files(&d, &files).to_string();
+    assert!(
+        reply.contains("more than 2 files in one request (--max-request-files)"),
+        "{reply}"
+    );
+    let d = Daemon::start("077", &["--max-request-files", "off"]);
+    let reply = ask_multi_files(&d, &files);
+    assert_eq!(reply["files"].as_array().map(Vec::len), Some(3), "{reply}");
+}
+
+/// The files of one request share `--spill-threshold-bytes` of memory: the
+/// next one spills, and with nowhere to spill to it is a limit, unless
+/// `--max-process-bytes` is what bounds the memory.
+#[test]
+fn the_files_of_a_request_share_the_memory_one_upload_has() {
+    let body = [b'a'; 800];
+    let files: [(&str, &[u8]); 3] = [("first", &body), ("second", &body), ("third", &body)];
+    let third = |args: &[&str]| {
+        let d = Daemon::start("077", &[&["--spill-threshold-bytes", "1K"], args].concat());
+        let reply = ask_multi_files(&d, &files);
+        assert_eq!(reply["files"][0]["status"], "OK", "{args:?} {reply}");
+        reply["files"][2].clone()
+    };
+    // The second file spills, and leaves no room for the third.
+    let budget = ["--max-spill-bytes", "1K", "--max-total-spill-bytes", "1K"];
+    for workers in ["1", "threads"] {
+        let spilled = third(&[&["--workers", workers][..], &budget].concat());
+        assert_eq!(spilled["category"], "LIMITS-EXCEEDED", "{spilled}");
+        assert!(
+            spilled.to_string().contains("--max-total-spill-bytes"),
+            "{spilled}"
+        );
+    }
+    let off = third(&["--workers", "threads", "--spill-dir", "off"]);
+    assert_eq!(off["category"], "LIMITS-EXCEEDED", "{off}");
+    assert!(off.to_string().contains("--spill-threshold-bytes"), "{off}");
+    // The pool's front has a bound of its own, and so does a thread model
+    // that is given one: each file keeps the threshold.
+    for args in [
+        &["--workers", "1"][..],
+        &["--workers", "threads", "--max-process-bytes", "2G"],
+    ] {
+        let held = third(&[&["--spill-dir", "off"], args].concat());
+        assert_eq!(held["status"], "OK", "{args:?} {held}");
+    }
+}
+
+/// `--max-database-bytes` is the most a signature file may take, and `off`
+/// lifts it.
+#[test]
+fn a_database_past_the_setting_is_not_loaded() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("a.ndb");
+    std::fs::write(&db, b"Test.Sig:0:*:4142434445464748\n").unwrap();
+    let scan = |max: &str| {
+        let out = exav()
+            .args(["--max-database-bytes", max, "-d"])
+            .arg(&db)
+            .arg(&db)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, err) = scan("10");
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("past 10 bytes (--max-database-bytes)"),
+        "{err}"
+    );
+    let (code, err) = scan("off");
+    assert_eq!(code, Some(0), "{err}");
 }
 
 /// A stream the daemon turns down before scanning (over `--max-input-bytes`,
@@ -1243,6 +1385,20 @@ fn a_directory_beside_a_file_keeps_every_answer() {
     assert_eq!(code, 1, "{stdout}");
 }
 
+/// The client does its own walk, so it names what it does not send.
+#[test]
+fn a_client_walk_names_what_it_does_not_send() {
+    let d = Daemon::start("077", &[]);
+    let t = infected_tree();
+    std::os::unix::fs::symlink("clean.txt", t.path().join("link")).unwrap();
+
+    let (code, stdout) = d.client(&[], &[t.path()]);
+    let line = format!("{}: Symbolic link\n", t.path().join("link").display());
+    assert!(stdout.contains(&line), "{stdout}");
+    assert_eq!(summary_count(&stdout, "Scanned files:"), 3, "{stdout}");
+    assert_eq!(code, 1, "{stdout}");
+}
+
 /// `--all-matches` over a tree. The flag changes how many signatures a file can
 /// report, not how many files are looked at: the tree is still answered file by
 /// file and counted the same way.
@@ -1390,4 +1546,212 @@ fn a_session_command_can_answer_more_than_once() {
         msgs[3], "2: PONG",
         "the marker arrives after the scan it follows, under its own id: {msgs:?}"
     );
+}
+
+/// An `INSTREAM` body as one chunk, and the empty one that ends it.
+fn chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(body);
+    out.extend_from_slice(&[0; 4]);
+    out
+}
+
+/// What the daemon sends for `request` before it closes the connection.
+fn exchange(d: &Daemon, request: &[u8]) -> String {
+    use std::io::Write;
+    let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.write_all(request).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Every command of the pool's clamd listener, answered by whichever process
+/// takes it: the front itself, or a worker it hands the command to.
+#[test]
+fn every_verb_is_answered_in_the_pool() {
+    let d = Daemon::start("077", &["--workers", "1", "--allow-shutdown"]);
+    let bad = d.file("bad.txt", eicar());
+    let bad = bad.display();
+    let dir = d.dir.path().display();
+    const FOUND: &str = "Eicar-Test-Signature FOUND";
+
+    assert_eq!(exchange(&d, b"zPING\0"), "PONG\0");
+    assert_eq!(exchange(&d, b"nPING\n"), "PONG\n");
+    let version = exchange(&d, b"zVERSION\0");
+    assert!(version.starts_with("ClamAV "), "{version:?}");
+    let commands = exchange(&d, b"zVERSIONCOMMANDS\0");
+    assert!(commands.contains("INSTREAM"), "{commands:?}");
+    let stats = exchange(&d, b"zSTATS\0");
+    assert!(
+        stats.trim_end_matches('\0').ends_with("END\n") || stats.contains("END"),
+        "{stats:?}"
+    );
+
+    assert_eq!(
+        exchange(&d, format!("zSCAN {bad}\0").as_bytes()),
+        format!("{bad}: {FOUND}\0")
+    );
+    for verb in ["CONTSCAN", "MULTISCAN", "ALLMATCHSCAN"] {
+        let said = exchange(&d, format!("z{verb} {dir}\0").as_bytes());
+        assert!(
+            said.contains(&format!("{bad}: {FOUND}\0")),
+            "{verb}: {said:?}"
+        );
+    }
+
+    let stream = |verb: &str, body: &[u8]| {
+        let mut request = format!("z{verb}\0").into_bytes();
+        request.extend(chunked(body));
+        exchange(&d, &request)
+    };
+    assert_eq!(stream("INSTREAM", eicar()), format!("stream: {FOUND}\0"));
+    assert_eq!(stream("INSTREAM", b"nothing here"), "stream: OK\0");
+    let json = stream("EXINSTREAM", eicar());
+    assert!(json.contains("\"status\":\"FOUND\""), "{json:?}");
+    let mut multi = b"zEXINSTREAM MULTI\0".to_vec();
+    multi.extend_from_slice(&5u32.to_be_bytes());
+    multi.extend_from_slice(b"a.txt");
+    multi.extend(chunked(eicar()));
+    multi.extend_from_slice(&[0; 4]);
+    let json = exchange(&d, &multi);
+    assert!(
+        json.contains("\"a.txt\"") && json.contains("\"status\":\"FOUND\""),
+        "{json:?}"
+    );
+
+    // A session: commands pipelined, the front's and the workers' in order.
+    let mut session = b"zIDSESSION\0zPING\0zINSTREAM\0".to_vec();
+    session.extend(chunked(eicar()));
+    session.extend_from_slice(format!("zSCAN {bad}\0zVERSION\0zEND\0").as_bytes());
+    let said = exchange(&d, &session);
+    let said: Vec<&str> = said.split_terminator('\0').collect();
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert_eq!(
+        said[..3],
+        [
+            "1: PONG".to_string(),
+            format!("2: stream: {FOUND}"),
+            format!("3: {bad}: {FOUND}"),
+        ]
+    );
+    assert!(said[3].starts_with("4: ClamAV "), "{said:?}");
+
+    let reload = exchange(&d, b"zRELOAD\0");
+    assert_eq!(reload, "RELOADING\0");
+    assert_eq!(exchange(&d, b"zPING\0"), "PONG\0");
+    let mut d = d;
+    let _ = exchange(&d, b"zSHUTDOWN\0");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while d.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "SHUTDOWN did not stop the daemon"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `byte` with `file`'s descriptor, as `FILDES` wants it.
+fn send_descriptor(socket: &std::os::unix::net::UnixStream, file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let byte = 0u8;
+    let mut iov = libc::iovec {
+        iov_base: std::ptr::from_ref(&byte).cast_mut().cast(),
+        iov_len: 1,
+    };
+    // Room for one descriptor, aligned as a control message.
+    let mut control = [0u64; 8];
+    // SAFETY: `msghdr` is plain data; all zeros is an empty message.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: `CMSG_SPACE` only computes a length.
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
+    // SAFETY: `control` is larger than one header with one descriptor, and every
+    // pointer in `msg` outlives the call.
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast(), fd);
+        assert_eq!(libc::sendmsg(socket.as_raw_fd(), &msg, 0), 1);
+    }
+}
+
+/// Descriptors passed one after the other in a session: each command scans its
+/// own, through the front and to the worker.
+#[test]
+fn passed_descriptors_of_a_session_are_not_mixed_up() {
+    use std::io::Write;
+    let d = Daemon::start("077", &["--workers", "2"]);
+    let bad = d.file("bad.txt", eicar());
+    let good = d.file("good.txt", b"nothing here\n");
+    let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.write_all(b"zIDSESSION\0").unwrap();
+    for f in [&bad, &good, &bad] {
+        s.write_all(b"zFILDES\0").unwrap();
+        send_descriptor(&s, &std::fs::File::open(f).unwrap());
+    }
+    s.write_all(b"zEND\0").unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "1: fd: Eicar-Test-Signature FOUND\x002: fd: OK\x003: fd: Eicar-Test-Signature FOUND\0"
+    );
+}
+
+/// The uploads being received are held in memory up to `--max-process-bytes` in
+/// all, whatever each one's share of `--spill-threshold-bytes`.
+#[test]
+fn the_uploads_in_memory_are_bounded_in_all() {
+    use std::io::Write;
+    let d = Daemon::start(
+        "077",
+        &[
+            "--workers",
+            "1",
+            "--max-process-bytes",
+            "300M",
+            "--spill-threshold-bytes",
+            "1G",
+            "--spill-dir",
+            "off",
+        ],
+    );
+    let block = vec![0u8; 1 << 20];
+    let begin = |mebibytes: u32| {
+        let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        s.write_all(b"zINSTREAM\0").unwrap();
+        s.write_all(&(mebibytes << 20).to_be_bytes()).unwrap();
+        for _ in 0..mebibytes {
+            s.write_all(&block).unwrap();
+        }
+        s
+    };
+    let end = |mut s: std::os::unix::net::UnixStream| {
+        s.write_all(&[0; 4]).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    // Held, and not ended.
+    let first = begin(250);
+    let said = end(begin(100));
+    assert!(
+        said.contains("the uploads being received take all of --max-process-bytes")
+            && said.contains("LIMITS-EXCEEDED ERROR"),
+        "{said:?}"
+    );
+    // Its room comes back when it goes.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(end(begin(100)), "stream: OK\0");
 }

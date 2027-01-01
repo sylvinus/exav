@@ -627,8 +627,9 @@ fn decode_block(inbuf: &[u8], out: &mut [u8]) -> Result<(), ()> {
 ///
 /// `None` on any malformed input — never a partial buffer, because a prefix of a
 /// wrong decode is exactly the plausible-looking output this project refuses to
-/// scan as if it were content.
-pub(crate) fn decompress(data: &[u8], cap: u64) -> Option<Vec<u8>> {
+/// scan as if it were content. The size of each block that is decoded is added
+/// to `work`.
+pub(crate) fn decompress(data: &[u8], cap: u64, work: &mut u64) -> Option<Vec<u8>> {
     // Stream header: version byte, then one reserved (filter) byte.
     if data.len() < 2 || data[0] != VERSION {
         return None;
@@ -659,6 +660,7 @@ pub(crate) fn decompress(data: &[u8], cap: u64) -> Option<Vec<u8>> {
         }
         let raw = data.get(p..p.checked_add(comp_size)?)?;
         p += comp_size;
+        *work += block_size as u64;
 
         let mut block = vec![0u8; block_size];
         decode_block(raw, &mut block).ok()?;
@@ -669,6 +671,10 @@ pub(crate) fn decompress(data: &[u8], cap: u64) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decompress(data: &[u8], cap: u64) -> Option<Vec<u8>> {
+        super::decompress(data, cap, &mut 0)
+    }
 
     #[test]
     fn a_non_azo_stream_is_rejected() {

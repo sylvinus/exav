@@ -2,8 +2,9 @@
 //! for every kind of document that has some.
 //!
 //! - Markdown (`.md`, `.markdown`): [`markdown::visible_text`].
-//! - HTML, the XML parts of Office and OpenDocument files, PDF:
-//!   `exav_unpack::text`, over html5gum's tokenizer, quick-xml and hayro.
+//! - HTML and the XML parts of Office and OpenDocument files:
+//!   `exav_unpack::text`, over html5gum's tokenizer and quick-xml.
+//! - PDF (feature `text-pdf`): from the glyphs hayro hands over for each page.
 //! - The hyperlinks of an Office Open XML package, each label with its
 //!   target from the `.rels` parts, and an email's headers:
 //!   `exav_unpack::text` too.
@@ -33,9 +34,16 @@ use super::dwg::mtext_lines;
 use super::ifc::step::is_step;
 use super::markdown;
 pub use super::markdown::Visible;
+use exav_unpack::text::Access;
+
+#[cfg(feature = "text-pdf")]
+use exav_render_pdf::formats::text::pdf;
+
+#[cfg(feature = "text-pdf")]
+pub use pdf::{PageLacks, PdfDraw, PdfPages, PdfUnread};
 
 /// A Markdown file is known by its name, and by being text.
-fn is_markdown(name: &str, head: &[u8]) -> bool {
+pub(crate) fn is_markdown(name: &str, head: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
     (lower.ends_with(".md") || lower.ends_with(".markdown")) && exav_unpack::text::looks_text(head)
 }
@@ -47,19 +55,17 @@ pub fn wants(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     let window = src.window(0, 1024);
     let head = &window[..];
     is_markdown(name, head)
+        || has_pdf_header(head)
         || exav_unpack::text::kind(name, src).is_some()
-        || cad::looks_like_dwg(head)
-        || is_r2007_dwg(head)
-        || cad::looks_like_dxf(head)
+        || cad::may_be_drawing(head)
         || is_step(head)
         || office_wants(name, head)
 }
 
-/// An R2007 DWG (`AC1021` and five zero bytes), whose file header ends at
-/// 0x480: more than the kilobyte `wants` is given, so [`cad::looks_like_dwg`]
-/// cannot tell. The whole file is checked when it is read.
-fn is_r2007_dwg(head: &[u8]) -> bool {
-    head.starts_with(b"AC1021") && head.get(6..11) == Some(&[0u8; 5][..])
+/// Whether `head`, the first kilobyte of an object, has a PDF's signature.
+/// Never without the `text-pdf` feature, whose build reads no PDF.
+fn has_pdf_header(head: &[u8]) -> bool {
+    cfg!(feature = "text-pdf") && head.windows(5).any(|w| w == b"%PDF-")
 }
 
 #[cfg(feature = "text-office")]
@@ -73,14 +79,19 @@ fn office_wants(_: &str, _: &[u8]) -> bool {
 }
 
 /// The text of `data`, a file or archive member called `name`, when it is a
-/// kind of document that has some. `limits` bound what a PDF's streams
-/// decompress to.
-pub fn visible_text(
+/// kind of document that has some. `access` is the limits on what a PDF's
+/// streams decompress to, and the passwords to open one with.
+pub fn visible_text<'a>(
     name: &str,
     data: &[u8],
     cap: usize,
-    limits: &exav_unpack::Limits,
+    access: impl Into<Access<'a>>,
 ) -> Option<Visible> {
+    text_of(name, data, cap, access.into())
+}
+
+fn text_of(name: &str, data: &[u8], cap: usize, access: Access<'_>) -> Option<Visible> {
+    let limits = access.limits;
     let head = &data[..data.len().min(1024)];
     if is_markdown(name, head) {
         // Read as exav-unpack reads text, binary bytes included, as its XML
@@ -95,9 +106,14 @@ pub fn visible_text(
     if super::office::visible::flat_xml(head) {
         return office(name, data, cap, limits);
     }
+    // Before the others: a PDF can have any name.
+    #[cfg(feature = "text-pdf")]
+    if has_pdf_header(head) {
+        return Some(visible_of(read_pdf(data, cap, access, None)));
+    }
     if let Some(kind) = exav_unpack::text::kind(name, &data) {
         return Some(visible_of(exav_unpack::text::extract(
-            kind, data, cap, limits,
+            kind, data, cap, access,
         )));
     }
     if let Some(v) = drawing(data, head, cap, limits) {
@@ -124,42 +140,93 @@ fn visible_of(e: exav_unpack::text::Extracted) -> Visible {
     }
 }
 
-/// Whether [`visible_text`] reads the object `src` called `name` as a PDF:
-/// the signature is within its first kilobyte, as `exav_unpack::text::kind`
-/// takes it (which is not asked, for it reads the directory of a ZIP).
+/// The text of a PDF, which also hands what each page paints to `pages`, from
+/// the same interpretation. A `cap` of 0 reads no text.
+#[cfg(feature = "text-pdf")]
+pub fn extract_pdf<'a>(
+    data: &[u8],
+    cap: usize,
+    access: impl Into<Access<'a>>,
+    pages: &mut dyn PdfPages,
+) -> exav_unpack::text::Extracted {
+    read_pdf(data, cap, access.into(), Some(pages))
+}
+
+#[cfg(feature = "text-pdf")]
+fn read_pdf(
+    data: &[u8],
+    cap: usize,
+    access: Access<'_>,
+    pages: Option<&mut dyn PdfPages>,
+) -> exav_unpack::text::Extracted {
+    let mut out = exav_unpack::page_text::Out::new(cap, access.limits.max_page_links);
+    pdf::read(data, access, &mut out, pages);
+    out.finish()
+}
+
+/// Whether [`visible_text`] reads the object `src` called `name` as a PDF.
 #[cfg(all(feature = "text-pdf", feature = "qr"))]
 pub(crate) fn is_pdf(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     let window = src.window(0, 1024);
-    !is_markdown(name, &window) && window.windows(5).any(|w| w == b"%PDF-")
+    !is_markdown(name, &window) && has_pdf_header(&window)
 }
 
-/// A PDF's text and the codes in what its pages draw.
+/// Whether [`visible_text`] reads the object `src` called `name` as a DWG or
+/// DXF.
+#[cfg(all(feature = "text-pdf", feature = "qr"))]
+pub(crate) fn is_drawing(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
+    let window = src.window(0, 1024);
+    !is_markdown(name, &window) && cad::may_be_drawing(&window)
+}
+
+/// The drawing `data` read, when it is one ([`is_drawing`]).
+#[cfg(all(feature = "text-pdf", feature = "qr"))]
+pub(crate) fn drawing_model(
+    name: &str,
+    data: &[u8],
+    limits: &exav_unpack::Limits,
+) -> Option<Result<cad::Drawing, cad::Error>> {
+    if !is_drawing(name, &data) {
+        return None;
+    }
+    read_model(data, &data[..data.len().min(1024)], limits)
+}
+
+/// A document's text and the codes in what it draws.
 #[cfg(feature = "qr")]
 pub struct Document {
-    /// What [`visible_text`] gives for the PDF.
+    /// What [`visible_text`] gives for it.
     pub visible: Visible,
     pub codes: super::qr::Found,
 }
 
 /// The text of `data`, a file or archive member called `name`, and the codes
-/// in what its pages draw, when it is a PDF and this build reads the pages of
-/// one ([`super::qr::READS_DRAWN_PAGES`]): one interpretation of each page
+/// in what it draws, when it is a PDF, a DWG or a DXF and this build reads
+/// what those draw ([`super::qr::READS_DRAWN_PAGES`]): one reading of the file
 /// gives both. `None` for any other object, which [`visible_text`] and
 /// [`super::qr::search`] read each on their own.
 #[cfg(feature = "qr")]
-pub fn document(
+pub fn document<'a>(
     name: &str,
     data: &[u8],
     cap: usize,
-    limits: &exav_unpack::Limits,
+    access: impl Into<Access<'a>>,
     settings: &super::qr::Settings,
 ) -> Option<Document> {
     #[cfg(feature = "text-pdf")]
     {
+        let access: Access<'_> = access.into();
         if !is_pdf(name, &data) {
-            return None;
+            if exav_unpack::text::kind(name, &data).is_some() {
+                return None;
+            }
+            let model = drawing_model(name, data, access.limits)?;
+            return Some(Document {
+                visible: drawing_text(&model, cap)?,
+                codes: super::qr::read_drawing(model, settings),
+            });
         }
-        let (text, codes) = super::qr::read_pdf(data, cap, settings, limits);
+        let (text, codes) = super::qr::read_pdf(data, cap, settings, access);
         Some(Document {
             visible: visible_of(text),
             codes,
@@ -167,7 +234,7 @@ pub fn document(
     }
     #[cfg(not(feature = "text-pdf"))]
     {
-        let _ = (name, data, cap, limits, settings);
+        let _ = (name, data, cap, access, settings);
         None
     }
 }
@@ -202,14 +269,27 @@ fn office(name: &str, data: &[u8], cap: usize, limits: &exav_unpack::Limits) -> 
 /// A drawing's text; the drawing may take what the caller's `limits` allow
 /// of memory, and the text is `truncated` when it did not fit.
 fn drawing(data: &[u8], head: &[u8], cap: usize, limits: &exav_unpack::Limits) -> Option<Visible> {
+    drawing_text(&read_model(data, head, limits)?, cap)
+}
+
+/// The DWG or DXF `data` read within `limits`; `None` when it is neither.
+fn read_model(
+    data: &[u8],
+    head: &[u8],
+    limits: &exav_unpack::Limits,
+) -> Option<Result<cad::Drawing, cad::Error>> {
     let within = cad::limits_within(limits.max_buffer_bytes);
-    let read = if cad::looks_like_dwg(data) {
-        cad::read_dwg_with(data, &within)
+    if cad::looks_like_dwg(data) {
+        Some(cad::read_dwg_with(data, &within))
     } else if cad::looks_like_dxf(head) {
-        cad::read_dxf_with(data, &within)
+        Some(cad::read_dxf_with(data, &within))
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+/// The text of a drawing as [`read_model`] gave it.
+fn drawing_text(read: &Result<cad::Drawing, cad::Error>, cap: usize) -> Option<Visible> {
     let drawing = match read {
         Ok(d) => d,
         Err(cad::Error::LimitExceeded(why)) => {
@@ -241,8 +321,8 @@ fn drawing(data: &[u8], head: &[u8], cap: usize, limits: &exav_unpack::Limits) -
         truncated: false,
     };
     // The hyperlinks first, so that a text cut at the cap keeps them.
-    let links = hyperlink_lines(&drawing, &mut lines);
-    drawing_lines(&drawing, &mut lines);
+    let links = hyperlink_lines(drawing, &mut lines);
+    drawing_lines(drawing, &mut lines);
     Some(Visible {
         text: lines.text,
         truncated: lines.truncated || cut.is_some(),
@@ -279,44 +359,28 @@ fn hyperlink_lines(d: &Drawing, out: &mut Lines) -> Vec<(String, String)> {
 /// The text of an IFC model or another STEP file: the strings of each
 /// instance (names, descriptions, property values, labels), one instance to a
 /// line. An IfcRoot's GlobalId, its first attribute, is left out, and so is
-/// an instance that cannot be read.
+/// an instance with no end.
 fn step(data: &[u8], cap: usize) -> Option<Visible> {
-    use super::ifc::step::{StepFile, Value, decode_string};
-    fn strings(v: &Value<'_>, first: bool, out: &mut Vec<String>) {
-        match v {
-            Value::Str(s) if !(first && is_global_id(s)) => {
-                let s = decode_string(s);
-                if !s.trim().is_empty() {
-                    out.push(s);
-                }
-            }
-            Value::Typed(_, v) => strings(v, false, out),
-            Value::List(l) => l.iter().for_each(|v| strings(v, false, out)),
-            _ => {}
-        }
-    }
-    let file = StepFile::parse(data).ok()?;
+    use super::ifc::step::{decode_string, each_instance, strings};
     let mut lines = Lines {
         text: String::new(),
         cap,
         truncated: false,
     };
-    let mut found = Vec::new();
-    for id in file.ids() {
-        if lines.truncated {
-            break;
+    let mut line = String::new();
+    let read = each_instance(data, &mut |params| {
+        line.clear();
+        for (s, first) in strings(params) {
+            if !(first && is_global_id(s)) {
+                line.push_str(&decode_string(s));
+                line.push(' ');
+            }
         }
-        if !file.raw(id).is_some_and(|r| r.contains(&b'\'')) {
-            continue;
-        }
-        let Some(params) = file.params(id) else {
-            continue;
-        };
-        found.clear();
-        for (i, v) in params.iter().enumerate() {
-            strings(v, i == 0, &mut found);
-        }
-        lines.line(&found.join(" "));
+        lines.line(&line);
+        !lines.truncated
+    });
+    if !read {
+        return None;
     }
     Some(Visible {
         text: lines.text,
@@ -345,16 +409,25 @@ struct Lines {
 impl Lines {
     /// One line: its white space collapsed, empty ones left out.
     fn line(&mut self, s: &str) {
-        let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        if line.is_empty() || self.truncated {
+        if self.truncated {
             return;
         }
-        if self.text.len() + line.len() + 1 > self.cap {
-            self.truncated = true;
-            return;
+        let start = self.text.len();
+        for word in s.split_whitespace() {
+            let space = usize::from(self.text.len() > start);
+            if self.text.len() + space + word.len() + 1 > self.cap {
+                self.text.truncate(start);
+                self.truncated = true;
+                return;
+            }
+            if space == 1 {
+                self.text.push(' ');
+            }
+            self.text.push_str(word);
         }
-        self.text.push_str(&line);
-        self.text.push('\n');
+        if self.text.len() > start {
+            self.text.push('\n');
+        }
     }
 
     fn mtext(&mut self, raw: &str) {

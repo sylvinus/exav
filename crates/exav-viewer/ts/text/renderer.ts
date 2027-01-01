@@ -1,9 +1,10 @@
 import { TEXT_KINDS, type TextKind } from "../core/formats.js";
 import { createHighlights } from "../core/highlights.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { RenderContext, Renderer, RendererHandle } from "../core/types.js";
 import { clip, MAX_BYTES, MAX_LINE, MAX_LINES, sanitize, splitLines } from "./decode.js";
-import { openTextEngine, type TextEngine } from "./engine.js";
+import { openTextEngine, textWorker, type TextEngine } from "./engine.js";
 import { lineLength, type Line } from "./lines.js";
 import type { Parsed } from "./markdown.js";
 import { drawBlocks } from "./markdown-view.js";
@@ -73,6 +74,8 @@ function clipped(line: Line): Line | null {
   }
   return out;
 }
+
+export const prefetch = () => fetchNeeds({ workers: [textWorker] });
 
 export const renderer: Renderer<TextOptions> = {
   async mount(host, ctx) {
@@ -188,6 +191,9 @@ async function show(engine: TextEngine, host: HTMLElement, ctx: RenderContext<Te
   const root = document.createElement("div");
   root.className = `exav-viewer-text exav-viewer-text-${kind}`;
   root.tabIndex = 0;
+  // Named after the file for a screen reader, which ignores the label of a div without a role.
+  root.setAttribute("role", "region");
+  root.setAttribute("aria-label", ctx.file.name);
   host.append(root);
   let destroyed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;

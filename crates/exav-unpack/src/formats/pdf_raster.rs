@@ -4,42 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::pdf::{
-    Objects, Source, apply_filters, decode_parms_list, filter_names, resolve_filter_references,
+use crate::hayro::syntax::filter::Filter;
+use crate::hayro::syntax::object::dict::keys::{
+    BITS_PER_COMPONENT, COLORSPACE, DECODE, HEIGHT, IMAGE_MASK, SUBTYPE, WIDTH,
 };
-use super::pdf_parse::types::Primitive;
+use crate::hayro::syntax::object::{Array, Dict, Name, ObjRef, Object, Stream};
+use crate::hayro::syntax::xref::XRef;
 use crate::{Predictor, Raster, RasterCodec, RasterSpace};
 
-type Dict = HashMap<String, Primitive>;
-
-/// What bytes of an object are: the document encrypts strings and streams
-/// with the filters its `/StrF` and `/StmF` name.
-#[derive(Clone, Copy)]
-pub(crate) enum Content {
-    String,
-    Stream,
-}
-
-/// Decrypts, in place, a string or a stream of the object `(number, generation)`.
-pub(crate) type Decrypt<'a> = &'a dyn Fn(Content, u32, u32, &mut Vec<u8>);
-
-/// Filters that only undo a coding of the bytes: what they leave is still the
-/// image's samples, or the stream of its codec.
-const DECODERS: &[&str] = &[
-    "FlateDecode",
-    "Fl",
-    "LZWDecode",
-    "LZW",
-    "ASCII85Decode",
-    "A85",
-    "ASCIIHexDecode",
-    "AHx",
-    "RunLengthDecode",
-    "RL",
-];
-
-/// The decoders that take a `/Predictor`.
-const PREDICTING: &[&str] = &["FlateDecode", "Fl", "LZWDecode", "LZW"];
+/// The JBIG2 globals streams read so far, by object number: `None` for one
+/// that could not be read. Several images name the same stream.
+pub(crate) type Globals = HashMap<u32, Option<Arc<[u8]>>>;
 
 /// Why a content stream is not read for the pictures it draws.
 pub(super) const INLINE_IMAGE: &str =
@@ -50,19 +25,22 @@ pub(super) const INLINE_IMAGE: &str =
 /// holds an inline image: `BI`, the entries of its dictionary, `ID`. A stream
 /// that says it is something else (an image, a font program, a profile, an
 /// embedded file, a stream of objects) is not one.
-pub(super) fn holds_inline_image(info: &Dict, data: &[u8]) -> bool {
-    let named = |key: &str, values: &[&str]| match info.get(key) {
+pub(super) fn holds_inline_image(info: &Dict<'_>, data: &[u8]) -> bool {
+    // Not followed: a `/Type` that is a reference is something else.
+    let named = |key: &[u8], values: &[&str]| match info.get_raw::<Object<'_>>(key) {
         None => true,
-        Some(Primitive::Name(n)) => values.contains(&n.as_str()),
+        Some(crate::hayro::syntax::object::MaybeRef::NotRef(Object::Name(n))) => {
+            values.contains(&n.as_str())
+        }
         Some(_) => false,
     };
     // A page's content stream has a length and filters; a form says
     // `/XObject` `/Form`, a pattern `/Pattern`.
-    let plain = named("Type", &["XObject", "Pattern"])
-        && named("Subtype", &["Form"])
+    let plain = named(b"Type", &["XObject", "Pattern"])
+        && named(b"Subtype", &["Form"])
         && !["N", "Alternate", "Length1", "Length2", "Length3"]
             .iter()
-            .any(|k| info.contains_key(*k));
+            .any(|k| info.contains_key(k));
     plain && has_inline_image(data)
 }
 
@@ -130,107 +108,42 @@ fn has_inline_image(data: &[u8]) -> bool {
     false
 }
 
-/// The raster of the stream `this` whose dictionary is `info` (its references
-/// to filters resolved), when it is an image whose bytes are samples or a
-/// codec's stream that a consumer could decode. `None` for anything else: not
-/// an image, a JPEG or JPEG 2000 file (read as the file it is), or a filter no
-/// decoder here has. An image whose dictionary does not say how big it is or
-/// how its samples are stored is a raster of the space
+/// The raster of the image `stream`, when it is one whose bytes are samples or
+/// a codec's stream that a consumer could decode. `None` for anything else:
+/// not an image, a JPEG or JPEG 2000 file (read as the file it is), or a filter
+/// no decoder here has. An image whose dictionary does not say how big it is
+/// or how its samples are stored is a raster of the space
 /// [`RasterSpace::Undescribed`] with no size, so that a consumer can say it
 /// did not read it. `room` is the most the globals of a JBIG2 image may decode
 /// to, when the document has not read them yet.
-pub(super) fn raster_of(
-    info: &Dict,
-    objects: &mut Objects<'_>,
-    this: (u32, u32),
-    decrypt: Decrypt<'_>,
-    room: u64,
-) -> Option<Raster> {
-    if !matches!(info.get("Subtype"), Some(Primitive::Name(n)) if n == "Image") {
+pub(super) fn raster_of(stream: &Stream<'_>, globals: &mut Globals, room: u64) -> Option<Raster> {
+    let info = stream.dict();
+    if !matches!(info.get::<Name<'_>>(SUBTYPE), Some(n) if n.as_str() == "Image") {
         return None;
     }
-    let (predictor, codec) = coding(info, objects, decrypt, room)?;
-    Some(
-        described(info, objects, this, decrypt, predictor, codec).unwrap_or_else(|| Raster {
-            space: RasterSpace::Undescribed,
-            ..Raster::default()
-        }),
-    )
-}
-
-/// What an inline image makes: see [`inline_picture`].
-#[cfg(feature = "text-pdf")]
-pub(crate) enum Inlined {
-    /// The data with the filters before its codec undone, and how to read it
-    /// (`None` for a JPEG or JPEG 2000 file).
-    Picture(Vec<u8>, Option<Raster>),
-    /// The data decodes to more than the room it was given.
-    TooBig,
-    /// A filter that is not decoded here, or data that does not decode.
-    Unread,
-}
-
-/// The picture of an inline image, read as an image object of the file is
-/// ([`raster_of`] and the filters of the walk). `info` is its dictionary with
-/// the keys and filter names spelled out and `/Subtype /Image` added, `data`
-/// what lies between `ID` and `EI`, and `room` the most it may decode to.
-#[cfg(feature = "text-pdf")]
-pub(crate) fn inline_picture(info: &Dict, data: &[u8], room: u64) -> Inlined {
-    let Ok(outcome) = apply_filters(data, info, room) else {
-        return Inlined::TooBig;
-    };
-    if outcome.truncated {
-        return Inlined::TooBig;
-    }
-    if outcome.unknown_filter || (outcome.decode_error && outcome.buf.is_empty()) {
-        return Inlined::Unread;
-    }
-    // An inline image names no other object: nothing is followed or decrypted.
-    let nothing = |_: Content, _: u32, _: u32, _: &mut Vec<u8>| {};
-    let mut objects = Objects::new(&[], &nothing, 0);
-    match raster_of(info, &mut objects, (0, 0), &nothing, room) {
-        Some(raster) => Inlined::Picture(outcome.buf, Some(raster)),
-        None if filter_names(info)
-            .last()
-            .is_some_and(|f| matches!(f.as_str(), "DCTDecode" | "JPXDecode")) =>
-        {
-            Inlined::Picture(outcome.buf, None)
-        }
-        None => Inlined::Unread,
-    }
-}
-
-/// The space of the colour space `cs`, read as an image object's is. `cs` holds
-/// what it names (its lookup string, its profile's dictionary): nothing is
-/// followed.
-#[cfg(feature = "text-pdf")]
-pub(crate) fn colour_space(cs: &Primitive) -> Option<RasterSpace> {
-    let nothing = |_: Content, _: u32, _: u32, _: &mut Vec<u8>| {};
-    let mut objects = Objects::new(&[], &nothing, 0);
-    space(cs, &mut objects, Source::Held, &nothing, true)
+    let (predictor, codec) = coding(stream, globals, room)?;
+    Some(described(info, predictor, codec).unwrap_or_else(|| Raster {
+        space: RasterSpace::Undescribed,
+        ..Raster::default()
+    }))
 }
 
 /// The raster of an image whose bytes are coded as `predictor` and `codec`
 /// say, or `None` when the dictionary leaves out or hides what a reader needs.
 fn described(
-    info: &Dict,
-    objects: &mut Objects<'_>,
-    this: (u32, u32),
-    decrypt: Decrypt<'_>,
+    info: &Dict<'_>,
     predictor: Option<Predictor>,
     codec: Option<RasterCodec>,
 ) -> Option<Raster> {
-    let size = |objects: &mut Objects<'_>, key: &str| -> Option<u32> {
-        let (value, _) = objects.follow(info.get(key)?)?;
-        u32::try_from(value.as_i64()?).ok().filter(|&n| n > 0)
+    let size = |key: &[u8]| -> Option<u32> {
+        u32::try_from(info.get::<i64>(key)?).ok().filter(|&n| n > 0)
     };
-    let (width, height) = (size(objects, "Width")?, size(objects, "Height")?);
-    let mask = matches!(info.get("ImageMask"), Some(Primitive::Boolean(true)));
+    let (width, height) = (size(WIDTH)?, size(HEIGHT)?);
+    let mask = info.get::<bool>(IMAGE_MASK) == Some(true);
     let bits = if mask || codec.is_some() {
         1
     } else {
-        let (value, _) = objects.follow(info.get("BitsPerComponent")?)?;
-        match value.as_i64()? {
+        match info.get::<i64>(BITS_PER_COMPONENT)? {
             n @ (1 | 2 | 4 | 8 | 16) => n as u8,
             _ => return None,
         }
@@ -238,13 +151,18 @@ fn described(
     let space = if mask {
         RasterSpace::Mask
     } else {
-        let this = Source::Object(this.0, this.1);
-        space(info.get("ColorSpace")?, objects, this, decrypt, true)?
+        let cs = info.get::<Object<'_>>(COLORSPACE)?;
+        space(&cs, true)?
     };
-    let decode = match info.get("Decode") {
-        Some(Primitive::Array(a)) => a.iter().take(8).map(number).collect(),
-        _ => None,
-    };
+    let decode = info.get::<Array<'_>>(DECODE).and_then(|a| {
+        a.iter::<Object<'_>>()
+            .take(8)
+            .map(|o| match o {
+                Object::Number(n) => Some(n.as_f32()).filter(|f| f.is_finite()),
+                _ => None,
+            })
+            .collect::<Option<Vec<f32>>>()
+    });
     Some(Raster {
         width,
         height,
@@ -256,33 +174,20 @@ fn described(
     })
 }
 
-fn number(p: &Primitive) -> Option<f32> {
-    let n = match p {
-        Primitive::Integer(n) => *n as f32,
-        Primitive::Real(r) => *r as f32,
-        _ => return None,
-    };
-    n.is_finite().then_some(n)
-}
-
 /// What the filters leave of the stream: the predictor still to undo, or the
 /// codec it still is. `None` when it is neither samples nor a codec's stream.
 /// `room` is as for [`raster_of`].
 fn coding(
-    info: &Dict,
-    objects: &mut Objects<'_>,
-    decrypt: Decrypt<'_>,
+    stream: &Stream<'_>,
+    globals: &mut Globals,
     room: u64,
 ) -> Option<(Option<Predictor>, Option<RasterCodec>)> {
-    let names = filter_names(info);
-    let parms = decode_parms_list(info, names.len());
-    let chain: Vec<(&str, Option<&Dict>)> = names
-        .iter()
-        .zip(parms)
-        .map(|(n, p)| (n.as_str(), p))
-        .filter(|(n, _)| *n != "Crypt")
+    let chain: Vec<(Option<Filter>, Dict<'_>)> = stream
+        .chain()
+        .into_iter()
+        .filter(|(f, _)| *f != Some(Filter::Crypt))
         .collect();
-    let Some((&(name, parm), before)) = chain.split_last() else {
+    let Some(((last, parm), before)) = chain.split_last() else {
         return Some((None, None));
     };
     // Only a coding of the bytes may come before the last filter, and the
@@ -290,36 +195,52 @@ fn coding(
     // is not rows of samples.
     if before
         .iter()
-        .any(|&(n, p)| !DECODERS.contains(&n) || predictor_of(p).is_some())
+        .any(|(f, p)| !f.is_some_and(is_decoder) || predictor_of(p).is_some())
     {
         return None;
     }
-    match name {
-        n if PREDICTING.contains(&n) => Some((predictor_of(parm), None)),
-        n if DECODERS.contains(&n) => Some((None, None)),
-        "CCITTFaxDecode" | "CCF" => Some((None, Some(ccitt(parm)))),
-        "JBIG2Decode" => Some((None, Some(jbig2(parm, objects, decrypt, room)))),
+    match (*last)? {
+        Filter::FlateDecode | Filter::LzwDecode | Filter::BrotliDecode => {
+            Some((predictor_of(parm), None))
+        }
+        f if is_decoder(f) => Some((None, None)),
+        Filter::CcittFaxDecode => Some((None, Some(ccitt(parm)))),
+        Filter::Jbig2Decode => Some((
+            None,
+            Some(jbig2(parm, stream.dict().ctx().xref(), globals, room)),
+        )),
         _ => None,
     }
 }
 
+/// Filters that only undo a coding of the bytes: what they leave is still the
+/// image's samples, or the stream of its codec.
+fn is_decoder(filter: Filter) -> bool {
+    matches!(
+        filter,
+        Filter::FlateDecode
+            | Filter::LzwDecode
+            | Filter::BrotliDecode
+            | Filter::Ascii85Decode
+            | Filter::AsciiHexDecode
+            | Filter::RunLengthDecode
+    )
+}
+
 /// A JBIG2 stream with the globals `parm` names, when it names any.
-fn jbig2(
-    parm: Option<&Dict>,
-    objects: &mut Objects<'_>,
-    decrypt: Decrypt<'_>,
-    room: u64,
-) -> RasterCodec {
-    let Some(named) = parm.and_then(|p| p.get("JBIG2Globals")) else {
+fn jbig2(parm: &Dict<'_>, xref: &XRef, globals: &mut Globals, room: u64) -> RasterCodec {
+    let Some(named) = parm.get_raw::<Object<'_>>(b"JBIG2Globals") else {
         return RasterCodec::Jbig2 {
             globals: None,
             globals_unread: false,
         };
     };
-    let globals = globals(named, objects, decrypt, room);
+    let read = named
+        .as_obj_ref()
+        .and_then(|r| read_globals(r, xref, globals, room));
     RasterCodec::Jbig2 {
-        globals_unread: globals.is_none(),
-        globals,
+        globals_unread: read.is_none(),
+        globals: read,
     }
 }
 
@@ -328,82 +249,52 @@ fn jbig2(
 /// decodes to are counted with the ones parsed to reach it. A document reads
 /// each stream once, whatever the number of images that name it, and the
 /// answer (a failure too) is kept by its object number.
-fn globals(
-    named: &Primitive,
-    objects: &mut Objects<'_>,
-    decrypt: Decrypt<'_>,
-    room: u64,
-) -> Option<Arc<[u8]>> {
-    let number = match named {
-        Primitive::Reference(number) => Some(*number),
-        _ => None,
-    };
-    if let Some(read) = number.and_then(|n| objects.globals.get(&n)) {
+fn read_globals(named: ObjRef, xref: &XRef, globals: &mut Globals, room: u64) -> Option<Arc<[u8]>> {
+    if let Some(read) = globals.get(&named.obj_number) {
         return read.clone();
     }
-    let read = read_globals(named, objects, decrypt, room);
-    if let Some(n) = number {
-        objects.globals.insert(n, read.clone());
-    }
+    let read = (|| {
+        let stream = xref.get::<Stream<'_>>(named.into())?;
+        let outcome = stream.decode_bounded(room, false);
+        if outcome.truncated || outcome.failed || outcome.part_way || outcome.unknown_filter {
+            return None;
+        }
+        xref.counters().add_parsed(outcome.data.len() as u64);
+        Some(Arc::<[u8]>::from(outcome.data))
+    })();
+    globals.insert(named.obj_number, read.clone());
     read
 }
 
-fn read_globals(
-    named: &Primitive,
-    objects: &mut Objects<'_>,
-    decrypt: Decrypt<'_>,
-    room: u64,
-) -> Option<Arc<[u8]>> {
-    let (Primitive::Stream { info, mut data }, Source::Object(number, generation)) =
-        objects.follow(named)?
-    else {
-        return None;
-    };
-    decrypt(Content::Stream, number, generation, &mut data);
-    let info = resolve_filter_references(info, objects);
-    let outcome = apply_filters(&data, &info, room).ok()?;
-    if outcome.truncated || outcome.decode_error || outcome.part_way || outcome.unknown_filter {
-        return None;
-    }
-    objects.add_parsed(outcome.buf.len() as u64);
-    Some(outcome.buf.into())
-}
-
 /// The integer `key` of a `/DecodeParms` dictionary, or `default`.
-fn int(parm: Option<&Dict>, key: &str, default: i64) -> i64 {
-    match parm.and_then(|p| p.get(key)) {
-        Some(Primitive::Integer(n)) => *n,
-        _ => default,
-    }
+fn int(parm: &Dict<'_>, key: &[u8], default: i64) -> i64 {
+    parm.get::<i64>(key).unwrap_or(default)
 }
 
-fn flag(parm: Option<&Dict>, key: &str) -> bool {
-    matches!(
-        parm.and_then(|p| p.get(key)),
-        Some(Primitive::Boolean(true))
-    )
+fn flag(parm: &Dict<'_>, key: &[u8]) -> bool {
+    parm.get::<bool>(key) == Some(true)
 }
 
 /// The predictor `parm` asks for. A value out of range is kept as one a
 /// consumer refuses (0, or 255 for the kind).
-fn predictor_of(parm: Option<&Dict>) -> Option<Predictor> {
-    let kind = int(parm, "Predictor", 1);
+fn predictor_of(parm: &Dict<'_>) -> Option<Predictor> {
+    let kind = int(parm, b"Predictor", 1);
     (kind > 1).then(|| Predictor {
         kind: u8::try_from(kind).unwrap_or(u8::MAX),
-        colors: u32::try_from(int(parm, "Colors", 1)).unwrap_or(0),
-        bits: u8::try_from(int(parm, "BitsPerComponent", 8)).unwrap_or(0),
-        columns: u32::try_from(int(parm, "Columns", 1)).unwrap_or(0),
+        colors: u32::try_from(int(parm, b"Colors", 1)).unwrap_or(0),
+        bits: u8::try_from(int(parm, b"BitsPerComponent", 8)).unwrap_or(0),
+        columns: u32::try_from(int(parm, b"Columns", 1)).unwrap_or(0),
     })
 }
 
-fn ccitt(parm: Option<&Dict>) -> RasterCodec {
+fn ccitt(parm: &Dict<'_>) -> RasterCodec {
     RasterCodec::Ccitt {
-        k: i32::try_from(int(parm, "K", 0)).unwrap_or(0),
-        end_of_line: flag(parm, "EndOfLine"),
-        encoded_byte_align: flag(parm, "EncodedByteAlign"),
-        black_is_1: flag(parm, "BlackIs1"),
-        columns: u32::try_from(int(parm, "Columns", 1728)).unwrap_or(0),
-        rows: u32::try_from(int(parm, "Rows", 0)).unwrap_or(0),
+        k: i32::try_from(int(parm, b"K", 0)).unwrap_or(0),
+        end_of_line: flag(parm, b"EndOfLine"),
+        encoded_byte_align: flag(parm, b"EncodedByteAlign"),
+        black_is_1: flag(parm, b"BlackIs1"),
+        columns: u32::try_from(int(parm, b"Columns", 1728)).unwrap_or(0),
+        rows: u32::try_from(int(parm, b"Rows", 0)).unwrap_or(0),
     }
 }
 
@@ -420,29 +311,21 @@ fn named(name: &str) -> RasterSpace {
     }
 }
 
-/// The color space `cs` names, found in the object `at` (where `cs` was found
-/// when it is a reference). `None` when it is not a name or an array, or a
+/// The color space `cs` names. `None` when it is not a name or an array, or a
 /// reference to nothing.
-fn space(
-    cs: &Primitive,
-    objects: &mut Objects<'_>,
-    at: Source,
-    decrypt: Decrypt<'_>,
-    indexed_ok: bool,
-) -> Option<RasterSpace> {
-    let (cs, from) = objects.follow(cs)?;
-    let at = from.or(at);
-    match &cs {
-        Primitive::Name(n) => Some(named(n)),
-        Primitive::Array(items) => {
-            let Some(Primitive::Name(n)) = items.first() else {
+fn space(cs: &Object<'_>, indexed_ok: bool) -> Option<RasterSpace> {
+    match cs {
+        Object::Name(n) => Some(named(n.as_str())),
+        Object::Array(items) => {
+            let mut parts = items.iter::<Object<'_>>();
+            let Some(Object::Name(n)) = parts.next() else {
                 return None;
             };
             Some(match n.as_str() {
                 "Indexed" | "I" if indexed_ok => {
-                    indexed(items, objects, at, decrypt).unwrap_or_else(|| other("Indexed"))
+                    indexed(&mut parts).unwrap_or_else(|| other("Indexed"))
                 }
-                "ICCBased" => icc(items.get(1), objects),
+                "ICCBased" => icc(parts.next()),
                 n => named(n),
             })
         }
@@ -452,50 +335,40 @@ fn space(
 
 /// `[/ICCBased profile]`: by the profile's component count, else its
 /// alternate space.
-fn icc(profile: Option<&Primitive>, objects: &mut Objects<'_>) -> RasterSpace {
-    let Some((Primitive::Stream { info, .. }, _)) = profile.and_then(|p| objects.follow(p)) else {
+fn icc(profile: Option<Object<'_>>) -> RasterSpace {
+    let Some(Object::Stream(profile)) = profile else {
         return other("ICCBased");
     };
-    match info.get("N") {
-        Some(Primitive::Integer(1)) => RasterSpace::Gray,
-        Some(Primitive::Integer(3)) => RasterSpace::Rgb,
-        Some(Primitive::Integer(4)) => RasterSpace::Cmyk,
-        _ => match info.get("Alternate") {
-            Some(Primitive::Name(n)) => named(n),
-            _ => other("ICCBased"),
+    match profile.dict().get::<i64>(b"N") {
+        Some(1) => RasterSpace::Gray,
+        Some(3) => RasterSpace::Rgb,
+        Some(4) => RasterSpace::Cmyk,
+        _ => match profile.dict().get::<Name<'_>>(b"Alternate") {
+            Some(n) => named(n.as_str()),
+            None => other("ICCBased"),
         },
     }
 }
 
-/// `[/Indexed base hival lookup]`, the lookup a string or a stream.
-fn indexed(
-    items: &[Primitive],
-    objects: &mut Objects<'_>,
-    at: Source,
-    decrypt: Decrypt<'_>,
-) -> Option<RasterSpace> {
-    let base = space(items.get(1)?, objects, at, decrypt, false)?;
+/// `[/Indexed base hival lookup]`, the lookup a string or a stream, after the
+/// name of the family.
+fn indexed(parts: &mut dyn Iterator<Item = Object<'_>>) -> Option<RasterSpace> {
+    // The base of an indexed space is not indexed, so it has no lookup.
+    let base = space(&parts.next()?, false)?;
     let components = match base {
         RasterSpace::Gray => 1,
         RasterSpace::Rgb => 3,
         RasterSpace::Cmyk => 4,
         _ => return None,
     };
-    let (hival, _) = objects.follow(items.get(2)?)?;
-    let hival = u8::try_from(hival.as_i64()?).ok()?;
+    let Object::Number(hival) = parts.next()? else {
+        return None;
+    };
+    let hival = u8::try_from(hival.as_i64()).ok()?;
     let want = (usize::from(hival) + 1) * components;
-    let (lookup, from) = objects.follow(items.get(3)?)?;
-    let at = from.or(at);
-    let mut palette = match lookup {
-        Primitive::String(mut s) => {
-            at.decrypt(decrypt, Content::String, &mut s);
-            s
-        }
-        Primitive::Stream { info, mut data } => {
-            at.decrypt(decrypt, Content::Stream, &mut data);
-            let info = resolve_filter_references(info, objects);
-            apply_filters(&data, &info, want as u64).ok()?.buf
-        }
+    let mut palette = match parts.next()? {
+        Object::String(s) => s.as_bytes().to_vec(),
+        Object::Stream(s) => s.decode_bounded(want as u64, false).data,
         _ => return None,
     };
     palette.truncate(want);

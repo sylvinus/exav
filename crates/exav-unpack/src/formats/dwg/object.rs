@@ -294,6 +294,7 @@ impl<'a> Object<'a> {
         if end > head.end() {
             return Err(BitError::End);
         }
+        dwg.charge(size)?;
         let mut b = Bits::window(data, start, end);
         let type_code = if version >= Version::R2010 {
             object_type(&mut b)?

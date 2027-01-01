@@ -106,6 +106,9 @@ struct Fs {
     max_runs: usize,
     /// A file or directory had more runs than that.
     over_runs: Cell<bool>,
+    /// The bytes read of extent trees, block maps and group descriptors, not
+    /// charged yet: any number of names can be of one inode.
+    unused: Cell<u64>,
 }
 
 /// An inode.
@@ -227,6 +230,12 @@ impl Fs {
         g == 1 || [3u64, 5, 7].iter().any(|&p| is_power_of(g, p))
     }
 
+    /// Block `n`, which holds no file's bytes: counted in `unused`.
+    fn table(&self, v: &mut Vol, n: u64) -> Option<Vec<u8>> {
+        self.unused.set(self.unused.get().saturating_add(self.bs));
+        v.at(n.checked_mul(self.bs)?, crate::bytes::to_usize(self.bs))
+    }
+
     /// The block of group `g`'s inode table.
     fn inode_table(&mut self, v: &mut Vol, g: u64) -> Option<u64> {
         if g >= self.groups {
@@ -245,7 +254,7 @@ impl Fs {
                 .saturating_add(u64::from(self.has_super(first)))
         };
         if !self.descs.contains_key(&at) {
-            let block = v.at(at.checked_mul(self.bs)?, crate::bytes::to_usize(self.bs))?;
+            let block = self.table(v, at)?;
             if self.descs.len() >= DESC_CACHE {
                 self.descs.clear();
             }
@@ -371,6 +380,8 @@ impl Fs {
         let upto = ino.size.div_ceil(self.bs);
         let (runs, mut intact) = self.runs(v, ino, upto);
         let mut at = 0u64;
+        // Stopped by the member limit, which is said on its own.
+        let mut full = false;
         'runs: for run in runs {
             // A directory with a hole in it.
             intact &= run.logical == at;
@@ -395,10 +406,13 @@ impl Fs {
                 };
                 intact &= dirents(&block, bs, &mut out, limit);
                 if out.len() >= limit {
+                    full = true;
                     break 'runs;
                 }
             }
         }
+        // A directory has a block at least, and every block of its size.
+        intact &= full || (upto > 0 && at >= upto);
         (out, intact)
     }
 }
@@ -567,9 +581,8 @@ impl Map<'_> {
                 let child = u64::from(le32(e, 4)) | u64::from(le16(e, 8)).saturating_mul(1 << 32);
                 self.nodes = self.nodes.saturating_add(1);
                 let read = (self.nodes <= MAX_TREE_NODES)
-                    .then(|| child.checked_mul(self.fs.bs))
-                    .flatten()
-                    .and_then(|o| v.at(o, crate::bytes::to_usize(self.fs.bs)));
+                    .then(|| self.fs.table(v, child))
+                    .flatten();
                 let Some(read) = read else {
                     return Flow::Bad;
                 };
@@ -664,9 +677,8 @@ impl Map<'_> {
         }
         self.nodes = self.nodes.saturating_add(1);
         let read = (self.nodes <= MAX_TREE_NODES)
-            .then(|| ptr.checked_mul(self.fs.bs))
-            .flatten()
-            .and_then(|o| v.at(o, crate::bytes::to_usize(self.fs.bs)));
+            .then(|| self.fs.table(v, ptr))
+            .flatten();
         let Some(read) = read else {
             return Flow::Bad;
         };
@@ -730,6 +742,7 @@ fn open(v: &mut Vol) -> Option<Fs> {
         descs: HashMap::new(),
         max_runs: v.max.checked_div(std::mem::size_of::<Run>()).unwrap_or(0),
         over_runs: Cell::new(false),
+        unused: Cell::new(0),
     };
     // A volume whose root is not a directory is none that can be walked.
     let root = fs.inode(v, ROOT)?;
@@ -793,15 +806,14 @@ pub(crate) fn walk_volume(
         };
         let (list, intact) = fs.entries(&mut v, &ino, &mut left, limit);
         damaged |= !intact;
+        budget.charge_scan(fs.unused.take())?;
         let mut below = Vec::new();
         for (name, n) in list {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let Some(child) = fs.inode(&mut v, n) else {
+            let path = super::vol::join(&prefix, &name);
+            let child = fs.inode(&mut v, n);
+            budget.charge_scan(fs.unused.take())?;
+            let Some(child) = child else {
                 damaged = true;
                 continue;
             };
@@ -820,6 +832,7 @@ pub(crate) fn walk_volume(
                     })? {
                         return Ok(Some(r));
                     }
+                    budget.charge_scan(fs.unused.take())?;
                 }
                 // A link or a node holds no file's bytes.
                 _ => {}
@@ -869,6 +882,7 @@ mod tests {
             descs: HashMap::new(),
             max_runs: 1 << 20,
             over_runs: Cell::new(false),
+            unused: Cell::new(0),
         }
     }
 
@@ -955,8 +969,11 @@ mod tests {
         assert!(ok);
         assert_eq!(r.len(), 3);
         assert_eq!(r[2], (100, 70, 3, false));
+        // The two nodes read, and one below.
+        assert_eq!(f.unused.take(), 2 * 1024);
         // Only the first node is read when nothing past block 50 is wanted.
         let (r, ok) = runs(&f, disk, &root, 50);
+        assert_eq!(f.unused.take(), 1024);
         assert!(ok);
         assert_eq!(r.len(), 2);
     }
@@ -1134,6 +1151,31 @@ mod tests {
         f.sparse2 = true;
         f.backup = [1, 40];
         assert_eq!(have(&f), [0, 1, 40]);
+    }
+
+    /// The blocks that say where a file is are charged by the walk; the files
+    /// are by its caller, which here reads none.
+    #[test]
+    fn the_blocks_that_map_the_files_are_charged() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fs/ext2_blockmap.img.gz"
+        );
+        let packed = crate::read_fixture(path).unwrap();
+        let mut img = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&packed[..]), &mut img)
+            .unwrap();
+        let len = img.len() as u64;
+        let mut budget = Budget::new(crate::Limits::default());
+        let before = budget.remaining_scan();
+        let mut files = 0;
+        let end = walk_volume(&mut Cursor::new(img), len, &mut budget, &mut |_, _| {
+            files += 1;
+            None
+        });
+        assert!(end.is_ok() && files > 0);
+        // More than the group descriptors, which are in one block.
+        assert!(before - budget.remaining_scan() > 4096);
     }
 
     #[test]

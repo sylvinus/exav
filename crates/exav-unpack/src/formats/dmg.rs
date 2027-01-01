@@ -8,6 +8,7 @@
 use super::volumes;
 use crate::source::{ByteSource, Reader};
 use crate::*;
+use std::borrow::Cow;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 /// "koly": the UDIF trailer signature (last 512 bytes of the file).
@@ -33,12 +34,44 @@ const APFS_SIG: &[u8; 4] = b"NXSB";
 
 // ─── Detection ───────────────────────────────────────────────────────────────
 
+/// Whether an object of `len` bytes, read by `read`, ends in a UDIF trailer,
+/// whole or damaged: the signature with the version or the header size right,
+/// or with a property list where it says one is. The four bytes of the
+/// signature alone are a word any text may end near.
+pub(crate) fn ends_in_koly<'a>(len: usize, read: impl Fn(usize, usize) -> Cow<'a, [u8]>) -> bool {
+    let Some(at) = len.checked_sub(512) else {
+        return false;
+    };
+    // Up to the property list's offset and length.
+    let trailer = read(at, 232);
+    let Some(trailer) = trailer.first_chunk::<232>() else {
+        return false;
+    };
+    if !trailer.starts_with(KOLY_SIG) {
+        return false;
+    }
+    if trailer[4..8] == 4u32.to_be_bytes() || trailer[8..12] == 512u32.to_be_bytes() {
+        return true;
+    }
+    let field = |o: usize| {
+        crate::bytes::at(trailer, o, 8)
+            .and_then(|b| b.first_chunk::<8>())
+            .map_or(0, |b| u64::from_be_bytes(*b))
+    };
+    let (offset, length) = (field(216), field(224));
+    length > 0
+        && offset
+            .checked_add(length)
+            .is_some_and(|end| end <= at as u64)
+        && read(crate::bytes::to_usize(offset), 5).starts_with(b"<?xml")
+}
+
 pub(crate) fn is_dmg(p: &Probe) -> bool {
     let data = p.head;
     if p.len == 0 {
         return false;
     }
-    if p.len >= 512 && p.window(p.len.saturating_sub(512), 4)[..] == KOLY_SIG[..] {
+    if ends_in_koly(p.len, |at, n| p.window(at, n)) {
         return true;
     }
     if data.len() >= 8 && &data[0..8] == ENCRCDSA_SIG {
@@ -561,10 +594,22 @@ mod tests {
         super::is_dmg(&Probe::whole(data))
     }
 
+    /// A trailer is claimed whole, and damaged when its version, its size or
+    /// the list it points at holds. The signature alone is not one.
     #[test]
     fn detect_koly_trailer() {
         let mut buf = vec![0u8; 1024];
         buf[512..516].copy_from_slice(b"koly");
+        assert!(!is_dmg(&buf));
+        for (at, value) in [(516, 4u32), (520, 512)] {
+            let mut damaged = buf.clone();
+            damaged[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            assert!(is_dmg(&damaged), "{at}");
+        }
+        // The list at offset 100, of 5 bytes, as the trailer says.
+        buf[100..105].copy_from_slice(b"<?xml");
+        buf[512 + 216..512 + 224].copy_from_slice(&100u64.to_be_bytes());
+        buf[512 + 224..512 + 232].copy_from_slice(&5u64.to_be_bytes());
         assert!(is_dmg(&buf));
     }
 

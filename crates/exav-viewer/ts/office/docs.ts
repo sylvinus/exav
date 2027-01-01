@@ -58,15 +58,15 @@ export async function sniffDocs(bytes: Uint8Array, signal?: AbortSignal): Promis
   return (await officeFormat("docs", bytes, signal)) as DocFormat | "docx" | null;
 }
 
+export const docsWorker = (): Worker => new Worker(new URL("./docs.worker.js", import.meta.url), { type: "module" });
+
 /** Converts in a worker; `signal` (the session's) stops it at once. */
 export async function convertDocs(
   bytes: Uint8Array,
   format: DocFormat,
   options: { signal?: AbortSignal; timeoutMs?: number; maxMemory?: number } = {},
 ): Promise<DocResult> {
-  const host: WorkerHost<DocRequest, DocResult> = createWorkerHost(
-    () => new Worker(new URL("./docs.worker.js", import.meta.url), { type: "module" }),
-  );
+  const host: WorkerHost<DocRequest, DocResult> = createWorkerHost(docsWorker);
   const stop = () => host.destroy();
   options.signal?.addEventListener("abort", stop, { once: true });
   try {

@@ -56,7 +56,8 @@ held.
   decompresses a BLKX run when the filesystem first reaches it and keeps the
   last `--object-cache-bytes` (32 MiB) of decoded runs. An encrypted image is decrypted whole, under the
   buffer limit.
-- *VHD (fixed and dynamic), VHDX, QCOW2, VMDK (sparse and streamOptimized).*
+- *VHD (fixed and dynamic), VHDX, QCOW2, VMDK (sparse and streamOptimized),
+  VDI and Android sparse images.*
   `formats/vdisk.rs` gives each as a `VDisk`, a `Read + Seek` over a layout that
   says where a unit (cluster, block, grain) is. The tables are read from the
   source when a read reaches a unit, never held: a hostile L1 table, BAT or grain
@@ -111,9 +112,8 @@ reported because the parent is not in the file.
 through a window of the source, each member's packed bytes through a reader
 over its range, and a compressed member decoded as it is read, so what is held
 is the LZ window and a bounded stretch of input (a solid group shares one
-window). A volume set is a `RarSpan` over its volumes. An archive with
-encrypted headers, encrypted members or RAR5 links still goes to the
-whole-archive reader when it fits the buffer limit.
+window). A volume set is a `RarSpan` over its volumes. Encrypted headers,
+encrypted members and RAR5 links are read the same way, at any size.
 
 **PDF: measured, and not worth doing.** `extract_pdf` already decompresses
 stream objects one at a time into a budget-bounded buffer, and the file itself

@@ -203,6 +203,27 @@ pub fn image_end(window: &Window, len: usize, limit: usize) -> Option<usize> {
     usize::try_from(end).ok()
 }
 
+/// Where the loader of an AppImage looks for its filesystem: the end of the
+/// section table or of the last section, the later one. Segments and the other
+/// sections are not looked at, whatever they say they hold. `None` if the
+/// headers do not parse or there is no section table.
+#[cfg_attr(not(feature = "squashfs"), allow(dead_code))]
+pub(crate) fn sections_end(window: &Window, len: usize) -> Option<usize> {
+    let mut c = Cached::new(window, len);
+    let header = c.header(true)?;
+    let read = if header.class == Class::ELF64 { 40 } else { 24 };
+    let size = u64::from(header.e_shentsize);
+    let last = u64::from(header.e_shnum)
+        .checked_sub(1)?
+        .checked_mul(size)?;
+    let last = header.e_shoff.checked_add(last)?;
+    let s = c.section_header(&header, last, read)?;
+    let end = last
+        .checked_add(size)?
+        .max(s.sh_offset.saturating_add(s.sh_size));
+    usize::try_from(end).ok()
+}
+
 /// Where the image of the ELF file `window` reads ends, and up to
 /// [`crate::AFTER_IMAGE`] bytes from there, when they run past the first
 /// `searched` bytes, which a check has searched already.

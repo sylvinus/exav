@@ -288,6 +288,31 @@ fn guarded<R>(run: impl FnOnce() -> R) -> Result<R, Reason> {
     })
 }
 
+/// The reader of [`Cx::form_members`].
+#[cfg(feature = "email")]
+fn read_form(
+    src: &dyn ByteSource,
+    boundary: &[u8],
+    budget: &mut Budget,
+    visit: Visit<'_, ()>,
+) -> Result<Option<()>, LimitHit> {
+    crate::stream::guarded(&format_args!("Form"), src, budget, &mut |budget| {
+        crate::formats::email_stream::walk_form(src, boundary, budget, visit)
+    })
+}
+
+#[cfg(not(feature = "email"))]
+fn read_form(
+    _: &dyn ByteSource,
+    _: &[u8],
+    _: &mut Budget,
+    _: Visit<'_, ()>,
+) -> Result<Option<()>, LimitHit> {
+    Err(LimitHit::corrupt(
+        "form: its files are not read on their own by a build without `email`".to_string(),
+    ))
+}
+
 /// The state a walk carries down: the budget, and how it is set up.
 pub struct Cx<'c> {
     budget: &'c mut Budget,
@@ -359,6 +384,23 @@ impl<'c> Cx<'c> {
         let read =
             |budget: &mut Budget, visit: Visit<'_, ()>| crate::walk(format, src, budget, visit);
         self.members_again(at, depth, src, Some(format), v, read, Some(&again))
+    }
+
+    /// [`Self::members`] of a `multipart/form-data` body of `boundary`, which
+    /// its HTTP headers say and not its content: each part is a member.
+    pub fn form_members<T>(
+        &mut self,
+        at: &Path<'_>,
+        depth: u32,
+        src: &dyn ByteSource,
+        boundary: &[u8],
+        v: &mut dyn Visitor<T>,
+    ) -> Descent<T> {
+        let again =
+            |budget: &mut Budget, visit: Visit<'_, ()>| read_form(src, boundary, budget, visit);
+        let read =
+            |budget: &mut Budget, visit: Visit<'_, ()>| read_form(src, boundary, budget, visit);
+        self.members_again(at, depth, src, None, v, read, Some(&again))
     }
 
     /// [`Self::members`] with the reader given: it hands each member to the
@@ -436,7 +478,17 @@ impl<'c> Cx<'c> {
         } = taking;
         let mut ended = match (walked, stopped_with) {
             // A limit of the reader replaces the visitor's stop.
-            (Err(hit), _) => Ended::Limit(hit),
+            (Err(mut hit), _) => {
+                if let Some(also) = hit.also.take() {
+                    let reason = Reason {
+                        kind: ReasonKind::from_limit(also.kind),
+                        text: also.reason,
+                        at: String::new(),
+                    };
+                    note(v, &mut reasons, at, reason);
+                }
+                Ended::Limit(hit)
+            }
             (Ok(_), Some(stopped)) => Ended::Stopped(stopped),
             (Ok(_), None) => Ended::Complete,
         };
@@ -954,8 +1006,8 @@ impl<'t, T> Taking<'t, T> {
             }
         };
         // Nothing decoded: the metadata is all this member has.
-        let nothing =
-            matches!(&body, Body::Mem(data) if data.is_empty()) && meta.unsupported.is_some();
+        let nothing = matches!(&body, Body::Mem(data) if data.is_empty())
+            && (meta.unsupported.is_some() || meta.elsewhere);
         // A part of a split set too large to hold, cut short or with
         // nothing decoded is scanned where it lies, and its set is
         // missing it.

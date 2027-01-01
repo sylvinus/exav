@@ -12,7 +12,7 @@ mod sheets_check;
 
 fuzz_target!(|data: &[u8]| {
     let limits = sheets_check::limits();
-    if let Ok(c) = convert(data, Format::Xls, &limits) {
+    if let Ok(c) = sheets_check::held(&limits, || convert(data, Format::Xls, &limits)) {
         sheets_check::xlsx(&c.xlsx, &limits);
     }
 });

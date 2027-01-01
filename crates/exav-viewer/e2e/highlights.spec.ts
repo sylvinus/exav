@@ -21,7 +21,7 @@ for (const mode of ["sandbox", "page"] as const) {
     await expect(mark).toHaveClass(/exav-viewer-highlight-current/);
     const box = mark.locator(".exav-viewer-highlight-box");
     await expect(box).toHaveCount(1);
-    // The text layer's run for that line, which pdf.js places over the drawn glyphs.
+    // The text layer's run for that line, placed over the drawn glyphs.
     const run = thirdPage.locator(".exav-viewer-pdf-text span", { hasText: "Replace the gutter joint." });
     await expect(run).toBeVisible();
     const b = (await box.boundingBox())!;

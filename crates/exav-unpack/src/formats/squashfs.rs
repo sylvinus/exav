@@ -80,6 +80,11 @@ struct Squash {
     cache: HashMap<u64, (Rc<Vec<u8>>, u64)>,
     /// The last block of fragments read, and which.
     fragment: Option<(u32, Rc<Vec<u8>>)>,
+    /// Bytes read and decoded for the blocks of files and for the tables,
+    /// those given to files, and those charged by [`Squash::unused`].
+    decoded: u64,
+    given: u64,
+    charged: u64,
 }
 
 /// What an inode is.
@@ -176,10 +181,13 @@ impl Squash {
         }
         let raw = v.at(at.checked_add(2)?, size)?;
         let data = if header & 0x8000 != 0 {
-            raw
+            Some(raw)
         } else {
-            self.unpack(&raw, META, v.max as u64)?
+            self.unpack(&raw, META, v.max as u64)
         };
+        let cost = data.as_ref().map_or(META, Vec::len);
+        self.decoded = self.decoded.saturating_add(cost as u64);
+        let data = data?;
         let next = at.checked_add(2)?.checked_add(size as u64)?;
         if self.cache.len() >= CACHED {
             self.cache.clear();
@@ -211,6 +219,7 @@ impl Squash {
                 return None;
             }
             out.extend_from_slice(data.get(inner..inner.checked_add(take)?)?);
+            self.decoded = self.decoded.saturating_add(take as u64);
             inner = 0;
             at = next;
         }
@@ -386,9 +395,24 @@ impl Squash {
         let size = usize::try_from(field & 0x00FF_FFFF).ok()?;
         let raw = v.at(at, size)?;
         if field & 0x0100_0000 != 0 {
+            self.decoded = self.decoded.saturating_add(raw.len() as u64);
             return Some(raw);
         }
-        self.unpack(&raw, crate::bytes::to_usize(self.block_size), v.max as u64)
+        let max = crate::bytes::to_usize(self.block_size);
+        let data = self.unpack(&raw, max, v.max as u64);
+        let cost = data.as_ref().map_or(max.max(size), Vec::len);
+        self.decoded = self.decoded.saturating_add(cost as u64);
+        data
+    }
+
+    /// The bytes decoded that no file was given, not returned before: a block
+    /// can be decoded for one byte of it, by any number of files, and any
+    /// number of names can be of one inode.
+    fn unused(&mut self) -> u64 {
+        let known = self.given.saturating_add(self.charged);
+        let unused = self.decoded.saturating_sub(known);
+        self.charged = self.charged.saturating_add(unused);
+        unused
     }
 
     /// The bytes of a file: held when they are at most `cap`, else read as
@@ -485,6 +509,7 @@ impl Fill for Blocks<'_> {
                     Some(mut b) => {
                         b.resize(want, 0);
                         out.extend_from_slice(&b);
+                        self.fs.given = self.fs.given.saturating_add(want as u64);
                     }
                     None => return Step::Broken(NO_BLOCK),
                 }
@@ -506,6 +531,7 @@ impl Fill for Blocks<'_> {
         match part {
             Some(p) => {
                 self.given = self.given.saturating_add(p.len());
+                self.fs.given = self.fs.given.saturating_add(p.len() as u64);
                 out.extend_from_slice(&p);
                 self.tail = true;
                 Step::More
@@ -530,6 +556,9 @@ fn open(v: &mut Vol) -> Option<Squash> {
         frag_table: 0,
         cache: HashMap::new(),
         fragment: None,
+        decoded: 0,
+        given: 0,
+        charged: 0,
     };
     let (block_size, log) = (u64::from(s.u32(&b, 12)), s.u16(&b, 22));
     if s.u16(&b, 28) != 4
@@ -595,9 +624,11 @@ pub(crate) fn walk_volume(
     // One more than the member limit, so the entry past it is counted and the
     // walk stops there rather than ending short.
     let limit = crate::bytes::to_usize(budget.limits().max_members).saturating_add(1);
-    // The directory listings of an image are all of its directory table.
+    // The directory listings of an image are all of its directory table. The
+    // table after it is said to be at the largest offset where there is none.
     let mut left = fs
         .frag_table
+        .min(len)
         .saturating_sub(fs.dir_table)
         .saturating_mul(4096);
     let mut damaged = false;
@@ -627,15 +658,14 @@ pub(crate) fn walk_volume(
         }
         let (list, intact) = fs.entries(&mut v, block, offset, size, &mut left, limit);
         damaged |= !intact;
+        budget.charge_scan(fs.unused())?;
         let mut below = Vec::new();
         for (name, _, reference) in list {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let Some(inode) = fs.inode(&mut v, reference) else {
+            let path = super::vol::join(&prefix, &name);
+            let inode = fs.inode(&mut v, reference);
+            budget.charge_scan(fs.unused())?;
+            let Some(inode) = inode else {
                 damaged = true;
                 continue;
             };
@@ -661,6 +691,7 @@ pub(crate) fn walk_volume(
                     })? {
                         return Ok(Some(r));
                     }
+                    budget.charge_scan(fs.unused())?;
                 }
                 // A link or a node holds no file's bytes.
                 Kind::Other => {}
@@ -1099,6 +1130,65 @@ mod tests {
         let (e, end) = run(2);
         assert!(!end.unwrap_err().is_corrupt());
         assert_eq!(e.len(), 2);
+    }
+
+    /// Files of one byte that share a block, or a block of fragments, are
+    /// charged for each time it is decoded; an ordinary image for no more than
+    /// its files and its tables, which are less than a block here.
+    #[test]
+    fn a_block_decoded_for_a_byte_of_it_is_charged_whole() {
+        let scan = |img: &[u8], max_scanned_bytes| {
+            let limits = Limits {
+                max_scanned_bytes,
+                ..Limits::default()
+            };
+            walked(img, limits)
+        };
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let file = |n: &'static str| (n, N::File(pat(BS - 1, n.as_bytes()[0])));
+        let files = N::Dir(names.map(file).into());
+        for tails in [false, true] {
+            let mut img = Img::build(false, &files, tails);
+            scan(&img, BS as u64).1.unwrap();
+            // Each file keeps the first byte of its block.
+            let inode = if tails { 32 } else { 36 };
+            let table = inode_table_of(&img) + 2;
+            for i in 0..6 {
+                let size = table + i * inode + 28;
+                img[size..size + 4].copy_from_slice(&1u32.to_le_bytes());
+            }
+            let (got, end) = scan(&img, 7 * BS as u64);
+            end.unwrap();
+            assert!(got.len() == 6 && got.iter().all(|m| m.1.len() == 1));
+            let (_, end) = scan(&img, 5 * BS as u64);
+            assert!(!end.unwrap_err().is_corrupt());
+        }
+    }
+
+    /// The tables are charged as they are read: the list of blocks of a file
+    /// for each file, the listing of a directory for each directory, whether
+    /// it has entries or not.
+    #[test]
+    fn the_tables_read_for_each_name_are_charged() {
+        let scan = |img: &[u8], max_scanned_bytes| {
+            let limits = Limits {
+                max_scanned_bytes,
+                ..Limits::default()
+            };
+            walked(img, limits).1
+        };
+        // A sparse file of 64 blocks, whose list takes 256 bytes, and three
+        // folders that share a listing's metadata block.
+        let file = |n| (n, N::File(vec![0; 64 * BS]));
+        let files = N::Dir(vec![file("a"), file("b"), file("c"), file("d")]);
+        let img = Img::build(false, &files, false);
+        scan(&img, 1 << 20).unwrap();
+        assert!(!scan(&img, 4 * 256).unwrap_err().is_corrupt());
+        let dir = |n| (n, N::Dir(vec![("x", N::Dir(vec![]))]));
+        let folders = N::Dir(vec![dir("a"), dir("b"), dir("c")]);
+        let img = Img::build(false, &folders, false);
+        scan(&img, 1 << 20).unwrap();
+        assert!(!scan(&img, 300).unwrap_err().is_corrupt());
     }
 
     #[test]

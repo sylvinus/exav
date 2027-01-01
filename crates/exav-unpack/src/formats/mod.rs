@@ -67,6 +67,15 @@ pub(crate) mod gzip;
 pub(crate) mod iso;
 #[cfg(feature = "lha")]
 pub(crate) mod lha;
+#[cfg(feature = "lha")]
+mod lha_header;
+#[cfg(all(test, feature = "lha"))]
+mod lha_oracle;
+#[cfg(any(feature = "lha", feature = "arj", feature = "zoo"))]
+mod lzh;
+// Read by the LHA, ZOO and ARC readers.
+#[cfg(any(feature = "lha", feature = "zoo", feature = "arc"))]
+mod crc16;
 #[cfg(feature = "lzip")]
 pub(crate) mod lzip;
 #[cfg(feature = "lzma")]
@@ -105,16 +114,14 @@ pub(crate) mod ole;
 mod ole_crypto;
 #[cfg(feature = "ole")]
 pub mod ppt;
-#[cfg(all(feature = "ole", feature = "decrypt", feature = "test-util"))]
+#[cfg(all(feature = "ole", feature = "decrypt", feature = "_test-util"))]
 pub use ole_crypto::encrypt_ooxml;
+#[cfg(all(feature = "ole", feature = "decrypt"))]
+pub use ole_crypto::{PackageRefused, decrypt_package};
 #[cfg(feature = "zip")]
 pub mod package;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
-#[cfg(feature = "pdf")]
-mod pdf_objstm;
-#[cfg(feature = "pdf")]
-pub(crate) mod pdf_parse;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf_raster;
 #[cfg(feature = "pictures")]
@@ -185,6 +192,8 @@ pub(crate) mod nsis;
 pub(crate) mod ntfs;
 #[cfg(feature = "onenote")]
 pub(crate) mod onenote;
+#[cfg(feature = "p7m")]
+pub mod p7m;
 #[doc(hidden)]
 pub mod partition;
 #[cfg(any(feature = "rar", feature = "sevenz", feature = "zip"))]
@@ -212,7 +221,10 @@ pub(crate) mod squashfs;
 /// conventions of malware distribution. A password-protected dropper is a
 /// classic scanner-evasion trick, so opening these with no configuration
 /// matters, as `VelvetSweatshop` does for Office.
-#[cfg(all(feature = "decrypt", any(feature = "zip", feature = "rar")))]
+#[cfg(all(
+    feature = "decrypt",
+    any(feature = "zip", feature = "rar", feature = "arj")
+))]
 pub(crate) const DEFAULT_ARCHIVE_PASSWORDS: &[&str] =
     &["infected", "virus", "malware", "password", "123456"];
 // Every container exav recognises but does not open reports through here.
@@ -220,6 +232,8 @@ pub(crate) mod reported;
 #[cfg(feature = "sevenz")]
 pub(crate) mod sevenz;
 pub(crate) mod sniff;
+// Compiled in every build, for detection; its walk is behind `dicom`.
+pub mod dicom;
 #[cfg(feature = "stuffit")]
 pub(crate) mod stuffit;
 #[cfg(feature = "tar")]
@@ -234,6 +248,12 @@ pub(crate) mod upx;
 mod vba;
 // Virtual disks read in place, and the partitions and filesystems walked on
 // them: shared by every format that has a disk in it.
+#[cfg(feature = "diskimage")]
+pub(crate) mod android_sparse;
+#[cfg(feature = "asar")]
+pub(crate) mod asar;
+#[cfg(feature = "diskimage")]
+pub(crate) mod vdi;
 #[cfg(any(feature = "vhd", feature = "diskimage", feature = "dmg"))]
 pub(crate) mod vdisk;
 #[cfg(feature = "vhd")]
@@ -271,7 +291,9 @@ pub(crate) mod volumes;
     feature = "squashfs",
     feature = "cramfs",
     feature = "romfs",
-    feature = "erofs"
+    feature = "erofs",
+    feature = "iso",
+    feature = "asar"
 ))]
 mod vol;
 #[cfg(feature = "wim")]
@@ -307,6 +329,8 @@ pub(crate) mod pepack;
 pub(crate) mod pyc;
 #[cfg(feature = "rtf")]
 pub mod rtf;
+#[cfg(any(feature = "ole", feature = "tnef"))]
+mod rtfcp;
 #[cfg(feature = "screnc")]
 mod screnc;
 #[cfg(feature = "sfx")]
@@ -321,6 +345,8 @@ pub(crate) mod tnef;
 mod uuencode;
 #[cfg(feature = "xdp")]
 mod xdp;
+#[cfg(feature = "email")]
+pub(crate) mod yenc;
 
 /// How UPX is spelled in the name of a member (`<name>-packed image`, which
 /// `--detect packed` reports as `Heuristics.Packed.<name>`). Both readers that
@@ -348,8 +374,8 @@ pub(crate) use binhex::{
 pub(crate) use dmg::is_dmg;
 #[cfg(feature = "email")]
 pub use email::MULTIPART_NOT_FOUND;
-#[cfg(feature = "email")]
-pub(crate) use email::extract_email;
+#[cfg(all(feature = "email", feature = "text"))]
+pub(crate) use email::{ParseCost, parse_room};
 #[cfg(feature = "javaclass")]
 pub(crate) use javaclass::extract_javaclass;
 #[cfg(feature = "lnk")]
@@ -399,7 +425,7 @@ pub(crate) use upx::{has_dos_packheader, has_upx_header_in};
 #[cfg(feature = "uuencode")]
 pub(crate) use uuencode::{extract_uuencode, looks_like_uuencode};
 #[cfg(feature = "xdp")]
-pub(crate) use xdp::{extract_xdp, has_adobe_root, looks_like_xdp};
+pub(crate) use xdp::{extract_xdp, has_adobe_root, looks_like_xdp, root_is_xdp};
 #[cfg(feature = "zip")]
 pub(crate) use zip::extract_zip;
 // Exposed for the rar5_check example / integration tests.

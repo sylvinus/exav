@@ -1,6 +1,6 @@
 ---
 title: Roadmap
-description: What's next for exav, from signature-matching performance and one read pass for large files to broader bytecode coverage, streaming the containers still read whole, volume sets inside archives, the viewer's Office converters, document text search and less dependency unsafe.
+description: Where exav is going and what's next, from one engine that scans, opens and draws files to signature-matching performance, broader bytecode coverage, more readers, the viewer's Office converters, document text search and less dependency unsafe.
 ---
 
 exav is beta and `0.0.x`: any release may change behaviour or APIs. What has
@@ -15,6 +15,27 @@ a roadmap item: please [open an issue](https://github.com/sylvinus/exav/issues)
 The exceptions are the documented detection gaps: unimplemented
 [`Target:` values](/scanner/reference/comparison-with-clamav/#targets) and ClamAV's
 [per-family heuristics](/scanner/reference/comparison-with-clamav/#heuristic-alerts).
+
+## Where exav is going
+
+One engine in Rust that scans, opens and draws files, the same on the server and
+in the browser, safe with files from strangers. 0.0.5 brings the pieces
+together: Word, Excel and PowerPoint drawn by exav's own engine, a verdict over
+HTTP, thumbnails from the daemon, and QR codes read in every kind of file that
+exav draws.
+
+## Planned next
+
+- **The daemon joins split archives** given one part, as the command does.
+- **The updater checks what it installs**: the checksum of a downloaded database,
+  and a warning when its version is lower.
+- **More readers**: PyInstaller and single-file .NET programs, PST, LVM, XFS and
+  btrfs, which exav recognises today and does not open.
+- **Suspicions**: a finding by a heuristic you ask for, marked as one in the JSON
+  output with how sure it is.
+- **A mail viewer** (`.eml`, `.msg`, `.mbox`), and EPUB later.
+- **HTTP**: a password, and several instances that share results, when someone
+  asks.
 
 ## Now → next
 
@@ -90,13 +111,12 @@ bounded object, so streaming it would save little memory; raising
 
 ## Documents, search and the viewer
 
-The viewer opens JPEG XL (a fork of the libjxl team's jxl-rs, `forbid(unsafe_code)`
-and built without SIMD), camera RAW files, and converts the old Office
-formats in the browser. What is not done:
+The viewer draws Word, Excel and PowerPoint with exav's own engine, opens JPEG XL
+(a fork of the libjxl team's jxl-rs, `forbid(unsafe_code)` and built without
+SIMD) and camera RAW files, and converts the old Office formats in the browser.
+What is not done:
 
-- **The text-document converter is a prototype.** On the project's test files,
-  32% of the pages of DOC files come out close to a reference rendering,
-  against 50% for DOCX drawn natively. What it reports unsupported (Pages '09,
+- **The text-document converter is a prototype.** What it reports unsupported (Pages '09,
   Word 1 and 2) goes on to the external converter where one is set. Open
   decisions: making it the default even where an external converter is set,
   keeping tracked changes in DOC, and Pages tables, pictures and headers.
@@ -108,12 +128,13 @@ formats in the browser. What is not done:
 - **Searching documents.** `exav-grep --text` and the scanner's text view read
   Markdown, HTML, the XML parts of Office and OpenDocument files with their
   hyperlinks, an email's headers, IFC names and property values, DXF and DWG
-  (a DWG's hyperlinks too), and, behind opt-in features, PDF and the legacy and flat office formats; QR
-  codes in images are read with `--qr`. Still to do: matches located
+  (a DWG's hyperlinks too), and, behind features that the release binaries and the
+  Docker image have, PDF and the legacy and flat office formats; QR
+  codes are read with `--qr`. Still to do: matches located
   by page and by drawing entity. PDF text and the office readers are not
-  defaults because of hayro's `unsafe` and the size of the readers. OCR for
+  in a plain `cargo install` because of the size of the readers. OCR for
   images and scanned pages is proposed.
-- **Drawings and models.** DWG before R13 is reported unsupported. Large
+- **Drawings and models.** Large
   drawings have no level of detail, annotative objects and linked images are
   not resolved (external references are, from the files around the drawing),
   and 3D is out of scope. IFC geometry has
@@ -124,10 +145,10 @@ formats in the browser. What is not done:
   TIFF/EP files of uncompressed samples, or RAF of uncompressed X-Trans
   samples. Compressed layouts and CR3 keep their previews, and a file of them
   with no preview shows an error.
-- **Other viewer gaps.** Replacing a document in a sandboxed frame starts the
-  zoom and position over. Archives left out on purpose: email, OLE
-  containers, OpenDocument and EPUB, packers and installers. Text previews
-  have no line numbers, tree view or search. The browser's own JPEG XL decoder
+- **Other viewer gaps.** Only PDFs and images can be replaced in place, keeping
+  the zoom and position. Archives left out on purpose: email, OLE containers,
+  OpenDocument and EPUB, packers and installers. Text previews have no line
+  numbers, tree view or search. The browser's own JPEG XL decoder
   could spare the module's size where it exists.
 
 ## Hardening: less dependency `unsafe`

@@ -120,21 +120,19 @@ fn a_hit_inside_a_member_reports_its_location() {
 
 /// What a location does to a member's name. A control character (C0, DEL,
 /// C1), a bidirectional control (U+061C, U+200E, U+200F, U+202A to U+202E,
-/// U+2066 to U+2069) and U+2028 / U+2029 become `_`, so a name cannot add a
-/// line to what prints the location or make it read in another order, and a
-/// name keeps its first 200 characters.
+/// U+2066 to U+2069) and U+2028 / U+2029 are written as their codes, so a name
+/// cannot add a line to what prints the location or make it read in another
+/// order, and a name keeps its first 200 characters.
 #[test]
-fn a_location_replaces_control_and_bidirectional_characters() {
+fn a_location_writes_control_and_bidirectional_characters_as_codes() {
     let db = eicar_db();
     let written = format!(
         "a\nb\u{1b}c\u{85}d\u{7f}e\u{202e}f\u{2028}g\u{2029}h\u{2066}i\u{61c}j\u{200f}k{}",
         "z".repeat(300)
     );
-    let shown_head = "a_b_c_d_e_f_g_h_i_j_k";
-    let shown = format!(
-        "{shown_head}{}",
-        "z".repeat(200 - shown_head.chars().count())
-    );
+    let shown_head = r"a\nb\x1bc\x85d\x7fe\u{202e}f\u{2028}g\u{2029}h\u{2066}i\u{61c}j\u{200f}k";
+    // The head is 21 characters of the name.
+    let shown = format!("{shown_head}{}", "z".repeat(200 - 21));
     let blob = zip_with(&written, eicar());
     let (report, location) = scan(&db, &blob);
     assert!(matches!(report.verdict, Verdict::Infected { .. }));

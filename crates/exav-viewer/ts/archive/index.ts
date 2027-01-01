@@ -7,7 +7,7 @@
  * same viewer, an archive inside an archive included.
  */
 import { MATCHERS } from "../core/formats.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface ArchiveOptions {
   /** Defaults: 512 MiB extracted, 20,000 members, as the viewer's limits on a ZIP's directory (`maxExtractedBytes`, `maxMembers`). */
@@ -15,13 +15,14 @@ export interface ArchiveOptions {
   maxMembers?: number;
 }
 
-export function archive(options: ArchiveOptions = {}): FormatPlugin<ArchiveOptions> {
+export function archive(options: ArchiveOptions = {}): BuiltinPlugin<ArchiveOptions> {
   return {
     id: "archive",
     match: MATCHERS.archive,
     capabilities: ["nested"],
     options,
     load: () => import("./renderer.js").then((m) => m.renderer),
+    prefetch: () => import("./renderer.js").then((m) => m.prefetch()),
   };
 }
 

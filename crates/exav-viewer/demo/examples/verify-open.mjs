@@ -7,7 +7,7 @@
 // the committed files/), it asks the viewer's detection (dist/core, from `npm run
 // build`) which format claims it, and then reads it with the engine for that
 // format: the wasm decoders and converters of wasm/ (`npm run build:wasm`),
-// @exav/unpack-wasm for archives and pdf.js for PDF. A file of the `unsupported`
+// and @exav/unpack-wasm for archives. A file of the `unsupported`
 // group must fail; any other must open. Exit 1 on a surprise.
 //
 // What it does not check: that the picture drawn is right (it counts what the
@@ -28,8 +28,9 @@ const need = (p) => {
   if (!fs.existsSync(p)) throw new Error(`${path.relative(pkg, p)} is missing: run npm run build:wasm and npm run build first`);
   return p;
 };
-const load = async (name) => {
-  const mod = await import(pathToFileURL(need(wasm(`exav_viewer_${name}.js`))).href);
+// Another `tag`, another instance of the module.
+const load = async (name, tag = "") => {
+  const mod = await import(`${pathToFileURL(need(wasm(`exav_viewer_${name}.js`))).href}?${encodeURIComponent(tag)}`);
   mod.initSync({ module: fs.readFileSync(wasm(`exav_viewer_${name}_bg.wasm`)) });
   return mod;
 };
@@ -50,9 +51,6 @@ const archive = async () => {
   }
   return unpack;
 };
-
-let pdfjs;
-const pdf = async () => (pdfjs ??= await import(pathToFileURL(path.join(pkg, "node_modules", "pdfjs-dist", "legacy", "build", "pdf.mjs")).href));
 
 const ext = (name) => path.extname(name).slice(1).toLowerCase();
 const GB = 1 << 30;
@@ -80,7 +78,7 @@ const READ = {
   },
   async dwg(name, bytes) {
     const m = await engine("dwg");
-    const doc = m.parseDrawing(bytes, GB / 2);
+    const doc = m.parseDrawing(bytes, GB / 2, Infinity);
     const layouts = JSON.parse(doc.layoutsJson());
     let best = 0;
     for (const l of layouts) {
@@ -92,11 +90,27 @@ const READ = {
   },
   async model(name, bytes, id) {
     const m = await engine("model");
-    const model = { stl: m.parseStl, obj: m.parseObj, ply: m.parsePly, gltf: m.parseGltf, ifc: m.parseIfc }[id](bytes, 20_000_000);
+    const max = 20_000_000;
+    // 0: no limit on the points, the parts and the textures.
+    const model = {
+      stl: () => m.parseStl(bytes, max),
+      obj: () => m.parseObj(bytes, max, 0, 0, 0, [], new Uint8Array(), new Uint32Array()),
+      ply: () => m.parsePly(bytes, max, 0),
+      gltf: () => m.parseGltf(bytes, max, 0, 0, 0),
+      ifc: () => m.parseIfc(bytes, max),
+      step: () => m.parseStep(bytes, max, 0),
+    }[id]();
     const meta = JSON.parse(model.metaJson());
     const tris = meta.batches.reduce((n, b) => n + b.indices / 3, 0);
-    if (!tris) throw new Error("no triangles");
-    return `${tris} triangles, ${meta.elements.length} element(s)`;
+    const points = model.takePoints().length / 3;
+    if (!tris && !points) throw new Error("no triangles and no points");
+    return `${tris ? `${tris} triangles` : `${points} points`}, ${meta.elements.length} element(s)`;
+  },
+  async dicom(name, bytes) {
+    const file = (await engine("dicom")).openDicom(bytes, 0, 0, 0, 0);
+    const picture = file.render(0);
+    if (!picture.rgba.some((v, i) => i % 4 !== 3 && v)) throw new Error("the first frame is all black");
+    return `first frame ${picture.width}x${picture.height}`;
   },
   async ooxml(name, bytes, id) {
     const a = (await archive()).Archive.open(bytes);
@@ -118,17 +132,14 @@ const READ = {
     return `${c.slides} slide(s)`;
   },
   async pdf(name, bytes) {
-    const lib = await pdf();
-    const task = lib.getDocument({ data: new Uint8Array(bytes), useSystemFonts: false, isEvalSupported: false, verbosity: 0 });
-    try {
-      const doc = await task.promise;
-      const outline = await doc.getOutline();
-      const page = await doc.getPage(1);
-      const annots = (await page.getAnnotations()).length;
-      return `${doc.numPages} page(s), ${outline?.length ?? 0} outline entries, ${annots} annotations on page 1`;
-    } finally {
-      await task.destroy();
-    }
+    // An instance opens one document.
+    const m = await load("pdf", name);
+    // A copy: the module takes the bytes.
+    const { pages } = JSON.parse(m.open(new Uint8Array(bytes)));
+    const outline = JSON.parse(m.outline(16, 10_000)).entries.length;
+    const links = JSON.parse(m.links(0)).links.length;
+    const notes = JSON.parse(m.notes(0)).notes.length;
+    return `${pages} page(s), ${outline} outline entries, ${links} links and ${notes} notes on page 1`;
   },
   async text(name, bytes) {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -173,7 +184,7 @@ const ROUTE = {
   ply: (n, b) => READ.model(n, b, "ply"), gltf: (n, b) => READ.model(n, b, "gltf"), docx: (n, b) => READ.ooxml(n, b, "docx"), xlsx: (n, b) => READ.ooxml(n, b, "xlsx"),
   pptx: (n, b) => READ.ooxml(n, b, "pptx"), rtf: READ.docs, doc: READ.docs, odt: READ.docs, xls: READ.sheets, ods: READ.sheets, numbers: READ.sheets,
   ppt: READ.slides, odp: READ.slides, keynote: READ.slides, odg: READ.slides, visio: READ.slides, pdf: READ.pdf, text: READ.text, csv: READ.csv,
-  archive: READ.archive, video: READ.media, audio: READ.media,
+  archive: READ.archive, video: READ.media, audio: READ.media, step: (n, b) => READ.model(n, b, "step"), dicom: READ.dicom,
 };
 
 let surprises = 0;

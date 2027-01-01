@@ -7,17 +7,13 @@ import { serve } from "../core/worker-host.js";
 import type { ModelAnswer, ModelCall, ModelStats } from "./engine.js";
 import { takeModel } from "./pack.js";
 
-let ready: Promise<unknown> | null = null;
-
 // The points and triangles of the model read, until the page asks for the
 // figures, which it does after showing the model (they take a sort of the
 // corners).
 let kept: ReturnType<typeof parseThreemf> | null = null;
 
-serve<ModelCall, ModelAnswer>(async (r) => {
+serve<ModelCall, ModelAnswer>(init, async (r) => {
   const started = performance.now();
-  ready ??= init();
-  await ready;
   if ("measure" in r) {
     const model = kept;
     kept = null;

@@ -280,6 +280,30 @@ fn pictures_are_read_when_a_slide_shows_them() {
     );
 }
 
+#[test]
+fn an_object_counts_for_each_frame_that_shows_it() {
+    use std::io::Write;
+    let ns = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+    let frames = r#"<draw:frame><draw:object xlink:href="./Object 1"/></draw:frame>"#.repeat(100);
+    let content = format!(
+        r#"<office:document-content {ns}><office:body><office:presentation><draw:page>{frames}</draw:page></office:presentation></office:body></office:document-content>"#
+    );
+    let object = format!("<a>{}</a>", " ".repeat(1 << 20));
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = FileOptions::default().method(Method::Deflated);
+    for (name, data) in [("content.xml", &content), ("Object 1/content.xml", &object)] {
+        z.start_file(name, opts).unwrap();
+        z.write_all(data.as_bytes()).unwrap();
+    }
+    let odp = z.finish().unwrap().into_inner();
+    let within = |mib: u64| {
+        let limits = Limits::default().with_max_memory(mib << 20);
+        convert(&odp, Format::Odp, &limits).err()
+    };
+    assert_eq!(within(32), Some(Error::TooLarge("memory")));
+    assert_eq!(within(512), None);
+}
+
 fn base64(d: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();

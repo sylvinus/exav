@@ -263,6 +263,7 @@ fn converters(limits: &exav_unpack::Limits) -> Limits {
         max_slides: count32(d.max_slides),
         max_shapes: count(d.max_shapes),
         max_links: limits.max_page_links,
+        max_items: limits.max_list_items.unwrap_or_else(|| count(d.max_items)),
     }
 }
 

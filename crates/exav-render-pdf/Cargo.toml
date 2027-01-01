@@ -1,0 +1,75 @@
+[package]
+name = "exav-render-pdf"
+description = "A PDF renderer in safe Rust: pages into pixels, their text, and what a file says about itself, over a modified copy of hayro."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["pdf", "renderer", "rasterizer", "hayro"]
+categories = ["rendering", "parser-implementations"]
+readme = "README.md"
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE"]
+
+[dependencies]
+exav-render-shared = { path = "../exav-render-shared", version = "0.0.5", default-features = false, features = ["_pdf"] }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, features = ["pdf-pages", "icc", "xml"] }
+kurbo = { version = "0.13" }
+# Glyph outlines, advances and kerning of a PDF's fonts. Without
+# `autohint_shaping`: it reads the font's substitution tables, for which a
+# damaged font can take minutes, and a PDF names its glyphs.
+skrifa = { version = "0.50", default-features = false, features = ["std", "type1"] }
+# What `src/hayro/` depends on besides: copies of hayro-cmap 0.1.2, hayro-font
+# 0.6.0 and hayro-interpret 0.10.0, exav's own code from the copy on (their
+# `README.md`). hayro-postscript is pinned with `=` for `cargo install`, the
+# others are at the minor versions upstream's manifests ask for.
+hayro-postscript = { version = "=0.2.0", default-features = false }
+bitflags = { version = "2.10" }
+phf = { version = "0.13.1", default-features = false, features = ["macros"] }
+siphasher = { version = "1" }
+rustc-hash = { version = "2" }
+memchr = { version = "2" }
+# The predefined CMaps are compressed.
+brotli-decompressor = { version = "~5.0", default-features = false, features = ["std"] }
+# ICC colour spaces, at the version and features of exav-unpack's profile reader.
+moxcms = { version = "0.8.1", default-features = false, features = ["in_place", "lut"] }
+# Accents apart from their letters, for the search in a PDF's text (`pdf`).
+# `pdf` has it already through `stringprep`.
+unicode-normalization = { version = "0.1.25", optional = true }
+
+[features]
+default = ["pdf"]
+# Pages as scenes of drawing operations (`Document`), encrypted files included,
+# and `draw` to turn them into pixels.
+pdf = [
+    "pdf-cmaps", "exav-render-shared/pdf", "exav-render-shared/_json",
+    "exav-unpack/decrypt", "exav-unpack/woff2", "dep:unicode-normalization",
+]
+# The predefined CJK CMaps (`hayro::predefined_cmap`), for drawing. A native
+# build holds them (250 KB); a WebAssembly one is handed them at run time
+# (`hayro::cmap::set_bundle`).
+pdf-cmaps = []
+# The substitutes of the 14 standard fonts are not in the build: it is handed
+# them at run time (`hayro::font::handed::set`). Without them their text is not
+# drawn.
+pdf-fonts-handed = ["pdf"]
+# The text of a PDF as a reader sees it (`formats::text::pdf`), for a scanner or
+# a search.
+text-pdf = [
+    "exav-unpack/text", "exav-render-shared/draw", "exav-render-shared/text-pdf",
+]
+# With `text-pdf`, what the pages are drawn for and searched for QR codes.
+qr = ["exav-render-shared/qr"]
+# JPEG and JPEG 2000 pictures of the `image` decoders, for the tests.
+image = ["exav-render-shared/image"]
+jp2 = ["image", "exav-render-shared/jp2"]
+
+[dev-dependencies]
+serde_json = "1"
+exav-render-shared = { path = "../exav-render-shared", default-features = false, features = ["_test-util"] }
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["_test-util", "decrypt"] }
+flate2 = "1.1.10"
+
+[package.metadata.docs.rs]
+all-features = true

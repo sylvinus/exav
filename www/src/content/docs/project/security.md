@@ -32,32 +32,40 @@ please [open an issue](https://github.com/sylvinus/exav/issues).
 - **Bounded extraction:** every materialization is reserved against a budget
   before it is allocated (output bytes, ratio, file count, recursion depth,
   matcher bytes, emulation steps). A decompression bomb is `LIMITS-EXCEEDED`.
-- **In-memory unpacking:** members are decoded in memory. Only an object too
-  large to hold is written to a temporary file under `--spill-dir` (`off` to
-  never write one).
+- **In-memory unpacking:** the scanner decodes members in memory. Only an object
+  too large to hold is written to a temporary file under `--spill-dir` (`off` to
+  never write one). The [`exav-unpack`](/unpack/cli/) command is the one that
+  writes members out, under [path rules of its own](/unpack/cli/#where-it-differs-from-unzip).
 - **Panic isolation:** a parser panic is caught (`catch_unwind`) and reported for
   that container, never as a clean result. An allocation too large to serve and
   stack exhaustion still end the process; the prefork daemon contains them in one
   worker.
 - **`overflow-checks` in release:** arithmetic overflow traps rather than wraps.
-- **Fuzzing:** `cargo-fuzz` targets for the parsers and the emulator, with a
-  short smoke run of every target in CI; `cargo audit` / `cargo deny` in CI.
+- **Fuzzing:** `cargo-fuzz` targets for the parsers and the emulator. CI
+  compiles all of them and runs a short smoke pass of those its workflow lists;
+  `cargo audit` / `cargo deny` in CI.
   Continuous fuzzing is on the [roadmap](/project/roadmap/).
 - **Prefork worker pool:** the daemon runs each job in a worker under
   kernel-enforced limits and replaces a worker that exceeds them (see the
   [daemon guide](/scanner/guides/daemon/)).
 
+- **No program started:** on Linux, `exav` gives up the right to start a program
+  and to load new machine code when it starts (`--no-sandbox` keeps it). It
+  restricts neither files nor the network.
+
 ## On `unsafe`
 
 exav's own scanning, extraction and emulation code is safe Rust: `exav-core`,
 `exav-unpack`, `exav-x86`, `exav-pe-emu`, `exav-imagehash`, `exav-update`,
-`exav-grep` and the ICAP listener are `#![forbid(unsafe_code)]`. The default build runs no C, no
+`exav-grep`, `exav-qr`, `exav-render`, the `exav-render-*` crates and the ICAP and HTTP
+listeners are `#![forbid(unsafe_code)]`. The default build runs no C, no
 UnRAR and no native JIT, so the memory-corruption bugs behind most scanner CVEs
 cannot occur in exav's own code. The
 [bytecode interpreter](/scanner/concepts/bytecode-sandbox/), for one, has no counterpart
 to the bugs that have repeatedly affected ClamAV's C/JIT bytecode VM.
 
-The remaining `unsafe` is the daemon's libc calls and code inside dependencies:
+The remaining `unsafe` is the libc calls of the `exav` binary (the daemon and
+its worker pool) and code inside dependencies:
 SIMD, syscalls, and buffer handling in some decoders that read scanned bytes
 (see [Dependencies](/project/dependencies/) for counts per crate). The
 approach is to minimise it (drop dependencies exav does not need), contain it
@@ -108,6 +116,10 @@ asset:
 - A client that can reach the daemon or the [ICAP listener](/scanner/guides/icap/) can
   request scans, so restrict access regardless: bind to localhost, a private
   network, or a Unix socket.
+- The [HTTP listener](/scanner/guides/http/) has no password either, and a web
+  page of any origin may call it, a loopback address included.
+- With [thumbnails](/scanner/guides/daemon/#thumbnails) on, the daemon also
+  draws the files it is sent, in a pool worker that can be stopped.
 - `--allow-http-scan` (in an `http-scan` build) lets any such client make the
   daemon fetch a URL with `SCANURL`. Leave it off unless every client is
   trusted.

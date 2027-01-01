@@ -37,7 +37,7 @@ function build(runs: Run[]): { records: ArrayBuffer; strings: Uint8Array } {
     view.setUint8(o + 38, r.h ?? 0);
     view.setUint8(o + 39, r.valign ?? 0);
     view.setUint32(o + 28, (r.layer ?? 0) | (7 << 24), true);
-    view.setUint8(o + 44, r.face ?? 0);
+    view.setUint8(o + 44, r.face ?? (r.stroke ? STROKE_FACE : 0));
     view.setUint8(o + 45, r.stroke ? 1 : 0);
     parts.push(bytes);
     at += bytes.length;
@@ -167,6 +167,13 @@ describe("text in the stroke font", () => {
     const centred = build([{ text: "IMA", x: 10, y: 20, u: [2, 0], v: [0, 2], stroke: true, h: 1 }]);
     const c = (await findText(centred.records, centred.strings, "m", 0, { advances }))!.hits[0]!.box;
     expect(c[0]).toBeCloseTo(10 + (-1.3 + 0.4) * 2);
+  });
+
+  it("is boxed by the advances of the shape font its record names", async () => {
+    const { records, strings } = build([{ text: "MM", stroke: true, face: 254 }]);
+    const box = (await findText(records, strings, "mm", 0, { advances: new Map([[advanceKey(254, "M"), 2]]) }))!.hits[0]!.box;
+    expect(box[2] - box[0]).toBeCloseTo(4);
+    expect(box[1]).toBeCloseTo(-1 / 3);
   });
 
   it("is boxed with the average advance until the font's are known", async () => {

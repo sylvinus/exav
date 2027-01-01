@@ -129,6 +129,12 @@ export interface PanelInfo {
   controls: string;
 }
 
+/** What the person last did with the side panel; null: nothing. Kept in memory only. */
+export type PanelChoice = readonly [boolean | null, (open: boolean | null) => void];
+
+/** A `ViewerDialog`'s, over the bodies it makes one file at a time. */
+export const PanelChoiceContext = createContext<PanelChoice | null>(null);
+
 /** Shared by the rails and the toggle among the tools (`ViewerBody` provides it). */
 export const PanelContext = createContext<{ open: boolean; setOpen: (open: boolean) => void; register: (info: PanelInfo | null) => void } | null>(null);
 

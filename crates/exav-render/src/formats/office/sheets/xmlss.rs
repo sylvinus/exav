@@ -12,9 +12,7 @@ use crate::formats::office::sheets::error::{Error, Result};
 use crate::formats::office::sheets::limits::Budget;
 use crate::formats::office::sheets::model::*;
 use crate::formats::office::sheets::r1c1;
-use std::collections::HashMap;
-
-const MAX_CHAIN: usize = 32;
+use std::collections::{HashMap, HashSet};
 
 /// An attribute in the SpreadsheetML namespace, or without one: other
 /// writers than Excel leave the prefix out.
@@ -317,28 +315,44 @@ fn styles(root: &Node, base: &Style) -> HashMap<String, Style> {
         .into_iter()
         .flat_map(|s| children(s, "Style"))
         .filter_map(|s| Some((attr(s, "ID")?, s)))
-        .take(1 << 16)
         .collect();
+    // Sorted, so that styles naming each other as parents give one result.
+    let mut ids: Vec<&str> = defs.keys().copied().collect();
+    ids.sort_unstable();
     let mut out: HashMap<String, Style> = HashMap::new();
-    for &id in defs.keys() {
-        // The chain from the style up, then applied from the top down.
+    for id in ids {
+        // The styles from this one up to one already resolved, then each
+        // applied over its parent.
         let mut chain = vec![];
+        let mut seen = HashSet::new();
+        let mut st = base.clone();
         let mut cur = Some(id);
         while let Some(c) = cur {
+            if let Some(done) = out.get(c) {
+                st = done.clone();
+                break;
+            }
             let Some(n) = defs.get(c) else { break };
-            if chain.len() >= MAX_CHAIN || chain.contains(&c) {
+            if !seen.insert(c) {
                 break;
             }
             chain.push(c);
             cur = attr(n, "Parent").or((c != "Default").then_some("Default"));
         }
-        let mut st = base.clone();
-        for c in chain.iter().rev() {
+        for c in chain.into_iter().rev() {
+            #[cfg(test)]
+            APPLIED.with(|a| a.set(a.get() + 1));
             apply(&mut st, defs[c]);
+            out.insert(c.to_string(), st.clone());
         }
-        out.insert(id.to_string(), st);
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The styles applied on this thread, for the test that counts them.
+    static APPLIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An xsd:dateTime as a 1900 date system serial: Excel's times sit on
@@ -424,9 +438,6 @@ fn rich(data: &Node, base: &Font) -> Option<Value> {
                 }
                 dom::Child::Node(_) => {}
             }
-            if out.len() > 4096 {
-                return;
-            }
         }
     }
     let mut out = vec![];
@@ -447,9 +458,6 @@ fn text(n: &Node) -> String {
                 dom::Child::Text(t) => out.push_str(t),
                 dom::Child::Node(x) if depth < 32 => all(x, out, depth + 1),
                 dom::Child::Node(_) => {}
-            }
-            if out.len() > 1 << 20 {
-                return;
             }
         }
     }
@@ -487,7 +495,7 @@ fn range_r1c1(s: &str) -> Option<Range> {
 }
 
 pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
-    let xml = crate::formats::office::sheets::textenc::xml_utf8(bytes);
+    let xml = crate::formats::xmlenc::xml_utf8(bytes);
     let root = dom::parse(&xml, &mut budget.tree())?;
     if root.name != "ss:Workbook" {
         return Err(Error::NotFormat(format!(

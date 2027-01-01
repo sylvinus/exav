@@ -539,25 +539,166 @@ fn cube_with_material(material: &str) -> Scene {
 }
 
 #[test]
-fn a_specular_glossiness_material_is_coloured_by_its_diffuse_factor() {
+fn a_specular_glossiness_material_is_converted_to_metal_and_rough() {
     let colour = |s: &Scene| s.batches[0].colors.as_ref().unwrap()[..3].to_vec();
-    let both = |extension: &str| {
+    let converted = |extension: &str| {
         cube_with_material(&format!(
-            "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0,1,0,1]}},\
+            "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0,1,0,1],\"metallicFactor\":0.5}},\
              \"extensions\":{{\"KHR_materials_pbrSpecularGlossiness\":{extension}}}}}"
         ))
     };
-    // The extension is used in place of the metallic-roughness colour.
-    assert_eq!(colour(&both("{\"diffuseFactor\":[1,0,0,1]}")), [255, 0, 0]);
-    // Its default is white: the renderer's colour.
-    assert!(both("{}").batches[0].colors.is_none());
-    // Alone, and without it, as before.
-    let alone = cube_with_material(
-        "{\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[0,0,1,1]}}}",
+    let factors = |s: &Scene| {
+        let m = &s.materials[0];
+        assert!(m.pbr && m.spec_gloss.is_none());
+        (m.metallic, m.roughness)
+    };
+    // No specular: a non-metal, whose base colour is the diffuse one over
+    // 0.96. 0.5 linear is 188 of 255, 0.5 / 0.96 is 191.
+    let s = converted("{\"diffuseFactor\":[0.5,0.5,0.5,1],\"specularFactor\":[0,0,0]}");
+    assert_eq!(colour(&s), [191; 3]);
+    assert_eq!(factors(&s), (0.0, 0.0));
+    // Black diffuse with a gold specular colour: a metal of that colour.
+    let s = converted(
+        "{\"diffuseFactor\":[0,0,0,1],\"specularFactor\":[1,0.766,0.336],\"glossinessFactor\":0.75}",
     );
-    assert_eq!(colour(&alone), [0, 0, 255]);
-    let plain = cube_with_material("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,1,0,1]}}");
-    assert_eq!(colour(&plain), [0, 255, 0]);
+    assert_eq!(colour(&s), [255, 227, 157]);
+    let (metallic, roughness) = factors(&s);
+    assert!(
+        (metallic - 1.0).abs() < 1e-3 && roughness == 0.25,
+        "{metallic}"
+    );
+    // In between: 0.2 diffuse under a 0.5 specular.
+    let s = converted("{\"diffuseFactor\":[0.2,0.2,0.2,1],\"specularFactor\":[0.5,0.5,0.5]}");
+    assert!((factors(&s).0 - 0.82557).abs() < 1e-4);
+    // Base colour 0.5972 linear.
+    assert_eq!(colour(&s), [203; 3]);
+}
+
+#[test]
+fn a_specular_glossiness_material_with_maps_is_the_renderers_to_convert() {
+    let doc = |extension: &str| {
+        textured_doc(&format!(
+            "\"materials\":[{{\"extensions\":{{\"KHR_materials_pbrSpecularGlossiness\":{extension}}}}},{{}}],\
+             \"images\":[{{{}}}],\"textures\":[{{\"source\":0}}]",
+            image_uri(&png(4, 4))
+        ))
+    };
+    let s = parse(&doc(
+        "{\"specularGlossinessTexture\":{\"index\":0,\"texCoord\":1},\"specularFactor\":[0.5,1,1],\
+          \"glossinessFactor\":0.5,\"diffuseFactor\":[1,0,0,1]}",
+    ));
+    let m = &s.materials[s.batches[0].material.unwrap() as usize];
+    let spec_gloss = m.spec_gloss.unwrap();
+    assert_eq!(spec_gloss.specular, [0.5, 1.0, 1.0]);
+    assert_eq!(spec_gloss.glossiness, 0.5);
+    assert_eq!(spec_gloss.map.map(|m| m.coord), Some(1));
+    // The vertices keep the diffuse colour, which the conversion starts from.
+    assert_eq!(s.batches[0].colors.as_ref().unwrap()[..3], [255, 0, 0]);
+    assert!(!s.batches[0].uvs[1].is_empty());
+    // A diffuse map alone makes the metal differ by texel too.
+    let s = parse(&doc("{\"diffuseTexture\":{\"index\":0}}"));
+    let m = &s.materials[s.batches[0].material.unwrap() as usize];
+    assert!(m.base.is_some() && m.spec_gloss.is_some_and(|s| s.map.is_none()));
+}
+
+#[test]
+fn metal_and_rough_factors_are_the_materials_with_or_without_a_map() {
+    let s = parse(&textured_doc(
+        "\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":0.25,\"roughnessFactor\":0.75}},{}]",
+    ));
+    let factors: Vec<_> = s
+        .materials
+        .iter()
+        .map(|m| (m.pbr, m.metallic, m.roughness))
+        .collect();
+    // The specification's defaults are 1 and 1.
+    assert_eq!(factors, [(true, 0.25, 0.75), (true, 1.0, 1.0)]);
+    // An unlit material has none, and no more has a primitive with no material.
+    let s = cube_with_material("{\"extensions\":{\"KHR_materials_unlit\":{}}}");
+    assert!(!s.materials[0].pbr);
+    let s = parse(&cube_doc("u16", &with_nodes(&[node("")])));
+    assert!(!s.materials[0].pbr);
+}
+
+#[test]
+fn ior_specular_and_clearcoat_are_read() {
+    let doc = |extensions: &str| {
+        textured_doc(&format!(
+            "\"materials\":[{{\"extensions\":{{{extensions}}}}},{{}}],\
+             \"images\":[{{{}}}],\"textures\":[{{\"source\":0}}]",
+            image_uri(&png(4, 4))
+        ))
+    };
+    let s = parse(&doc("\"KHR_materials_ior\":{\"ior\":2},\
+         \"KHR_materials_specular\":{\"specularFactor\":0.5,\"specularColorFactor\":[1,0.5,2],\
+           \"specularTexture\":{\"index\":0},\"specularColorTexture\":{\"index\":0,\"texCoord\":1}},\
+         \"KHR_materials_clearcoat\":{\"clearcoatFactor\":0.8,\"clearcoatRoughnessFactor\":0.1,\
+           \"clearcoatTexture\":{\"index\":0},\"clearcoatRoughnessTexture\":{\"index\":0},\
+           \"clearcoatNormalTexture\":{\"index\":0,\"scale\":0.5}}"));
+    let m = &s.materials[s.batches[0].material.unwrap() as usize];
+    assert_eq!(m.ior, Some(2.0));
+    let specular = m.specular.unwrap();
+    assert_eq!((specular.factor, specular.color), (0.5, [1.0, 0.5, 2.0]));
+    assert!(specular.map.is_some() && specular.color_map.is_some_and(|m| m.coord == 1));
+    let coat = m.clearcoat.unwrap();
+    assert_eq!(
+        (coat.factor, coat.roughness, coat.normal_scale),
+        (0.8, 0.1, 0.5)
+    );
+    assert!(coat.map.is_some() && coat.roughness_map.is_some() && coat.normal.is_some());
+    assert_eq!(s.warnings.materials_simplified, 0);
+    // The default index of refraction, and a layer of no strength, are nothing.
+    let s = parse(&doc("\"KHR_materials_ior\":{\"ior\":1.5},\
+         \"KHR_materials_clearcoat\":{\"clearcoatTexture\":{\"index\":0}}"));
+    let m = &s.materials[s.batches[0].material.unwrap() as usize];
+    assert_eq!((m.ior, m.clearcoat), (None, None));
+    // A file may require them.
+    let d = cube_doc("u16", &with_nodes(&[node("")]));
+    let required = format!(
+        "{},\"extensionsRequired\":[\"KHR_materials_clearcoat\",\"KHR_materials_ior\",\"KHR_materials_specular\"]}}",
+        &d[..d.len() - 1]
+    );
+    assert_eq!(parse(&required).triangles(), 12);
+}
+
+#[test]
+fn effects_that_are_not_drawn_are_counted_once_a_material() {
+    for (extension, counted) in [
+        (
+            "\"KHR_materials_sheen\":{\"sheenColorFactor\":[0,0.5,0]}",
+            1,
+        ),
+        ("\"KHR_materials_sheen\":{\"sheenRoughnessFactor\":1}", 0),
+        ("\"KHR_materials_iridescence\":{\"iridescenceFactor\":1}", 1),
+        (
+            "\"KHR_materials_anisotropy\":{\"anisotropyStrength\":0.5}",
+            1,
+        ),
+        (
+            "\"KHR_materials_transmission\":{\"transmissionFactor\":1}",
+            1,
+        ),
+        (
+            "\"KHR_materials_transmission\":{\"transmissionFactor\":0}",
+            0,
+        ),
+        (
+            "\"KHR_materials_diffuse_transmission\":{\"diffuseTransmissionFactor\":1}",
+            1,
+        ),
+        ("\"KHR_materials_volume\":{\"thicknessFactor\":1}", 0),
+    ] {
+        // Both primitives use the one material.
+        let d = textured_doc(&format!(
+            "\"materials\":[{{\"extensions\":{{{extension}}}}}]"
+        ))
+        .replace("\"material\":1", "\"material\":0");
+        assert_eq!(
+            parse(&d).warnings.materials_simplified,
+            counted,
+            "{extension}"
+        );
+    }
 }
 
 #[test]
@@ -861,6 +1002,36 @@ fn sparse_accessors_replace_elements_and_zero_the_rest() {
 }
 
 #[test]
+fn a_sparse_accessor_of_indices_replaces_them() {
+    // 16-bit indices 0, 0, 0; the sparse list says 1 and 2 (8-bit places,
+    // 16-bit values, as the values have the accessor's own type).
+    let mut data = vec![1u8, 2, 0, 0];
+    data.extend([1u16, 2].iter().flat_map(|v| v.to_le_bytes()));
+    data.extend([0u16, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    data.extend(floats(&[0., 0., 0., 1., 0., 0., 0., 2., 0.]));
+    let doc = |view: &str| {
+        format!(
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:;base64,{}\",\"byteLength\":{}}}],\
+             \"bufferViews\":[{{\"buffer\":0,\"byteLength\":2}},{{\"buffer\":0,\"byteOffset\":4,\"byteLength\":4}},\
+             {{\"buffer\":0,\"byteOffset\":8,\"byteLength\":6}},{{\"buffer\":0,\"byteOffset\":16,\"byteLength\":36}}],\
+             \"accessors\":[{{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"bufferView\":3}},\
+             {{{view}\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\",\
+             \"sparse\":{{\"count\":2,\"indices\":{{\"bufferView\":0,\"componentType\":5121}},\"values\":{{\"bufferView\":1}}}}}}],\
+             \"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}],\
+             \"nodes\":[{{\"mesh\":0}}]}}",
+            base64(&data),
+            data.len()
+        )
+    };
+    // Over a buffer view, and over the zeros of an accessor with none.
+    for view in ["\"bufferView\":2,", ""] {
+        let s = parse(&doc(view));
+        assert_eq!(triangles(&s), [[[0., 0., 0.], [1., 0., 0.], [0., 2., 0.]]]);
+        assert_eq!(s.warnings.invalid, 0, "{view}");
+    }
+}
+
+#[test]
 fn interleaved_attributes_are_read_through_the_stride() {
     // Position and normal of each of three vertices, 24 bytes apart.
     let data = floats(&[
@@ -889,8 +1060,6 @@ fn what_is_not_drawn_is_counted() {
     let s = parse(&lines);
     assert_eq!(s.triangles(), 0);
     assert_eq!(s.warnings.unsupported["lines"], 1);
-    let strip = d.replace("\"indices\":1}", "\"indices\":1,\"mode\":5}");
-    assert_eq!(parse(&strip).warnings.unsupported["triangle strips"], 1);
     let draco = d.replace(
         "\"indices\":1}",
         "\"indices\":1,\"extensions\":{\"KHR_draco_mesh_compression\":{}}}",
@@ -906,6 +1075,181 @@ fn what_is_not_drawn_is_counted() {
     let s = parse(&meshopt);
     assert_eq!(s.warnings.unsupported["EXT_meshopt_compression"], 1);
     assert_eq!(s.warnings.invalid, 0);
+}
+
+/// A mesh of one primitive over `VEC3` accessors, one for each list of
+/// points, followed by the `u8` indices `indices` as the next accessor.
+/// `primitive` and `rest` are JSON.
+fn points_doc(lists: &[&[[f64; 3]]], indices: &[u8], primitive: &str, rest: &str) -> String {
+    let mut data = Vec::new();
+    let (mut views, mut accessors) = (Vec::new(), Vec::new());
+    for (i, list) in lists.iter().enumerate() {
+        let at = data.len();
+        data.extend(floats(&list.concat()));
+        views.push(format!(
+            "{{\"buffer\":0,\"byteOffset\":{at},\"byteLength\":{}}}",
+            data.len() - at
+        ));
+        accessors.push(format!(
+            "{{\"bufferView\":{i},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}",
+            list.len()
+        ));
+    }
+    views.push(format!(
+        "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}",
+        data.len(),
+        indices.len()
+    ));
+    accessors.push(format!(
+        "{{\"bufferView\":{},\"componentType\":5121,\"count\":{},\"type\":\"SCALAR\"}}",
+        lists.len(),
+        indices.len()
+    ));
+    data.extend(indices);
+    document(
+        &format!("\"uri\":\"data:;base64,{}\"", base64(&data)),
+        data.len(),
+        &format!(
+            "\"bufferViews\":[{}],\"accessors\":[{}],\"meshes\":[{{\"primitives\":[{{{primitive}}}]}}]",
+            views.join(","),
+            accessors.join(",")
+        ),
+        rest,
+    )
+}
+
+const CORNERS: [[f64; 3]; 3] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+
+#[test]
+fn morph_targets_are_drawn_at_their_default_weights() {
+    let up = [[0., 0., 2.]; 3];
+    let turn = [[1., 0., -1.]; 3];
+    let face = [[0., 0., 1.]; 3];
+    let primitive = "\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":4,\
+                     \"targets\":[{\"POSITION\":2,\"NORMAL\":3}]";
+    let doc = |mesh_weights: &str, node: &str| {
+        points_doc(&[&CORNERS, &face, &up, &turn], &[0, 1, 2], primitive, node)
+            .replace("\"primitives\"", &format!("{mesh_weights}\"primitives\""))
+    };
+    // The mesh's weight, and the node's over it.
+    let s = parse(&doc("\"weights\":[0.5],", "\"nodes\":[{\"mesh\":0}]"));
+    assert_eq!(triangles(&s)[0][1], [1., 0., 1.]);
+    let s = parse(&doc(
+        "\"weights\":[0.5],",
+        "\"nodes\":[{\"mesh\":0,\"weights\":[1]},{\"mesh\":0,\"weights\":[0]}],\
+         \"scenes\":[{\"nodes\":[0,1]}]",
+    ));
+    assert_eq!(triangles(&s)[0][1], [1., 0., 2.]);
+    // The second instance is not morphed by the first.
+    assert_eq!(triangles(&s)[1][1], [1., 0., 0.]);
+    assert_eq!(&s.batches[0].normals[..3], &[1., 0., 0.]);
+}
+
+#[test]
+fn strips_and_fans_are_drawn_with_their_winding() {
+    // A square as a strip, with a vertex named twice to stitch it, and as a
+    // fan.
+    let strip = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]];
+    let fan = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+    for (mode, points, indices) in [
+        (5, &strip, &[0u8, 1, 2, 3, 3][..]),
+        (6, &fan, &[0, 1, 2, 3][..]),
+    ] {
+        let primitive = format!("\"attributes\":{{\"POSITION\":0}},\"indices\":1,\"mode\":{mode}");
+        let s = parse(&points_doc(
+            &[points],
+            indices,
+            &primitive,
+            "\"nodes\":[{\"mesh\":0}]",
+        ));
+        assert_eq!(s.triangles(), 2, "mode {mode}");
+        assert!(s.warnings.unsupported.is_empty());
+        assert_eq!(s.stats().unwrap().no_area, 0);
+        for n in s.batches[0].normals.chunks(3) {
+            assert_eq!(n, [0., 0., 1.], "mode {mode}");
+        }
+    }
+}
+
+#[test]
+fn gpu_instances_are_placed_under_their_node() {
+    let moves = [[0., 0., 0.], [0., 0., 3.], [0., 0., 6.]];
+    let scales = [[1., 1., 1.], [2., 2., 2.], [1., 1., 1.]];
+    let node = "\"nodes\":[{\"mesh\":0,\"translation\":[10,0,0],\"extensions\":{\"EXT_mesh_gpu_instancing\":\
+                {\"attributes\":{\"TRANSLATION\":1,\"SCALE\":2}}}}],\
+                \"extensionsRequired\":[\"EXT_mesh_gpu_instancing\"]";
+    let d = points_doc(
+        &[&CORNERS, &moves, &scales],
+        &[0, 1, 2],
+        "\"attributes\":{\"POSITION\":0},\"indices\":3",
+        node,
+    );
+    let s = parse(&d);
+    assert_eq!(s.triangles(), 3);
+    assert_eq!(bounds_of(&s), [[10., 0., 0.], [12., 2., 6.]]);
+    assert_eq!(s.elements.len(), 1);
+    // The budget counts each instance.
+    let s = read(d.as_bytes(), 2).unwrap();
+    assert_eq!((s.triangles(), s.warnings.truncated), (2, 1));
+}
+
+#[test]
+fn a_file_that_cannot_be_drawn_names_the_extensions_it_requires() {
+    let required = |name: &str| format!(",\"extensionsRequired\":[\"{name}\"]}}");
+    let d = cube_doc("u16", &with_nodes(&[node("")]));
+    let draco = d.replace(
+        "\"indices\":1}",
+        "\"indices\":1,\"extensions\":{\"KHR_draco_mesh_compression\":{}}}",
+    );
+    let draco = format!(
+        "{}{}",
+        &draco[..draco.len() - 1],
+        required("KHR_draco_mesh_compression")
+    );
+    assert_eq!(
+        read(draco.as_bytes(), 100).unwrap_err(),
+        Error::Requires("KHR_draco_mesh_compression".to_string())
+    );
+    // Meshopt leaves a fallback buffer with no data.
+    let start = d.find("\"uri\"").unwrap();
+    let end = start + d[start..].find(",\"byteLength\"").unwrap() + 1;
+    let meshopt = format!("{}{}", &d[..start], &d[end..]);
+    let meshopt = format!(
+        "{}{}",
+        &meshopt[..meshopt.len() - 1],
+        required("KHR_meshopt_compression")
+    );
+    assert_eq!(
+        read(meshopt.as_bytes(), 100).unwrap_err().to_string(),
+        "unsupported glTF file: it requires extensions that are not read: KHR_meshopt_compression"
+    );
+    // What can be drawn is drawn.
+    let other = format!("{}{}", &d[..d.len() - 1], required("KHR_texture_basisu"));
+    assert_eq!(parse(&other).triangles(), 12);
+}
+
+#[test]
+fn a_ktx2_texture_is_named_apart_from_other_unreadable_ones() {
+    // One texture used by two maps is one.
+    let s = cube_with_material(
+        "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"emissiveTexture\":{\"index\":0}}],\
+         \"textures\":[{\"extensions\":{\"KHR_texture_basisu\":{\"source\":0}}}],\
+         \"images\":[{\"uri\":\"a.ktx2\"}",
+    );
+    assert_eq!(s.warnings.textures_ktx2, 1);
+    assert_eq!(s.warnings.textures_unreadable, 0);
+    assert!(s.warnings.unsupported.is_empty());
+    // An image that is a KTX2 file, told by its first bytes.
+    let ktx2 = b"\xABKTX 20\xBB\r\n\x1A\n\0\0\0\0";
+    let s = parse(&textured_doc(&format!(
+        "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}},{{}}],\
+         \"images\":[{{\"uri\":\"data:image/ktx2;base64,{}\"}}],\"textures\":[{{\"source\":0}}]",
+        base64(ktx2)
+    )));
+    assert_eq!(
+        (s.warnings.textures_ktx2, s.warnings.textures_unreadable),
+        (1, 0)
+    );
 }
 
 #[test]
@@ -1675,8 +2019,9 @@ fn materials_that_differ_only_by_colour_share_a_batch() {
            {\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,1,1]}}]",
     ));
     assert_eq!(s.batches.len(), 1);
-    assert_eq!(s.batches[0].material, None);
-    assert!(s.materials.is_empty());
+    assert_eq!(s.batches[0].material, Some(0));
+    assert_eq!(s.materials.len(), 1);
+    assert!(s.materials[0].double_sided);
     let colors = s.batches[0].colors.as_ref().unwrap();
     assert!(colors[..3 * 18] == [255, 0, 0].repeat(18)[..]);
     assert!(colors[3 * 18..] == [0, 0, 255].repeat(18)[..]);
@@ -1697,13 +2042,16 @@ fn a_material_that_is_not_double_sided_hides_its_back() {
     assert_eq!(s.materials.len(), 1);
     assert_eq!(s.batches[0].material, Some(0));
     assert!(!s.materials[0].double_sided);
-    // So has a material that says nothing; a double sided one is the plain
-    // material, which has no entry and is drawn on both sides.
+    // So has a material that says nothing; a double sided one is drawn on
+    // both sides.
     let s = parse(&textured_doc("\"materials\":[{},{\"doubleSided\":true}]"));
     assert_eq!(s.batches.len(), 2);
-    let first = s.batches[0].material.unwrap();
-    assert!(!s.materials[first as usize].double_sided);
-    assert_eq!(s.batches[1].material, None);
+    let sides: Vec<bool> = s
+        .batches
+        .iter()
+        .map(|b| s.materials[b.material.unwrap() as usize].double_sided)
+        .collect();
+    assert_eq!(sides, [false, true]);
     // Materials that differ in nothing else but the flag are two.
     let s = parse(&textured_doc(
         "\"materials\":[{\"doubleSided\":false,\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.5]},\"alphaMode\":\"BLEND\"},\

@@ -152,17 +152,11 @@ impl Layout for Qcow2<'_> {
                 cut: len > avail,
             };
         }
-        // A table entry pointing past the end means the image is truncated:
-        // those bytes are absent rather than hidden, so the cluster stays zero.
         // An offset of zero is no cluster at all, whatever the flag bits say.
-        let host = e & OFFSET_MASK;
-        let n = self
-            .cluster
-            .min(self.size.saturating_sub(idx.saturating_mul(self.cluster)));
-        if host == 0 || host.checked_add(n).is_none_or(|end| end > self.file_len) {
-            return Map::Zero;
+        match e & OFFSET_MASK {
+            0 => Map::Zero,
+            host => Map::plain(host, self.file_len),
         }
-        Map::Plain(host)
     }
 
     fn unpack(&self, _idx: u64, at: u64, stored: u64, cut: bool, out: usize) -> Unpacked {
@@ -410,11 +404,13 @@ mod tests {
         assert_eq!(read(&img, 4).0, [0u8; 4]);
     }
 
-    /// A cluster that is not wholly in the file is absent, not partly read.
+    /// What a cluster has past the end of the file reads as zeros.
     #[test]
     fn a_cluster_past_the_end_of_the_file_reads_as_zeros() {
         let mut img = image(2, COPIED | 1536, b"payload");
-        img.truncate(1536 + 100);
+        img.truncate(1536 + 4);
+        assert_eq!(&read(&img, 7).0, b"payl\0\0\0");
+        img.truncate(1536);
         assert_eq!(read(&img, 7).0, [0u8; 7]);
     }
 

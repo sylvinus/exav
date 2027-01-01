@@ -13,6 +13,7 @@
 use crate::tree::quoted;
 use crate::*;
 use base64::Engine;
+use std::io::{BufRead, Read};
 
 /// Decode one uuencode character: `(c - 0x20) & 0x3F`. The space alias `` ` ``
 /// (0x60) and a literal space both map to 0.
@@ -78,18 +79,32 @@ fn parse_begin_name(rest: &[u8]) -> String {
     }
 }
 
-/// Split `data` into lines, dropping the trailing `\r` of CRLF endings.
-fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    data.split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+/// The longest piece of a line read at once; a data line is far shorter.
+const LINE_PIECE: u64 = 64 * 1024;
+
+/// Read the next line into `line`, without its `\n` or `\r\n`. `false` at the
+/// end.
+fn next_line(src: &mut dyn BufRead, line: &mut Vec<u8>) -> Result<bool, LimitHit> {
+    line.clear();
+    let read = src
+        .take(LINE_PIECE)
+        .read_until(b'\n', line)
+        .map_err(|e| LimitHit::corrupt(format!("uuencode: {e}")))?;
+    line.pop_if(|b| *b == b'\n');
+    line.pop_if(|b| *b == b'\r');
+    Ok(read > 0)
 }
 
-pub(crate) fn extract_uuencode(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    let mut it = lines(data).peekable();
+pub(crate) fn extract_uuencode(
+    mut src: &mut dyn BufRead,
+    budget: &mut Budget,
+    visit: Sink,
+) -> crate::Extracted {
+    let mut line = Vec::new();
     // A member past the object limit is left out; the lines of its body
     // start no member, so the search goes on from where it stopped.
-    'members: while let Some(line) = it.next() {
-        let trimmed = trim_ascii_start(line);
+    'members: while next_line(&mut src, &mut line)? {
+        let trimmed = trim_ascii_start(&line);
         let (base64, rest) = if let Some(r) = trimmed.strip_prefix(b"begin-base64 ") {
             (true, r)
         } else if let Some(r) = trimmed.strip_prefix(b"begin ") {
@@ -107,8 +122,8 @@ pub(crate) fn extract_uuencode(data: &[u8], budget: &mut Budget, visit: Sink) ->
             // Collect Base64 body until a `====` terminator (or EOF), stripping
             // whitespace, then decode in one shot.
             let mut b64 = Vec::new();
-            for body in it.by_ref() {
-                let t = trim_ascii(body);
+            while next_line(&mut src, &mut line)? {
+                let t = trim_ascii(&line);
                 if t.starts_with(b"====") {
                     break;
                 }
@@ -130,8 +145,8 @@ pub(crate) fn extract_uuencode(data: &[u8], budget: &mut Budget, visit: Sink) ->
         } else {
             // Classic body: decode each line until `end`, a blank/zero-length
             // line, or EOF.
-            for body in it.by_ref() {
-                let t = trim_ascii(body);
+            while next_line(&mut src, &mut line)? {
+                let t = trim_ascii(&line);
                 if t == b"end" || t.is_empty() {
                     break;
                 }
@@ -301,7 +316,7 @@ mod tests {
     /// Whether a line of `data` is a terminator, as it was decided by
     /// splitting it into lines.
     fn has_terminator_by_lines(data: &[u8], base64: bool) -> bool {
-        lines(data).any(|l| {
+        data.split(|&b| b == b'\n').any(|l| {
             let t = trim_ascii(l);
             if base64 {
                 t.starts_with(b"====")

@@ -70,7 +70,7 @@ fn a_compressed_qcow2_is_reconstructed_and_scanned() {
 }
 
 #[test]
-#[cfg(feature = "inno")]
+#[cfg(any(feature = "inno", feature = "all-formats"))]
 fn an_installer_embedded_in_an_executable_is_not_reported_clean() {
     // The second shape of the same routing bug. An installer *is* an executable,
     // so `identify` answers `Pe` (correctly, the PE signature scan has to run)
@@ -213,21 +213,28 @@ fn dwg_fixture(path: &str) -> Vec<u8> {
     blob
 }
 
-/// A DWG of R12 or older is a drawing exav does not read: its contents
-/// (compressed or not, nothing of it is examined beyond the raw scan) make
-/// it `PARTIAL`, never clean. The drawing is the ODA File Converter's R12 DWG
-/// of an ezdxf DXF (`exav-unpack/tests/fixtures/dwg/pre-r13/make.py`).
+/// An R12 DWG is read; one older than AC2.10, or cut short, is never clean.
+/// The drawing is the ODA File Converter's R12 DWG of an ezdxf DXF
+/// (`exav-unpack/tests/fixtures/dwg/pre-r13/make.py`).
 #[test]
 #[cfg(any(feature = "dwg", feature = "all-formats"))]
-fn a_drawing_older_than_r13_is_not_clean() {
-    let blob = dwg_fixture("pre-r13/R12.dwg.gz");
+fn a_drawing_older_than_r13_is_clean_only_when_read() {
     let db = Scanner::builtin();
-    match analyze(&db, &blob, &ScanOptions::default()).verdict {
+    let verdict = |blob: &[u8]| analyze(&db, blob, &ScanOptions::default()).verdict;
+    let mut blob = dwg_fixture("pre-r13/R12.dwg.gz");
+    let whole = verdict(&blob);
+    assert!(matches!(whole, Verdict::Clean), "got {whole:?}");
+
+    let cut = verdict(&blob[..blob.len() / 2]);
+    assert!(matches!(cut, Verdict::Unscannable { .. }), "got {cut:?}");
+
+    blob[..6].copy_from_slice(b"AC1.50");
+    match verdict(&blob) {
         Verdict::Unscannable { reason } => assert!(
             reason.contains("before R13"),
             "the reason should say why, got {reason:?}"
         ),
-        other => panic!("an R12 drawing must not scan clean, got {other:?}"),
+        other => panic!("a drawing exav does not read must not scan clean, got {other:?}"),
     }
 }
 

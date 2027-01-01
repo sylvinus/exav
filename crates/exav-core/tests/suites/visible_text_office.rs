@@ -1,4 +1,4 @@
-//! The office formats' text (`visible-text-office`): a DOC, an XLS, a PPT, an
+//! The office formats' text (`text-office`): a DOC, an XLS, a PPT, an
 //! RTF, a flat OpenDocument file is matched through the words a reader sees,
 //! its links are judged, and one whose text cannot be taken out is never
 //! reported clean.

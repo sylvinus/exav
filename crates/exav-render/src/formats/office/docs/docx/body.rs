@@ -1,9 +1,10 @@
 //! Blocks, paragraphs, runs and drawings as WordprocessingML.
 
+use super::parts::{in_list, num_ids};
 use super::props::*;
 use crate::formats::office::common::xmlout::{esc_into, hex};
 use crate::formats::office::docs::model::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 pub const REL_IMAGE: &str =
@@ -49,6 +50,8 @@ pub struct HfPart {
 
 pub struct W<'a> {
     pub doc: &'a Document,
+    /// The list instances of the document.
+    nums: HashSet<u32>,
     pub next_id: u32,
     pub parts: Vec<HfPart>,
     /// The header parts and the footer parts in `parts`, to number the next.
@@ -74,6 +77,7 @@ impl<'a> W<'a> {
     pub fn new(doc: &'a Document, limit: u64) -> W<'a> {
         W {
             doc,
+            nums: num_ids(doc),
             next_id: 1,
             parts: vec![],
             kinds: [0; 2],
@@ -140,7 +144,15 @@ impl<'a> W<'a> {
             .as_ref()
             .filter(|_| self.depth == 0)
             .map(|s| self.sect_pr(s, rels, false));
-        para_props(o, &p.props, &p.mark, sect.as_deref());
+        if in_list(&p.props, &self.nums) {
+            para_props(o, &p.props, &p.mark, sect.as_deref());
+        } else {
+            // A list the document does not define.
+            let mut props = p.props.clone();
+            props.num_id = None;
+            props.num_level = None;
+            para_props(o, &props, &p.mark, sect.as_deref());
+        }
         self.inlines(o, &p.content, rels);
         o.push_str("</w:p>");
     }
@@ -536,7 +548,7 @@ impl<'a> W<'a> {
         }
         let c = &s.columns;
         if c.num > 1 || !c.widths.is_empty() {
-            let _ = write!(o, "<w:cols w:num=\"{}\"", c.num.max(1));
+            let _ = write!(o, "<w:cols w:num=\"{}\"", c.num.clamp(1, 45));
             if c.separator {
                 o.push_str(" w:sep=\"1\"");
             }
@@ -626,6 +638,80 @@ mod tests {
                 "memory"
             ))
         );
+    }
+
+    /// A part of what `doc` is written as.
+    fn written(doc: &Document, part: &str) -> String {
+        let bytes = crate::formats::office::docs::docx::write(doc, 1 << 20).unwrap();
+        let mut z = Zip::open(&bytes).unwrap();
+        String::from_utf8(z.read(part, 1 << 20).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_note_past_the_limit_is_refused_as_the_body_is() {
+        let run = Inline::Run(Run::text(RunProps::default(), "a".repeat(1000)));
+        let para = Block::Para(Para {
+            content: vec![run],
+            ..Para::default()
+        });
+        let doc = Document {
+            footnotes: vec![Note {
+                id: Key::new(1),
+                content: vec![para; 1000],
+            }],
+            ..Document::default()
+        };
+        assert!(crate::formats::office::docs::docx::write(&doc, 2 << 20).is_ok());
+        assert!(crate::formats::office::docs::docx::write(&doc, 100 << 10).is_err());
+    }
+
+    #[test]
+    fn a_paragraph_in_a_list_the_document_lacks_is_in_none() {
+        let para = |id: u32| {
+            Block::Para(Para {
+                props: ParaProps {
+                    num_id: Some(id),
+                    num_level: Some(0),
+                    ..ParaProps::default()
+                },
+                ..Para::default()
+            })
+        };
+        let doc = Document {
+            body: vec![para(1), para(2), para(0)],
+            numbering: Numbering {
+                abstracts: vec![],
+                nums: vec![Num {
+                    id: 1,
+                    abstract_id: 0,
+                    overrides: vec![],
+                }],
+            },
+            ..Document::default()
+        };
+        let b = written(&doc, "word/document.xml");
+        assert!(b.contains("<w:numId w:val=\"1\"/>"), "{b}");
+        assert!(b.contains("<w:numId w:val=\"0\"/>"), "{b}");
+        assert!(!b.contains("<w:numId w:val=\"2\"/>"), "{b}");
+    }
+
+    #[test]
+    fn style_ids_are_written_once() {
+        let doc = Document {
+            styles: vec![
+                // A paragraph style with the id of the default character style.
+                Style::new("DefaultParagraphFont", "A", StyleKind::Paragraph),
+                Style::new("S1", "B", StyleKind::Paragraph),
+                Style::new("S1", "C", StyleKind::Paragraph),
+            ],
+            ..Document::default()
+        };
+        let s = written(&doc, "word/styles.xml");
+        for id in ["DefaultParagraphFont", "S1", "DefaultParagraphFont_"] {
+            let n = s.matches(&format!("w:styleId=\"{id}\"")).count();
+            assert_eq!(n, 1, "{id}: {s}");
+        }
+        assert!(s.contains("<w:name w:val=\"B\"/>"), "{s}");
     }
 
     /// The relationships are found by a hash map: a link met again compares

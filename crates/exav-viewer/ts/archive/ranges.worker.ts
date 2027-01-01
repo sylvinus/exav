@@ -10,10 +10,11 @@
 // local headers (fetched together, from its central directory), then one or
 // two per member opened.
 import init, { Archive, type MemberInfo } from "@exav/unpack-wasm";
-// By namespace: @exav/unpack-wasm 0.0.3 has no `zipTail`, and a named import
-// of it would fail this worker at load. Without it, the rounds find the headers.
+// By namespace: a named import of a `zipTail` the installed package lacks would
+// fail this worker at load. Without it, the rounds find the headers.
 import * as unpack from "@exav/unpack-wasm";
 
+import { announce } from "../core/worker-host.js";
 import { END_TAIL, readFromTail } from "../core/zip-tail.js";
 import { RANGED_ARCHIVE, type RangedReply, type RangedRequest } from "./ranged-protocol.js";
 
@@ -180,6 +181,20 @@ function trim() {
   }
 }
 
+/**
+ * Whether the package's module has trapped in this worker. `isVolumePart` runs
+ * in that module and only looks at a name; once the module has trapped, the
+ * package throws from it instead, saying so.
+ */
+function trapped(): boolean {
+  try {
+    unpack.isVolumePart("");
+    return false;
+  } catch (e) {
+    return /decoder trapped/.test(String((e as Error)?.message ?? e));
+  }
+}
+
 async function reopen(): Promise<Archive> {
   const left = { ...limits };
   if (left.maxExtractedBytes !== undefined) left.maxExtractedBytes = Math.max(0, left.maxExtractedBytes - extracted);
@@ -208,12 +223,14 @@ async function attempt<T>(op: (a: Archive) => Promise<T>, hint = 0): Promise<T> 
       error = e;
     }
     // After a failure the archive is not used again: its reader keeps the
-    // failure, and a trap leaves it on a module that is gone.
+    // failure.
     if (failed || miss !== null) {
       archive?.close().catch(() => {});
       archive = null;
     }
-    if (miss === null) {
+    // After a trap the package opens no other reader in this worker, so there
+    // is no next round: the page replaces the worker.
+    if (miss === null || (failed && trapped())) {
       trim();
       if (failed) throw error;
       return value as T;
@@ -235,6 +252,7 @@ async function run(r: Extract<RangedRequest, { id: number }>): Promise<{ value: 
     case "open":
       size = r.size;
       limits = r.limits;
+      extracted = r.extracted;
       // Its start and its end, where formats begin and a ZIP's directory ends.
       await fetchChunks([0, Math.ceil(size / CHUNK) - 1]);
       format = await attempt(async (a) => a.format());
@@ -262,6 +280,8 @@ async function run(r: Extract<RangedRequest, { id: number }>): Promise<{ value: 
   }
 }
 
+announce(init());
+
 /** One operation at a time: each may restart the archive. */
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -278,7 +298,7 @@ self.onmessage = (e: MessageEvent<RangedRequest>) => {
   queue = queue.then(() =>
     run(r).then(
       ({ value, transfer }) => post({ id: r.id, ok: true, value }, transfer),
-      (error) => post({ id: r.id, ok: false, error: String((error as Error)?.message ?? error) }),
+      (error) => post({ id: r.id, ok: false, error: String((error as Error)?.message ?? error), trapped: trapped() }),
     ),
   );
 };

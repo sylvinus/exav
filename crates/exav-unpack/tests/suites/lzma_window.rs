@@ -235,16 +235,16 @@ mod lzma_tests {
         }
     }
 
-    /// A header that is cut, or has properties that are not any, is damage, as
-    /// it was.
+    /// A header with properties that are not any is damage; one that is cut
+    /// hides nothing, as a stream that is.
     #[test]
-    fn a_header_cut_short_or_with_no_properties_is_damage() {
-        for blob in [&[0x5d, 0, 0, 0x10][..], &[0xFF; 20][..]] {
+    fn a_header_with_no_properties_is_damage_and_a_cut_one_is_not() {
+        for (blob, hides) in [(&[0x5d, 0, 0, 0x10][..], false), (&[0xFF; 20][..], true)] {
             let out = walked(Format::Lzma, blob, SMALL);
             assert_eq!(out.bytes, 0);
             let e = out.read_error.expect("an error");
             assert!(!exav_unpack::is_budget_overflow(&e), "{e}");
-            assert!(exav_unpack::decode_error_hides_content(&e), "{e}");
+            assert_eq!(exav_unpack::decode_error_hides_content(&e), hides, "{e}");
         }
     }
 }

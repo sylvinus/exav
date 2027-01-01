@@ -352,7 +352,7 @@ pub(crate) fn read_table(
                 }
             }
             if is_cell {
-                first_copy(cell, doc, sheet, (r, c), rep, crep, &mut anchored);
+                first_copy(cell, doc, sheet, (r, c), rep, crep, &mut anchored, budget);
             }
             budget.alloc(doc.st.take_charge())?;
             c = c.saturating_add(cn);
@@ -554,6 +554,7 @@ fn set_col_style(sheet: &mut Sheet, cols: &[u32], style: u32) {
 
 /// Merges, array ranges, notes, links, validation and drawings of a cell:
 /// on its first copy only.
+#[allow(clippy::too_many_arguments)]
 fn first_copy<'a>(
     cell: &'a Node,
     doc: &mut Doc,
@@ -562,11 +563,12 @@ fn first_copy<'a>(
     rep: u32,
     crep: u32,
     anchored: &mut Vec<(u32, u32, &'a Node)>,
+    budget: &mut Budget,
 ) {
     let cs = repeat(cell, "table:number-columns-spanned");
     let rs = repeat(cell, "table:number-rows-spanned");
     if (cs > 1 || rs > 1)
-        && sheet.merges.len() < 1 << 20
+        && budget.item(sheet.merges.len(), "merged cells")
         && let Some(m) = (Range {
             r1: r,
             c1: c,
@@ -613,7 +615,7 @@ fn first_copy<'a>(
             text_of(n, &mut s);
             s
         });
-        if sheet.comments.len() < 1 << 16 {
+        if budget.item(sheet.comments.len(), "comments of a sheet") {
             sheet.comments.push(Comment {
                 row: r,
                 col: c,
@@ -628,7 +630,9 @@ fn first_copy<'a>(
             Some(l) => (None, Some(location_to_excel(l))),
             None => (Some(link.clone()).filter(|u| safe_url(u)), None),
         };
-        if (url.is_some() || location.is_some()) && sheet.hyperlinks.len() < 1 << 16 {
+        if (url.is_some() || location.is_some())
+            && budget.item(sheet.hyperlinks.len(), "links of a sheet")
+        {
             sheet.hyperlinks.push(Hyperlink {
                 range: Range::cell(r, c),
                 url,
@@ -653,12 +657,12 @@ fn first_copy<'a>(
             .and_then(|&i| sheet.validations.get_mut(i))
         {
             Some(existing) => {
-                if existing.ranges.len() < 1024 {
+                if budget.item(existing.ranges.len(), "cells of a data validation") {
                     existing.ranges.push(rng);
                 }
             }
             None => {
-                if sheet.validations.len() < 1 << 12 {
+                if budget.item(sheet.validations.len(), "data validations") {
                     let mut v = v.clone();
                     v.ranges = vec![rng];
                     doc.validation_at
@@ -669,7 +673,7 @@ fn first_copy<'a>(
         }
     }
     for f in cell.nodes() {
-        if f.name.starts_with("draw:") && anchored.len() < 1 << 16 {
+        if f.name.starts_with("draw:") && budget.item(anchored.len(), super::draw::DRAWINGS) {
             anchored.push((r, c, f));
         }
     }
@@ -742,7 +746,7 @@ fn parse_cell(
             cell.attr("office:boolean-value").map(str::trim),
             Some("true" | "1")
         )),
-        Some("string") => match cell_runs(cell, style_name.unwrap_or("Default"), &doc.st) {
+        Some("string") => match cell_runs(cell, style_name.unwrap_or("Default"), &doc.st, budget) {
             Some(runs) => rich(runs),
             None => Value::text(
                 cell.attr("office:string-value")
@@ -776,7 +780,12 @@ fn has_span(n: &Node, depth: u32) -> bool {
 
 /// The runs of a cell's text where spans change the font, or `None` when
 /// none does. `style` is the cell's style.
-fn cell_runs(cell: &Node, style: &str, st: &Styles) -> Option<Vec<(String, Font)>> {
+fn cell_runs(
+    cell: &Node,
+    style: &str,
+    st: &Styles,
+    budget: &mut Budget,
+) -> Option<Vec<(String, Font)>> {
     fn walk(
         n: &Node,
         cur: &Font,
@@ -784,8 +793,10 @@ fn cell_runs(cell: &Node, style: &str, st: &Styles) -> Option<Vec<(String, Font)
         runs: &mut Vec<(String, Font)>,
         any: &mut bool,
         depth: u32,
+        budget: &mut Budget,
     ) {
-        if depth > 32 || runs.len() > 4096 {
+        if depth > 32 {
+            budget.cut_deep("text spans", 32);
             return;
         }
         for c in &n.children {
@@ -803,7 +814,7 @@ fn cell_runs(cell: &Node, style: &str, st: &Styles) -> Option<Vec<(String, Font)
                             }
                             None => cur.clone(),
                         };
-                        walk(x, &f, st, runs, any, depth + 1);
+                        walk(x, &f, st, runs, any, depth + 1, budget);
                     }
                     "text:s" => {
                         let k = x
@@ -816,7 +827,7 @@ fn cell_runs(cell: &Node, style: &str, st: &Styles) -> Option<Vec<(String, Font)
                     "text:tab" => runs.push(("\t".into(), cur.clone())),
                     "text:line-break" => runs.push(("\n".into(), cur.clone())),
                     "office:annotation" => {}
-                    _ => walk(x, cur, st, runs, any, depth + 1),
+                    _ => walk(x, cur, st, runs, any, depth + 1, budget),
                 },
             }
         }
@@ -834,7 +845,7 @@ fn cell_runs(cell: &Node, style: &str, st: &Styles) -> Option<Vec<(String, Font)
             runs.push(("\n".into(), last));
         }
         first = false;
-        walk(p, &base, st, &mut runs, &mut any, 0);
+        walk(p, &base, st, &mut runs, &mut any, 0, budget);
     }
     any.then_some(runs)
 }

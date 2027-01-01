@@ -19,7 +19,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 use crate::zip_keys::ZipCryptoKeys;
 
 const LOCAL_SIG: u32 = 0x0403_4b50;
@@ -64,7 +64,7 @@ pub struct FileOptions {
     date: u16,
     time: u16,
     large_file: bool,
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     keys: Option<ZipCryptoKeys>,
 }
 
@@ -76,7 +76,7 @@ impl Default for FileOptions {
             date: DOS_DATE_EPOCH,
             time: 0,
             large_file: false,
-            #[cfg(feature = "test-util")]
+            #[cfg(feature = "_test-util")]
             keys: None,
         }
     }
@@ -109,9 +109,9 @@ impl FileOptions {
     }
 
     /// Encrypts the member with the traditional ZIP cipher. Feature
-    /// `test-util`, for fixtures only: the cipher is broken, and the 12 bytes
+    /// `_test-util`, for fixtures only: the cipher is broken, and the 12 bytes
     /// of its header are not random.
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     pub fn zipcrypto(mut self, password: &[u8]) -> Self {
         self.keys = Some(ZipCryptoKeys::new(password));
         self
@@ -142,9 +142,9 @@ struct Open {
     m: Member,
     crc: Crc,
     deflate: Option<DeflateEncoder<Vec<u8>>>,
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     keys: Option<ZipCryptoKeys>,
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     scratch: Vec<u8>,
 }
 
@@ -211,7 +211,7 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// or size, in place of the format's limits.
     ///
     /// Test support, not part of the stable API: may change in any release.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "_test-util"))]
     #[doc(hidden)]
     pub fn with_thresholds(mut self, max16: u64, max32: u64) -> Self {
         self.state.max16 = max16;
@@ -260,9 +260,9 @@ impl State {
         if !self.names.insert(name.into()) {
             return Err(invalid("a ZIP member name is used twice"));
         }
-        #[cfg(feature = "test-util")]
+        #[cfg(feature = "_test-util")]
         let encrypted = o.keys.is_some();
-        #[cfg(not(feature = "test-util"))]
+        #[cfg(not(feature = "_test-util"))]
         let encrypted = false;
         let mut flags = if name.is_ascii() { 0 } else { FLAG_UTF8 };
         if encrypted {
@@ -302,9 +302,9 @@ impl State {
             m,
             crc: Crc::new(),
             deflate,
-            #[cfg(feature = "test-util")]
+            #[cfg(feature = "_test-util")]
             keys: o.keys,
-            #[cfg(feature = "test-util")]
+            #[cfg(feature = "_test-util")]
             scratch: Vec::new(),
         };
         if encrypted {
@@ -462,7 +462,7 @@ impl Open {
         max32: u64,
         pos: &mut u64,
     ) -> io::Result<()> {
-        #[cfg(feature = "test-util")]
+        #[cfg(feature = "_test-util")]
         match self.keys.as_mut() {
             None => out.write_all(bytes)?,
             Some(keys) => {
@@ -476,7 +476,7 @@ impl Open {
                 }
             }
         }
-        #[cfg(not(feature = "test-util"))]
+        #[cfg(not(feature = "_test-util"))]
         out.write_all(bytes)?;
         self.m.csize += bytes.len() as u64;
         *pos += bytes.len() as u64;
@@ -905,7 +905,7 @@ mod tests {
     }
 
     /// The cipher of APPNOTE.TXT 6.1, written again here from the text.
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     fn decrypt(password: &[u8], body: &[u8]) -> Vec<u8> {
         fn crc_step(crc: u32, b: u8) -> u32 {
             let mut c = crc ^ u32::from(b);
@@ -939,7 +939,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     #[test]
     fn a_zipcrypto_member_decrypts_with_its_password() {
         let mut w = ZipWriter::new(Cursor::new(Vec::new()));

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Tests of the `[[switch]]` handling of scripts/deps-review.py, on `cargo tree`
-output written out here: no cargo, no network.
+"""Tests of scripts/deps-review.py, on `cargo tree` output and tag lists written
+out here: no cargo, no network.
 
     python3 -I scripts/test-deps-review.py
 """
 
+import contextlib
 import importlib.util
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPT = Path(__file__).resolve().parent / "deps-review.py"
@@ -142,6 +145,16 @@ class CountTests(unittest.TestCase):
             self.assertEqual(dr.count_unsafe(root_of(src))[1], note, src)
 
 
+class PinTests(unittest.TestCase):
+    def test_a_requirement_that_holds_a_version_back_is_a_pin(self):
+        manifest = mock.Mock()
+        manifest.read_text.return_value = (
+            '[dependencies]\nexact = "=1.2.3"\ntilde = { version = "~5.0" }\nbelow = ">=1, <3"\n'
+            'open = "1.2"\n[dev-dependencies]\nlocal = { path = "../x" }\n'
+        )
+        self.assertEqual(sorted(dr.declared_pins([manifest])), ["below", "exact", "tilde"])
+
+
 class SwitchTests(unittest.TestCase):
     def test_a_feature_really_off_is_subtracted(self):
         switches = [BASE64, DELHARC]
@@ -176,6 +189,42 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(dr.switch_removed([BASE64], states, {("base64", "0.23.2")}, ["exav"]), (0, []))
         rows, _ = dr.switch_rows("root", [BASE64], states, {"base64": ["0.23.2"]})
         self.assertEqual(rows[0][-1], "**locked 0.23.2, counted on 0.23.1: not taken off**")
+
+
+class Tags(unittest.TestCase):
+    """The newest version of a repository that publishes no release."""
+
+    def test_a_version_recorded_with_its_v_has_not_moved(self):
+        entry = {"path": "scripts", "upstream": "kichik/nsis", "track": "github", "version": "v313", "kind": "reference"}
+        out = io.StringIO()
+        with (
+            mock.patch.object(dr, "manifest_files", return_value=[]),
+            mock.patch.object(dr, "upstream_latest", return_value="v313"),
+            contextlib.redirect_stdout(out),
+        ):
+            dr.report_register(None, {"vendored": [entry]}, [])
+        self.assertIn("kichik/nsis", out.getvalue())
+        self.assertNotIn("upstream moved", out.getvalue())
+
+    def highest(self, repo, names):
+        class Net:
+            def get(self, url):
+                if url.endswith("/releases/latest"):
+                    return None
+                page = int(url.rsplit("=", 1)[1])
+                return [{"name": n} for n in names[100 * (page - 1) : 100 * page]]
+
+        return dr.upstream_latest(Net(), {"track": "github", "upstream": repo})
+
+    def test_nsis_tags_carry_no_dots(self):
+        names = ["v3061", "v3021", "v313", "v30", "v30rc2", "v251", "v207b0", "alpha2"]
+        self.assertEqual(self.highest("kichik/nsis", names), "v313")
+        self.assertEqual(self.highest("kichik/nsis", names + ["v3131"]), "v3131")
+        self.assertEqual(self.highest("kichik/nsis", ["v30rc2", "v30", "v251"]), "v30")
+
+    def test_the_highest_version_is_taken_from_every_page(self):
+        names = [f"v1.{n}.0" for n in range(120)] + ["v2.0.0-beta.1"]
+        self.assertEqual(self.highest("nwaples/rardecode", names), "v1.119.0")
 
 
 if __name__ == "__main__":

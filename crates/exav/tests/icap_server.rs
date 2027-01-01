@@ -21,6 +21,7 @@ mod tmpfile;
 use tmpfile::TempDir;
 
 mod server_support;
+mod stored_zip;
 
 /// The EICAR test file: the industry-standard string every scanner detects.
 fn eicar() -> &'static [u8] {
@@ -1102,6 +1103,34 @@ fn a_pass_policy_covers_the_tags_it_names_and_no_others() {
 }
 
 #[test]
+fn a_pass_does_not_cover_what_else_the_object_holds() {
+    // Password protection is let through; the member beside it that nothing
+    // decodes is not.
+    let s = Server::start(
+        TempDir::new().unwrap(),
+        &["--partial-as", "password-protected=ok"],
+    );
+    let body = stored_zip::zip(&[
+        ("locked", 1, 0, b"twelve bytes and more"),
+        ("odd", 0, 97, b"of a method nobody reads"),
+    ]);
+    let mut c = s.connect();
+    c.send(&request(
+        "RESPMOD",
+        "avscan",
+        Some(REQ_HDR),
+        Some(RES_HDR),
+        Some(&body),
+        &["Allow: 204"],
+    ));
+    let r = c.recv();
+
+    assert_eq!(r.code, 200, "{r:?}");
+    assert_eq!(r.header("X-Exav-Category"), Some("UNSCANNABLE"));
+    assert!(r.has_header("X-Infection-Found"), "{r:?}");
+}
+
+#[test]
 fn a_pass_still_hands_back_a_whole_message_when_the_client_wants_one() {
     // Without `Allow: 204` the client is owed its own message back, and a pass
     // has to produce it byte for byte rather than a block page.
@@ -1155,6 +1184,50 @@ fn an_over_limit_object_cannot_be_passed_to_a_client_that_wants_it_back() {
         String::from_utf8_lossy(&r.encapsulated_hdr).starts_with("HTTP/1.1 403 Forbidden"),
         "a truncated object must not be delivered as the real one: {r:?}"
     );
+}
+
+/// A temp file that cannot be made is answered as the scan that failed, whatever
+/// `--partial-as` says, and the connection goes on: the client that got no
+/// answer instead would decide for itself.
+#[test]
+fn an_object_whose_spill_fails_is_blocked_as_an_error() {
+    let spill = TempDir::new().unwrap();
+    let s = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--spill-dir",
+            spill.path().to_str().unwrap(),
+            "--spill-threshold-bytes",
+            "1024",
+            "--partial-as",
+            "ok",
+        ],
+    );
+    // The server checks the directory at startup; it is gone for the object.
+    std::fs::remove_dir(spill.path()).unwrap();
+    let mut c = s.connect();
+    for body in [vec![b'A'; 64 * 1024], b"small".to_vec()] {
+        c.send(&request(
+            "RESPMOD",
+            "avscan",
+            Some(REQ_HDR),
+            Some(RES_HDR),
+            Some(&body),
+            &["Allow: 204"],
+        ));
+        let r = c.recv();
+        if body.len() < 1024 {
+            assert_eq!(r.code, 204, "the next request: {r:?}");
+            continue;
+        }
+        assert_eq!(r.code, 200, "{r:?}");
+        assert_eq!(r.header("X-Exav-Status"), Some("ERROR"), "{r:?}");
+        assert!(
+            r.header("X-Exav-Reason")
+                .is_some_and(|w| w.starts_with("temporary file: ")),
+            "{r:?}"
+        );
+    }
 }
 
 #[test]
@@ -1586,21 +1659,68 @@ fn a_preview_that_carries_the_whole_object_is_answered_without_continue() {
 }
 
 #[test]
-fn a_preview_that_already_contains_malware_is_blocked_without_continue() {
-    let s = start_default();
+fn a_detection_in_the_preview_waits_for_the_whole_object() {
+    // The signature wants `MARK` near the start and `TAIL` nowhere: the head
+    // alone satisfies it, the object does not.
+    let db = TempDir::new().unwrap();
+    std::fs::write(
+        db.path().join("n.ldb"),
+        "Without.Tail;Engine:51-255,Target:0;0&1=0;4d41524b;5441494c\n",
+    )
+    .unwrap();
+    let s = Server::start(db, &[]);
+    for (rest, code) in [(&b"...TAIL"[..], 204), (b"...", 200)] {
+        let mut c = s.connect();
+        c.send(&request_raw(
+            "RESPMOD",
+            "avscan",
+            Some(REQ_HDR),
+            Some(RES_HDR),
+            Some(&chunk(b"MARK....")),
+            &["Allow: 204", "Preview: 8"],
+        ));
+        assert_eq!(c.recv().code, 100);
+        c.send(&chunk(rest));
+        let r = c.recv();
+        assert_eq!(r.code, code, "{r:?}");
+        assert_eq!(r.has_header("X-Infection-Found"), code == 200);
+    }
+}
+
+/// A picture that is broken only because its preview is cut is not broken.
+#[test]
+fn a_picture_cut_by_its_preview_is_judged_whole() {
+    let db = TempDir::new().unwrap();
+    let s = Server::start(db, &["--detect", "broken-media"]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    // IHDR, one IDAT and IEND; the CRC-32 fields are not checked.
+    for (kind, data) in [
+        (b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0][..]),
+        (
+            b"IDAT",
+            &[0x78, 0x01, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01],
+        ),
+        (b"IEND", &[]),
+    ] {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        png.extend_from_slice(&[0; 4]);
+    }
+    let (head, rest) = png.split_at(20);
     let mut c = s.connect();
     c.send(&request_raw(
         "RESPMOD",
         "avscan",
         Some(REQ_HDR),
         Some(RES_HDR),
-        Some(&chunk(eicar())),
-        &["Allow: 204", "Preview: 68"],
+        Some(&chunk(head)),
+        &["Allow: 204", "Preview: 20"],
     ));
-
+    assert_eq!(c.recv().code, 100);
+    c.send(&chunk(rest));
     let r = c.recv();
-    assert_eq!(r.code, 200, "expected an immediate block, got {r:?}");
-    assert!(r.has_header("X-Infection-Found"));
+    assert_eq!(r.code, 204, "{r:?}");
 }
 
 #[test]
@@ -1847,5 +1967,704 @@ fn a_hostile_head_is_refused_rather_than_guessed_at() {
         c.send(bad);
         let r = c.recv();
         assert_eq!(r.code, 400, "{}: {r:?}", String::from_utf8_lossy(bad));
+    }
+}
+
+// ───────────────────────────── Content-Encoding ─────────────────────────────
+
+// The deflate below is in the fixed Huffman code, so the content is in none of
+// its bytes. The gzip and zstd forms are also opened as containers, where the
+// content has another name: the rule wants it first in an object named after
+// the request target.
+
+const PAGE: &[u8] = b"EXAV-DECODED-PAGE with a little more text after it";
+
+/// One block in the fixed code: `data` as literals, then `copies` times the
+/// last byte repeated 258 times.
+fn deflate_fixed(data: &[u8], copies: usize) -> Vec<u8> {
+    let (mut out, mut bits, mut used) = (Vec::new(), 0u32, 0u32);
+    let mut push = |value: u32, len: u32| {
+        bits |= value << used;
+        used += len;
+        while used >= 8 {
+            out.push(bits as u8);
+            bits >>= 8;
+            used -= 8;
+        }
+    };
+    // A Huffman code goes into the stream from its most significant bit.
+    let code = |value: u32, len: u32| value.reverse_bits() >> (32 - len);
+    push(0b011, 3); // last block, fixed code
+    for &byte in data {
+        match u32::from(byte) {
+            b @ 0..=143 => push(code(0x30 + b, 8), 8),
+            b => push(code(0x190 + b - 144, 9), 9),
+        }
+    }
+    for _ in 0..copies {
+        push(code(0xc5, 8), 8); // length 258
+        push(0, 5); // distance 1
+    }
+    push(0, 7); // end of block
+    push(0, 7); // flush
+    out
+}
+
+fn raw_deflate(data: &[u8]) -> Vec<u8> {
+    deflate_fixed(data, 0)
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut out = vec![0x78, 0x01];
+    out.extend(raw_deflate(data));
+    out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    out
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = crc >> 1 ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    out.extend(raw_deflate(data));
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// A Zstandard frame of one raw block.
+fn zstd(data: &[u8]) -> Vec<u8> {
+    let len = data.len() as u32;
+    let mut out = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(len << 3 | 1).to_le_bytes()[..3]);
+    out.extend_from_slice(data);
+    out
+}
+
+fn coded_db() -> TempDir {
+    let db = TempDir::new().unwrap();
+    std::fs::write(
+        db.path().join("coded.yar"),
+        "rule DecodedPage { strings: $m = \"EXAV-DECODED-PAGE\" \
+         condition: $m at 0 and filepath == \"/upload\" }\n",
+    )
+    .unwrap();
+    // The MD5 of `exav decoded-only content\n`.
+    std::fs::write(
+        db.path().join("coded.hdb"),
+        "56f8794d0580d9e72b2be813be09de1c:26:Exav.Test.DecodedHash\n",
+    )
+    .unwrap();
+    // `RAW-ONLY-MARK`.
+    std::fs::write(
+        db.path().join("raw.ndb"),
+        "Exav.Test.RawBytes:0:*:5241572d4f4e4c592d4d41524b\n",
+    )
+    .unwrap();
+    db
+}
+
+/// The scans in the pool's workers, and in the listener's own process.
+const BOTH_WAYS: [&[&str]; 2] = [&[], &["--workers", "threads"]];
+
+/// One request whose body's message says `Content-Encoding: <encoding>`.
+fn send_coded(s: &Server, method: &str, encoding: &str, body: &[u8]) -> Resp {
+    let mut c = s.connect();
+    let res = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\n\r\n");
+    let req = format!("POST /upload HTTP/1.1\r\nContent-Encoding: {encoding}\r\n\r\n");
+    let (req, res) = match method {
+        "REQMOD" => (req.as_bytes(), None),
+        _ => (REQ_HDR, Some(res.as_bytes())),
+    };
+    c.send(&request(
+        method,
+        "avscan",
+        Some(req),
+        res,
+        Some(body),
+        &["Allow: 204"],
+    ));
+    c.recv()
+}
+
+fn assert_found(r: &Resp, name: &str, case: &str) {
+    let found = r.header("X-Infection-Found").unwrap_or_default();
+    assert!(found.contains(name), "{case}: {r:?}");
+    assert!(!r.has_header("X-Exav-Category"), "{case}: {r:?}");
+}
+
+/// Blocked as not fully examined, for `category` and with `why` in the reason.
+fn assert_said(r: &Resp, category: &str, why: &str, case: &str) {
+    assert_eq!(r.code, 200, "{case}: {r:?}");
+    assert_eq!(r.header("X-Exav-Status"), Some("PARTIAL"), "{case}: {r:?}");
+    assert_eq!(r.header("X-Exav-Category"), Some(category), "{case}: {r:?}");
+    let reason = r.header("X-Exav-Reason").unwrap_or_default();
+    assert!(reason.contains(why), "{case}: {reason}");
+}
+
+#[test]
+fn each_content_coding_is_decoded_and_its_content_scanned() {
+    let cases = [
+        ("gzip", gzip(PAGE)),
+        ("x-gzip", gzip(PAGE)),
+        ("identity, GZip", gzip(PAGE)),
+        ("deflate", zlib(PAGE)),
+        ("deflate", raw_deflate(PAGE)),
+        ("zstd", zstd(PAGE)),
+        // Listed in the order applied, so undone from the last.
+        ("deflate, gzip", gzip(&zlib(PAGE))),
+        ("zstd, deflate", zlib(&zstd(PAGE))),
+    ];
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        for method in ["RESPMOD", "REQMOD"] {
+            for (encoding, body) in &cases {
+                let case = format!("{workers:?} {method} {encoding}");
+                assert_found(
+                    &send_coded(&s, method, encoding, body),
+                    "DecodedPage",
+                    &case,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transfer_coding_left_in_the_header_is_decoded_or_said() {
+    let send = |s: &Server, headers: &str, body: &[u8]| {
+        let res = format!("HTTP/1.1 200 OK\r\n{headers}\r\n");
+        let mut c = s.connect();
+        c.send(&request(
+            "RESPMOD",
+            "avscan",
+            Some(REQ_HDR),
+            Some(res.as_bytes()),
+            Some(body),
+            &["Allow: 204"],
+        ));
+        c.recv()
+    };
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        let found = send(&s, "Transfer-Encoding: deflate, chunked\r\n", &zlib(PAGE));
+        assert_found(&found, "DecodedPage", &format!("{workers:?}"));
+        // A transfer coding is over the content coding, so it is undone first.
+        let found = send(
+            &s,
+            "Content-Encoding: deflate\r\nTransfer-Encoding: gzip;q=1, chunked\r\n",
+            &gzip(&zlib(PAGE)),
+        );
+        assert_found(&found, "DecodedPage", &format!("{workers:?} both"));
+        let said = send(
+            &s,
+            "Transfer-Encoding: compress, chunked\r\n",
+            b"\x1f\x9dxx",
+        );
+        assert_said(&said, "UNSCANNABLE", "compress", &format!("{workers:?}"));
+        let r = send(&s, "Transfer-Encoding: Chunked\r\n", b"nothing coded");
+        assert_eq!(r.code, 204, "{workers:?}: {r:?}");
+    }
+}
+
+#[test]
+fn a_header_of_two_lines_lists_both_codings() {
+    let s = Server::start(coded_db(), &[]);
+    // Two fields, and one field folded onto a second line.
+    for res in [
+        &b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\ncontent-encoding: gzip\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate,\r\n gzip\r\n\r\n",
+    ] {
+        let mut c = s.connect();
+        c.send(&request(
+            "RESPMOD",
+            "avscan",
+            Some(REQ_HDR),
+            Some(res),
+            Some(&gzip(&zlib(PAGE))),
+            &["Allow: 204"],
+        ));
+        assert_found(&c.recv(), "DecodedPage", &String::from_utf8_lossy(res));
+    }
+}
+
+#[test]
+fn a_coded_body_past_the_input_limit_is_reported_as_that_alone() {
+    // Cut at the limit, it does not decode to its end: no second finding.
+    let s = Server::start(
+        coded_db(),
+        &[
+            "--max-input-bytes",
+            "64",
+            "--partial-as",
+            "limits-exceeded=ok",
+        ],
+    );
+    let r = send_coded(&s, "RESPMOD", "deflate", &zlib(&[b'a'; 200]));
+    assert_eq!(r.code, 204, "{r:?}");
+    assert_eq!(
+        r.header("X-Exav-Category"),
+        Some("LIMITS-EXCEEDED"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn eicar_and_a_hash_signature_are_found_in_the_decoded_content() {
+    let builtin = start_default();
+    for body in [zlib(eicar()), raw_deflate(eicar())] {
+        let r = send_coded(&builtin, "RESPMOD", "deflate", &body);
+        assert_found(&r, "Eicar", "eicar");
+    }
+    let s = Server::start(coded_db(), &[]);
+    let r = send_coded(
+        &s,
+        "RESPMOD",
+        "deflate",
+        &zlib(b"exav decoded-only content\n"),
+    );
+    assert_found(&r, "Exav.Test.DecodedHash", "hash");
+}
+
+#[test]
+fn the_bytes_as_they_came_are_still_matched() {
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        // Neither body decodes as it says.
+        for encoding in ["br", "gzip", "deflate"] {
+            let r = send_coded(&s, "RESPMOD", encoding, b"RAW-ONLY-MARK and the rest");
+            assert_found(&r, "Exav.Test.RawBytes", encoding);
+        }
+    }
+}
+
+// The `br` streams below are `brotli -q 11` output.
+/// [`PAGE`], stored.
+const BR_PAGE: &[u8] = b"\x21\xc4\x00\x04EXAV-DECODED-PAGE with a little more text after it\x03";
+/// [`PAGE`] as a large-window stream (`--large_window=30`).
+const BR_LARGE_WINDOW: &[u8] =
+    b"\x11\x1e\x62\x00\x02EXAV-DECODED-PAGE with a little more text after it\x03";
+/// `nothing to see in this text, nothing to see in this text\n`.
+const BR_CLEAN: &[u8] = b"\x1f\x38\x00\xf8\x1d\x09\x36\x4e\x7c\x7d\x38\x12\xb1\x3a\xcd\x6d\
+    \x8e\x4e\x83\x28\xb0\xd0\xed\x32\x90\x39\xbc\x5d\x88\x22\xb1\xf0\x23\x07\x60\xc1\x25\x56\
+    \x48\x23\xe4\x9c\xfd\x63\x06";
+/// `exav decoded-only content\n`, the content [`coded_db`] knows by its hash.
+const BR_HASHED: &[u8] = b"\x1f\x19\x00\xf8\x45\x4f\xd6\x95\x24\x14\x35\x98\xbf\x99\x37\xa3\
+    \x14\x71\x28\x8c\x39\x2f\xd7\xc1\x12\x88\xd0\xf4\x07\x03";
+
+#[test]
+fn a_br_body_is_decoded_and_its_content_scanned() {
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        for method in ["RESPMOD", "REQMOD"] {
+            let case = format!("{workers:?} {method}");
+            let r = send_coded(&s, method, "br", BR_HASHED);
+            assert_found(&r, "Exav.Test.DecodedHash", &case);
+            let r = send_coded(&s, method, "br", BR_CLEAN);
+            assert_eq!(r.code, 204, "{case}: {r:?}");
+            assert!(!r.has_header("X-Exav-Category"), "{case}: {r:?}");
+            let r = send_coded(&s, method, "br", &BR_CLEAN[..BR_CLEAN.len() - 4]);
+            let why = "content coding br failed to decode: the br stream is cut short";
+            assert_said(&r, "UNSCANNABLE", why, &case);
+            let r = send_coded(&s, method, "br", BR_LARGE_WINDOW);
+            assert_said(&r, "UNSCANNABLE", "large-window br is not read", &case);
+        }
+        // What was decoded before the stream ran out is scanned.
+        let r = send_coded(&s, "RESPMOD", "br", &BR_PAGE[..BR_PAGE.len() - 1]);
+        assert_found(&r, "DecodedPage", "cut");
+        let trailing = [BR_CLEAN, b"more"].concat();
+        let r = send_coded(&s, "RESPMOD", "br", &trailing);
+        assert_said(&r, "UNSCANNABLE", "bytes follow the end", "trailing");
+    }
+}
+
+const BOUNDARY: &str = "XXboundary42";
+
+/// A form of `files`, each `(filename, content)`, closed.
+fn form(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, content) in files {
+        out.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"f\"; \
+                 filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(content);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    out
+}
+
+/// A REQMOD of `body` whose request says `headers`.
+fn send_request(s: &Server, headers: &str, body: &[u8]) -> Resp {
+    let mut c = s.connect();
+    let req = format!("POST /upload HTTP/1.1\r\n{headers}\r\n");
+    c.send(&request(
+        "REQMOD",
+        "avscan",
+        Some(req.as_bytes()),
+        None,
+        Some(body),
+        &["Allow: 204"],
+    ));
+    c.recv()
+}
+
+fn send_form(s: &Server, body: &[u8]) -> Resp {
+    let headers = format!("Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n");
+    send_request(s, &headers, body)
+}
+
+const HASHED: &[u8] = b"exav decoded-only content\n";
+
+#[test]
+fn a_file_of_a_form_is_scanned_on_its_own_and_named() {
+    for spill in [&[][..], &["--spill-threshold-bytes", "64"]] {
+        for workers in BOTH_WAYS {
+            let case = format!("{spill:?} {workers:?}");
+            let s = Server::start(coded_db(), &[spill, workers].concat());
+            let r = send_form(&s, &form(&[("a.txt", b"clean"), ("b.txt", b"also clean")]));
+            assert_eq!(r.code, 204, "{case}: {r:?}");
+            assert!(!r.has_header("X-Exav-Category"), "{case}: {r:?}");
+            let r = send_form(&s, &form(&[("a.txt", b"clean"), ("bad.bin", HASHED)]));
+            assert_found(&r, "Exav.Test.DecodedHash", &case);
+            assert!(
+                s.log().contains("Exav.Test.DecodedHash in 'bad.bin')"),
+                "{case}: {}",
+                s.log()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_of_a_form_comes_out_byte_for_byte() {
+    // CRLFs, a line that starts as the boundary does and stops short of it,
+    // the boundary inside a line, and a last CRLF of its own.
+    let content: &[u8] =
+        b"\x00\x01\r\n--XXboun\r\nmid --XXboundary42 in a line\r\n\r\n\n\xff\xfe end\r\n";
+    let db = TempDir::new().unwrap();
+    std::fs::write(
+        db.path().join("form.hdb"),
+        "44a6a99f7485c6f45c1852f100662ded:55:Exav.Test.FormBytes\n",
+    )
+    .unwrap();
+    let s = Server::start(db, &[]);
+    let r = send_form(&s, &form(&[("bytes.bin", content)]));
+    assert_found(&r, "Exav.Test.FormBytes", "bytes");
+}
+
+#[test]
+fn a_form_is_split_however_it_is_sent() {
+    let s = Server::start(coded_db(), &[]);
+    // Coded: decoded first.
+    let headers = format!(
+        "Content-Type: multipart/form-data; boundary=\"{BOUNDARY}\"\r\nContent-Encoding: gzip\r\n"
+    );
+    let r = send_request(&s, &headers, &gzip(&form(&[("bad.bin", HASHED)])));
+    assert_found(&r, "Exav.Test.DecodedHash", "gzip");
+    // A transfer encoding: the part as it came, and decoded.
+    let part = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nZXhhdiBkZWNvZGVkLW9ubHkgY29udGVudAo=\r\n\
+         --{BOUNDARY}--\r\n"
+    );
+    let r = send_form(&s, part.as_bytes());
+    assert_found(&r, "Exav.Test.DecodedHash", "base64");
+}
+
+#[test]
+fn a_form_that_is_not_all_accounted_for_is_said() {
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        let unclosed = |content: &[u8]| {
+            let mut body = form(&[("a", content)]);
+            body.truncate(body.len() - format!("\r\n--{BOUNDARY}--\r\n").len());
+            body
+        };
+        let r = send_form(&s, &unclosed(b"clean"));
+        assert_said(&r, "UNSCANNABLE", "form: no closing delimiter", "unclosed");
+        let r = send_form(&s, &unclosed(HASHED));
+        assert_found(&r, "Exav.Test.DecodedHash", "unclosed");
+        let r = send_form(&s, b"no delimiter at all");
+        assert_said(&r, "UNSCANNABLE", "no delimiter of its boundary", "none");
+        // A line that some servers would end the part at.
+        let r = send_form(&s, &form(&[("a", b"text\r\n--XXboundary42x\r\n")]));
+        assert_said(&r, "UNSCANNABLE", "servers read differently", "ambiguous");
+        let r = send_form(&s, &form(&[("a", b"text\n--XXboundary42\r\n\r\nmore")]));
+        assert_said(&r, "UNSCANNABLE", "servers read differently", "bare LF");
+
+        let r = send_request(&s, "Content-Type: multipart/form-data\r\n", b"text");
+        assert_said(&r, "UNSCANNABLE", "gives no boundary", "no boundary");
+        let twice =
+            format!("Content-Type: multipart/form-data; boundary={BOUNDARY}; boundary=other\r\n");
+        let r = send_request(&s, &twice, &form(&[("a", b"clean")]));
+        assert_said(&r, "UNSCANNABLE", "more than one way", "repeated");
+        // The first is read.
+        let r = send_request(&s, &twice, &form(&[("a", HASHED)]));
+        assert_found(&r, "Exav.Test.DecodedHash", "repeated");
+    }
+    let s = Server::start(coded_db(), &["--max-members", "2"]);
+    let r = send_form(&s, &form(&[("a", b"1"), ("b", b"2"), ("c", b"3")]));
+    assert_said(&r, "LIMITS-EXCEEDED", "file count > 2", "members");
+}
+
+#[test]
+fn only_a_request_said_to_be_a_form_is_split() {
+    let s = Server::start(coded_db(), &[]);
+    let body = form(&[("bad.bin", HASHED)]);
+    let r = send_request(&s, "Content-Type: application/octet-stream\r\n", &body);
+    assert_eq!(r.code, 204, "{r:?}");
+}
+
+#[test]
+fn a_coding_that_is_not_decoded_is_said() {
+    let cases: [(&str, &[u8], &str); 4] = [
+        (
+            "compress",
+            b"anything",
+            "content coding compress is not decoded",
+        ),
+        (
+            "aes128gcm",
+            b"anything",
+            "content coding aes128gcm is not decoded",
+        ),
+        (
+            "compress, gzip",
+            &gzip(b"a compress stream, as it were"),
+            "content coding compress is not decoded",
+        ),
+        (
+            "gzip, compress",
+            b"anything",
+            "content coding compress is not decoded",
+        ),
+    ];
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        for method in ["RESPMOD", "REQMOD"] {
+            for (encoding, body, why) in cases {
+                let case = format!("{workers:?} {method} {encoding}");
+                let r = send_coded(&s, method, encoding, body);
+                assert_said(&r, "UNSCANNABLE", why, &case);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deployment_can_pass_a_coding_that_is_not_decoded() {
+    let s = Server::start(coded_db(), &["--partial-as", "unscannable=ok"]);
+    let r = send_coded(&s, "RESPMOD", "compress", b"anything");
+    assert_eq!(r.code, 204, "{r:?}");
+    assert_eq!(r.header("X-Exav-Category"), Some("UNSCANNABLE"), "{r:?}");
+}
+
+#[test]
+fn a_body_that_does_not_decode_is_scanned_as_far_as_it_goes_and_said() {
+    let cut = |mut body: Vec<u8>| {
+        body.truncate(body.len() - 8);
+        body
+    };
+    let clean = b"nothing to see in this text, which is cut before its end";
+    for workers in BOTH_WAYS {
+        let s = Server::start(coded_db(), workers);
+        for (encoding, body) in [
+            ("gzip", b"plain text".to_vec()),
+            ("deflate", b"\xff\xff\xff\xff plain text".to_vec()),
+            ("zstd", b"plain text".to_vec()),
+            ("deflate", cut(zlib(clean))),
+        ] {
+            let case = format!("{workers:?} {encoding} {body:?}");
+            let why = format!("content coding {encoding} failed to decode");
+            let r = send_coded(&s, "RESPMOD", encoding, &body);
+            assert_said(&r, "UNSCANNABLE", &why, &case);
+        }
+        // What was decoded before the body ran out is scanned.
+        let r = send_coded(&s, "RESPMOD", "deflate", &cut(zlib(PAGE)));
+        assert_found(&r, "DecodedPage", "cut");
+        // A checksum that does not match leaves nothing undecoded.
+        let mut bad_crc = gzip(clean);
+        let at = bad_crc.len() - 8;
+        bad_crc[at] ^= 1;
+        let r = send_coded(&s, "RESPMOD", "gzip", &bad_crc);
+        assert_eq!(r.code, 204, "{r:?}");
+    }
+}
+
+#[test]
+fn a_decoded_body_stops_at_the_scan_limits() {
+    // 8 MiB of zeros in 53 KB.
+    let bomb = deflate_fixed(&[0], 32_516);
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &["--max-extracted-bytes", "1M"],
+            "the decoded body passes --max-extracted-bytes 1048576",
+        ),
+        (
+            &["--max-input-bytes", "1M"],
+            "the decoded body passes --max-input-bytes 1048576",
+        ),
+        (
+            &["--max-compression-ratio", "10", "--max-object-bytes", "1M"],
+            "the decoded body passes --max-compression-ratio 10",
+        ),
+    ];
+    for (limit, why) in cases {
+        for workers in BOTH_WAYS {
+            let s = Server::start(coded_db(), &[limit, workers].concat());
+            let r = send_coded(&s, "RESPMOD", "deflate", &bomb);
+            assert_said(
+                &r,
+                "LIMITS-EXCEEDED",
+                why,
+                &format!("{limit:?} {workers:?}"),
+            );
+        }
+    }
+    let s = start_default();
+    assert_eq!(send_coded(&s, "RESPMOD", "deflate", &bomb).code, 204);
+}
+
+#[test]
+fn more_codings_than_the_unpack_depth_are_a_limit() {
+    let s = Server::start(coded_db(), &["--max-unpack-depth", "2"]);
+    let r = send_coded(&s, "RESPMOD", "deflate, deflate, deflate", b"plain text");
+    assert_said(
+        &r,
+        "LIMITS-EXCEEDED",
+        "3 content codings, past --max-unpack-depth 2",
+        "depth",
+    );
+    // Past the ceiling no setting raises, the setting is not what is named.
+    let many = ["deflate"; 65].join(", ");
+    let r = send_coded(&s, "RESPMOD", &many, b"plain text");
+    assert_said(
+        &r,
+        "LIMITS-EXCEEDED",
+        "65 content codings, past the 64 read of one message",
+        "ceiling",
+    );
+}
+
+#[test]
+fn a_message_with_nothing_to_decode_is_not_blocked_for_its_coding() {
+    let s = start_default();
+    let coded = |status: &str, extra: &str, body: Option<&[u8]>| {
+        let mut c = s.connect();
+        let res = format!("HTTP/1.1 {status}\r\nContent-Encoding: br\r\n{extra}\r\n");
+        c.send(&request(
+            "RESPMOD",
+            "avscan",
+            Some(b"HEAD /upload HTTP/1.1\r\n\r\n"),
+            Some(res.as_bytes()),
+            body,
+            &["Allow: 204"],
+        ));
+        c.recv()
+    };
+    for (status, body) in [
+        ("200 OK", None),
+        ("204 No Content", None),
+        ("304 Not Modified", None),
+        ("200 OK", Some(&b""[..])),
+        ("206 Partial Content", Some(&b""[..])),
+    ] {
+        let r = coded(status, "", body);
+        assert_eq!(r.code, 204, "{status} {body:?}: {r:?}");
+        assert!(!r.has_header("X-Exav-Category"), "{status}: {r:?}");
+    }
+}
+
+#[test]
+fn a_partial_response_is_decoded_as_far_as_the_part_it_holds_allows() {
+    let s = Server::start(coded_db(), &[]);
+    let part = |range: &str, encoding: &str, body: &[u8]| {
+        let mut c = s.connect();
+        let res = format!(
+            "HTTP/1.1 206 Partial Content\r\n{encoding}Content-Range: bytes {range}\r\n\r\n"
+        );
+        c.send(&request(
+            "RESPMOD",
+            "avscan",
+            Some(REQ_HDR),
+            Some(res.as_bytes()),
+            Some(body),
+            &["Allow: 204"],
+        ));
+        c.recv()
+    };
+    let gz = "Content-Encoding: gzip\r\n";
+    let body = gzip(PAGE);
+    let whole = format!("0-{}/{}", body.len() - 1, body.len());
+    assert_found(&part(&whole, gz, &body), "DecodedPage", "the whole");
+    let later = format!("100-{}/999", 99 + body.len());
+    assert_said(
+        &part(&later, gz, &body),
+        "UNSCANNABLE",
+        "a later range of a gzip coded response (206) cannot be decoded",
+        "later",
+    );
+    let first = zlib(b"clean text, the start of a longer representation");
+    let first = &first[..first.len() - 8];
+    let range = format!("0-{}/999", first.len() - 1);
+    let deflate = "Content-Encoding: deflate\r\n";
+    assert_said(
+        &part(&range, deflate, first),
+        "UNSCANNABLE",
+        "only part of a deflate coded response (206) was received",
+        "from the start",
+    );
+    // With no coding, a range is scanned as any body.
+    assert_eq!(part("100-103/999", "", b"text").code, 204);
+}
+
+#[test]
+fn a_coded_body_is_decoded_after_a_preview_and_across_chunks() {
+    let chunked = |data: &[u8]| {
+        let mut out = Vec::new();
+        for piece in data.chunks(7) {
+            out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            out.extend_from_slice(piece);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    };
+    let mut long = PAGE.to_vec();
+    long.resize(40_000, b' ');
+    let res = b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n\r\n";
+    // In memory, and past the spill threshold.
+    for spill in [&[][..], &["--spill-threshold-bytes", "1024"]] {
+        for workers in BOTH_WAYS {
+            let s = Server::start(coded_db(), &[spill, workers].concat());
+            let body = zlib(&long);
+            let mut c = s.connect();
+            c.send(&request_raw(
+                "RESPMOD",
+                "avscan",
+                Some(REQ_HDR),
+                Some(res),
+                Some(&chunk(&body[..10])),
+                &["Allow: 204", "Preview: 10"],
+            ));
+            assert_eq!(c.recv().code, 100);
+            c.send(&chunked(&body[10..]));
+            assert_found(&c.recv(), "DecodedPage", &format!("{spill:?} {workers:?}"));
+        }
     }
 }

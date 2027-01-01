@@ -94,14 +94,7 @@ impl Layout for Sparse<'_> {
         let Some(sector) = self.sector(idx) else {
             return Map::Zero;
         };
-        let host = sector.saturating_mul(SECTOR);
-        let n = self
-            .grain
-            .min(self.size.saturating_sub(idx.saturating_mul(self.grain)));
-        host.checked_add(n)
-            .is_some_and(|end| end <= self.file_len)
-            .then_some(host)
-            .map_or(Map::Zero, Map::Plain)
+        Map::plain(sector.saturating_mul(SECTOR), self.file_len)
     }
 }
 

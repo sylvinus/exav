@@ -34,7 +34,12 @@ pub fn decompress(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Option<()> {
     if end > limit {
         return None;
     }
-    out.reserve(end - base);
+    // A copy of 64 bytes takes three: a block gives no more than 22 times its
+    // size, whatever it declares.
+    if len > src.len().saturating_mul(22) {
+        return None;
+    }
+    out.reserve(len);
     while p < src.len() {
         let tag = src[p];
         p += 1;
@@ -105,7 +110,7 @@ pub fn decompress(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Option<()> {
 }
 
 /// Compresses `src` as literals only: a valid block, for tests.
-#[cfg(any(test, feature = "office-test-util"))]
+#[cfg(any(test, feature = "_office-test-util"))]
 pub fn literal_block(src: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     let mut n = src.len() as u64;
@@ -150,6 +155,9 @@ mod tests {
         assert!(decompress(&[4, 0b0000_0001, 1], &mut out, 100).is_none());
         // A length past the limit.
         assert!(decompress(&[0xFF, 0xFF, 0xFF, 0x7F], &mut out, 100).is_none());
+        // A length no block of three bytes gives takes no memory.
+        assert!(decompress(&[0x80, 0x80, 0x40], &mut out, 1 << 30).is_none());
+        assert!(out.capacity() < 1024);
         // Truncated literal.
         assert!(decompress(&[5, 4 << 2, b'a'], &mut out, 100).is_none());
     }

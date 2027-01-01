@@ -1,10 +1,10 @@
 ---
 title: Sizing a server
-description: What to set on a 4 GiB machine running exav as a clamd or ICAP server, and how each flag divides the memory.
+description: What to set on a 4 GiB machine running exav as a clamd, ICAP or HTTP server, and how each flag divides the memory.
 ---
 
 A worked example: one machine with 4 GiB of RAM and 40 GB of free disk for
-temp files, serving the clamd protocol (and optionally ICAP) with the full
+temp files, serving the clamd protocol (and optionally ICAP or HTTP) with the full
 official database. The database figures were measured with the official
 `main`, `daily` and `bytecode` databases of September 2026 (3.6 million
 signatures); a later database is somewhat larger. The limits that follow from
@@ -58,9 +58,9 @@ makes the filesystem read-only, so add `CacheDirectory=exav` with
 `systemctl edit exav`, which creates `/var/cache/exav` for the unit's user.
 
 - `--max-total-spill-bytes 12G` is per process, and three processes spill here:
-  the two workers, and the ICAP child once [ICAP is added](#adding-icap).
-  Keeping 4 GB spare, 36 GB over three is 12 GB each. The default, 8 GB per
-  process, would let the three use 24 GB.
+  the two workers, and the clamd child, which receives the streams. Keeping
+  4 GB spare, 36 GB over three is 12 GB each. The default, 8 GB per process,
+  would let the three use 24 GB. [ICAP or HTTP](#adding-icap) adds one each.
 - `--max-spill-bytes 4G` is the most one stream or one member may take. A text
   member also needs its normalised views beside it, which came to more than the
   member again in the [measurements below](#archives-past-the-spill-ceiling), so
@@ -93,12 +93,11 @@ exav: 64 workers x 256 MiB per job, plus the 512 MiB database, is more than the 
 Use `--workers` (`EXAV_WORKERS`) with fewer workers, or in a container a CPU
 limit, which lowers the default count, or more memory.
 
-The job's time limit, `--max-scan-secs` (120 s), starts when the worker has read
-the command, so the time a client takes to send an `INSTREAM` counts. A slow
-client is answered `LIMITS-EXCEEDED`, and a stream of the 4G that
-`--max-spill-bytes` allows here needs a client sending about 34 MiB a second to
-arrive within it. An ICAP object is received in full before a worker takes it, so
-its upload is not counted.
+The job's time limit, `--max-scan-secs` (120 s), starts when a worker takes the
+job. A clamd command and its data, and an ICAP or HTTP object, are received first by the
+process that holds the connection, so the time a client takes to send them does
+not count; `?request-secs=` bounds it. What that process holds of the uploads in
+memory takes no more than one worker's `--max-process-bytes`, the rest spills.
 
 ## Where the 4 GiB goes
 
@@ -125,8 +124,9 @@ run one worker: the figures are the scan's, not a guess about what is free.
 The database is counted at its address space rather than what is resident,
 because the address space is what each worker's kernel limit (`RLIMIT_AS`)
 counts. Workers are forked after it loads and share it copy-on-write, so two
-workers do not cost two databases. A prefork pool of N workers shows N+1
-processes of about 0.8 GB resident each in `top`; the real total is one
+workers do not cost two databases. A prefork pool of N workers with a clamd
+address shows N+2 processes of about 0.8 GB resident each in `top` (the
+supervisor, the workers and the one holding the connections); the real total is one
 database plus what the scans use (the `Pss` line of `/proc/<pid>/smaps_rollup`
 shows each process's share).
 
@@ -170,7 +170,7 @@ by kind of input:
 | A file on disk, an `http(s)://` object | Any size. Up to 204 MiB it is held whole; larger, it is read through a 32 MiB block cache | A PE, ELF or .NET file is not parsed, so the signatures and rules on its structure are not evaluated, and PDF and the other [formats read whole](/scanner/reference/formats/#size-what-is-read-as-it-goes-and-what-is-read-whole) are not opened. Either is `LIMITS-EXCEEDED` if nothing is found | `--workers 1` gives a scan 1637 MiB, and one object 409 MiB. Beyond that, more RAM |
 | Members of ZIP, tar, 7z, CAB, ISO, the compressors and the other formats decoded as read | Each member up to 4 GiB: held up to 204 MiB, and past that written to disk. All of them together up to 10 GiB fed to the matcher | A member over 4 GiB, or one the spill has no room for, is not written: it is decoded again from its start for each read that goes back, and what is decoded again counts toward the 10 GiB. An archive past 10 GiB is scanned as far as that | `--max-spill-bytes` (disk for one member), `--max-total-spill-bytes` (disk for all of a process's), `--max-matcher-bytes` (the 10 GiB, a time bound) |
 | Members that have to be decoded whole: encrypted ZIP members, encrypted RAR archives, the OLE streams the macro checks read, PDF streams, installers, files HFS+ and APFS store compressed | 311 MiB added up over one scan, 204 MiB in one object | `LIMITS-EXCEEDED`, naming the limit | `--workers 1` raises them to 640 MiB and 409 MiB; `--max-process-bytes` sets the memory a scan gets. `--max-extracted-bytes` and `--max-object-bytes` only lower what that memory allows |
-| A stream: `INSTREAM`, an ICAP body, stdin | The first 4 GiB, 16 MiB of it in RAM and the rest on disk | The first 4 GiB is scanned and the stream is `LIMITS-EXCEEDED` | `--max-spill-bytes`, `--max-total-spill-bytes` and the disk under `--spill-dir` |
+| A stream: `INSTREAM`, an ICAP or HTTP body, stdin | The first 4 GiB, 16 MiB of it in RAM and the rest on disk | The first 4 GiB is scanned and the stream is `LIMITS-EXCEEDED` | `--max-spill-bytes`, `--max-total-spill-bytes` and the disk under `--spill-dir` |
 | A bytecode signature | 204 MiB held by one run | The run stops, the scan says so | `--max-bytecode-memory-bytes`, itself capped at a quarter of a scan's memory |
 
 Scanning a file or object past 204 MiB is slow rather than limited: it is read
@@ -238,13 +238,13 @@ with the member: 270 MB is one 204 MiB object and the block caches.
    Raise `--max-process-bytes` rather than this one when a large container is
    reported `LIMITS-EXCEEDED` and the machine has room.
 
-5. **Spill**, for streams (`INSTREAM`, ICAP bodies). Each connection holds up to
+5. **Spill**, for streams (`INSTREAM`, ICAP and HTTP bodies). Each connection holds up to
    `--spill-threshold-bytes` (16 MiB) in RAM, and the rest on disk. Point
    `--spill-dir` at a filesystem with room. `--max-total-spill-bytes` is per
-   process, and every worker and the ICAP child counts separately, so set it to
-   what the disk can spare divided by the number of processes, and no lower
-   than `--max-spill-bytes`: 12G each above lets the 2 workers and the ICAP
-   child use 36G together. Do not leave it on a small `/tmp` held in RAM (`tmpfs`),
+   process, and every worker and every process holding connections counts
+   separately, so set it to what the disk can spare divided by the number of
+   processes, and no lower than `--max-spill-bytes`: 12G each above lets the 2
+   workers and the clamd child use 36G together. Do not leave it on a small `/tmp` held in RAM (`tmpfs`),
    which is memory again.
 
 6. **`--max-input-bytes`**, if the clients should not send anything larger. The
@@ -261,6 +261,8 @@ memory model above, and the pool never scans more at once than it has workers
 (2 here). A scan holds what a worker's scan may (311 MiB here), under the same
 `--max-process-bytes` and `--max-scan-secs`. A request that finds both workers
 busy waits for one (`?queue-secs=`, 30 s by default), then gets a `503`.
+An `http://` listener runs the same way, in one more process again: what follows
+holds for it too.
 
 What the child holds is the bodies it is receiving: up to
 `--spill-threshold-bytes` (16 MiB) for each connection that is sending an
@@ -284,8 +286,10 @@ exav --listen /run/clamav/clamd.ctl \
      --object-cache-bytes 32M \
      --spill-threshold-bytes 16M \
      --spill-dir /var/cache/exav \
-     --max-spill-bytes 4G --max-total-spill-bytes 12G
+     --max-spill-bytes 3G --max-total-spill-bytes 9G
 ```
+
+Four processes spill now, so each gets 9 GB of the 36.
 
 A lower `--spill-threshold-bytes` spills sooner and holds less in the child, at
 the price of a temporary file for more objects. A connection past the 16 gets a

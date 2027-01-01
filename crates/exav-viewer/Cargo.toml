@@ -2,7 +2,7 @@
 # target directory), so values are explicit.
 [package]
 name = "exav-viewer"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sylvinus/exav"
@@ -13,16 +13,16 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# Twelve modules are built from this crate, one per feature, so that a page
-# downloads only the engine of what it opens (`scripts/build-wasm.sh`).
+# A module is built from this crate per feature, so that a page downloads only
+# the engine of what it opens (`scripts/build-wasm.sh`).
 [features]
 default = []
 # exav-render's image decoders, for the formats browsers do not draw.
-image = ["exav-render/image", "exav-render/webp", "exav-render/ico", "exav-render/pnm", "exav-render/qoi", "exav-render/dds", "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2", "exav-render/ccitt", "exav-render/jxl", "exav-render/raw"]
+image = ["exav-render/image", "exav-render/webp", "exav-render/ico", "exav-render/pnm", "exav-render/qoi", "exav-render/dds", "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2", "exav-render/ccitt", "exav-render/jxl", "exav-render/raw", "exav-render/icc"]
 # DWG and DXF, parsed and tessellated.
 dwg = ["exav-render/dwg"]
-# IFC, STL, OBJ, PLY and glTF models, meshed.
-model = ["exav-render/ifc", "exav-render/stl", "exav-render/obj", "exav-render/ply", "exav-render/gltf"]
+# IFC, STEP, STL, OBJ, PLY and glTF models, meshed.
+model = ["exav-render/ifc", "exav-render/step", "exav-render/stl","exav-render/obj", "exav-render/ply", "exav-render/gltf"]
 # 3MF models, meshed, in a module of their own that a page loads for a 3MF
 # only: the file is a ZIP package, read by exav-unpack's package reader behind
 # exav-render's `threemf`, which the other models do not need.
@@ -31,6 +31,10 @@ threemf = ["exav-render/threemf"]
 # diff's lines marked; and how a file's bytes are read as text by exav-unpack's
 # rule (encoding and binary check; the page decodes).
 text = ["exav-render/markdown", "exav-render/text-view", "dep:exav-unpack", "exav-unpack/text"]
+# DICOM files: their elements, frames and encapsulated document.
+dicom = ["exav-render/dicom"]
+# Electronic invoices (UBL, CII, ZUGFeRD 1.0, FatturaPA), read into the data of a page.
+invoice = ["exav-render/invoice"]
 # XLS, ODS, FODS and Numbers, converted to XLSX for the spreadsheet engine.
 sheets = ["exav-render/office-sheets"]
 # PPT, ODP, FODP and Keynote, converted to PPTX for the presentation engine.
@@ -41,11 +45,16 @@ table = ["exav-render/office-csv"]
 # DOC, ODT, FODT and RTF, converted to DOCX for the document engine (opt-in:
 # `converter: "exav"`).
 docs = ["exav-render/office-docs"]
-# pdf.js's JPXDecode decoder, in place of OpenJPEG (openjpeg_nowasm_fallback.js).
-pdf-jpx = ["exav-render/jp2"]
-# pdf.js's JBIG2Decode and CCITTFaxDecode decoder, in place of PDFium's
-# (jbig2_nowasm_fallback.js). One module, as pdf.js loads one for both.
-pdf-jbig2 = ["exav-render/jbig2", "exav-render/ccitt"]
+# PDF pages drawn into pixels, with their text, links and outline, by
+# exav-render over exav-unpack's reader. The predefined CJK CMaps are not in the
+# module: it is handed `cmaps.brotli` when a page names one, and the substitute
+# of a standard font the same way.
+pdf = ["exav-render/pdf-fonts-handed", "dep:exav-unpack"]
+# DOCX, PPTX and XLSX files drawn into pixels by exav-render-docx, -pptx and -xlsx,
+# with their text and links; an encrypted one is opened by exav-unpack. A module each.
+office-docx = ["dep:exav-render-docx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
+office-pptx = ["dep:exav-render-pptx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
+office-xlsx = ["dep:exav-render-xlsx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
 # What a file is, from its first bytes, by exav's own detection (exav-unpack's
 # for containers, PDF, RTF, DXF and DWG, exav-render's for images and for the
 # PLY, GLB and IFC models; only the detectors are reached, the readers and
@@ -61,18 +70,21 @@ sniff = [
     "exav-unpack/tnef", "exav-unpack/rtf", "exav-unpack/dxf", "exav-unpack/dwg", "exav-unpack/iso",
     "exav-unpack/arc", "exav-unpack/ole", "exav-unpack/binhex",
     "exav-render/office-docs", "exav-render/office-sheets", "exav-render/office-slides",
-    "exav-render/ifc", "exav-render/ply", "exav-render/gltf",
+    "exav-render/ifc", "exav-render/step", "exav-render/ply", "exav-render/gltf", "exav-render/invoice", "exav-render/dicom",
     "exav-render/image", "exav-render/webp", "exav-render/ico", "exav-render/pnm", "exav-render/qoi", "exav-render/dds", "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2", "exav-render/jxl", "exav-render/raw",
 ]
 
 [dependencies]
-exav-render = { path = "../exav-render", version = "0.0.4", default-features = false }
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, optional = true }
+exav-render = { path = "../exav-render", version = "0.0.5", default-features = false, optional = true }
+exav-render-docx = { path = "../exav-render-docx", version = "0.0.5", optional = true }
+exav-render-pptx = { path = "../exav-render-pptx", version = "0.0.5", optional = true }
+exav-render-xlsx = { path = "../exav-render-xlsx", version = "0.0.5", optional = true }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, optional = true }
 wasm-bindgen = "=0.2.129"
 
 # The compound files of the sniff module's tests.
 [dev-dependencies]
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, features = ["test-util"] }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, features = ["_test-util"] }
 
 # zenjxl-decoder reads `std::time::Instant` for every frame, which panics on
 # this target: the copy here reads a clock that says zero there, and is the

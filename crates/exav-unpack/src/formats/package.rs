@@ -89,9 +89,94 @@ impl ByteSource for Direct<'_> {
     }
 }
 
+/// A package's directory, read once. It holds no reader, so it can be kept
+/// beside one it does not borrow from, and be sent between threads. Its parts
+/// are read by their place in it, as [`Package`] reads them by name.
+pub struct PackageDirectory(Directory);
+
+impl PackageDirectory {
+    /// The directory of the package `reader` reads.
+    pub fn open(reader: &mut dyn ReadSeek) -> Result<PackageDirectory, NotZip> {
+        let dir = open_package(reader).map_err(|e| NotZip(e.to_string()))?;
+        Ok(PackageDirectory(dir))
+    }
+
+    /// The number of parts: a name used twice counts once.
+    pub fn len(&self) -> usize {
+        self.0.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.entries.is_empty()
+    }
+
+    /// The name of the part at `index`, as the archive holds it.
+    pub fn name_bytes(&self, index: usize) -> Option<&[u8]> {
+        Some(&self.0.entries.get(index)?.name)
+    }
+
+    /// The name of the part at `index` as text: UTF-8, else CP437.
+    pub fn name(&self, index: usize) -> Option<Cow<'_, str>> {
+        Some(self.0.entries.get(index)?.name_text())
+    }
+
+    /// The size the directory gives the part at `index` when decoded.
+    pub fn size(&self, index: usize) -> Option<u64> {
+        Some(self.0.entries.get(index)?.size)
+    }
+
+    /// The place of the part named `name`, byte for byte.
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.0.index_of(name)
+    }
+
+    /// The part at `index`, from the reader the directory was read from, `None`
+    /// and the errors as [`Package::read`] gives them.
+    pub fn read(
+        &self,
+        reader: &mut dyn ReadSeek,
+        index: usize,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>, PartError> {
+        let Some(entry) = self.0.entries.get(index) else {
+            return Ok(None);
+        };
+        let Some(start) = local_data_start(reader, entry.header) else {
+            return Ok(None);
+        };
+        if entry.encrypted() {
+            return Err(PartError::Encrypted);
+        }
+        let stored = match entry.method {
+            0 => true,
+            8 => false,
+            _ => return Ok(None),
+        };
+        // A part that declares more than the bound is refused unread; one that
+        // declares less is still stopped at the bound as it is inflated.
+        if entry.size > max {
+            return Err(PartError::TooLarge);
+        }
+        if reader.seek(SeekFrom::Start(start)).is_err() {
+            return Ok(None);
+        }
+        let raw = Box::new(reader.take(entry.compressed));
+        let empty = entry.compressed == 0 && entry.size == 0;
+        let mut part = plain_reader(raw, stored, entry.crc, empty);
+        let mut bytes = Vec::new();
+        if read_capped(&mut part, &mut bytes, max.saturating_add(1)).is_err() {
+            return Ok(None);
+        }
+        if bytes.len() as u64 > max {
+            return Err(PartError::TooLarge);
+        }
+        Ok(Some(bytes))
+    }
+}
+
 /// An opened package: its directory, and its parts by name.
 pub struct Package<'a> {
-    dir: Directory,
+    dir: PackageDirectory,
     reader: Reader<'a>,
 }
 
@@ -118,21 +203,20 @@ impl<'a> Package<'a> {
     }
 
     fn open(mut reader: Reader<'a>) -> Result<Package<'a>, NotZip> {
-        let dir = open_package(&mut reader).map_err(|e| NotZip(e.to_string()))?;
+        let dir = PackageDirectory::open(&mut reader)?;
         Ok(Package { dir, reader })
     }
 
     /// The names of the first `max` entries of the directory.
     pub fn names(&self, max: usize) -> Vec<String> {
-        let entries = self.dir.entries.iter().take(max);
+        let entries = self.dir.0.entries.iter().take(max);
         entries.map(|e| e.name_text().into_owned()).collect()
     }
 
     /// The size the directory gives the part when decoded, `None` when there
     /// is no part of that name.
     pub fn size(&self, name: &str) -> Option<u64> {
-        let i = self.dir.index_of(name)?;
-        Some(self.dir.entries[i].size)
+        self.dir.size(self.dir.index_of(name)?)
     }
 
     /// The part, `None` when it is absent or cannot be read (a method that is
@@ -142,37 +226,7 @@ impl<'a> Package<'a> {
         let Some(i) = self.dir.index_of(name) else {
             return Ok(None);
         };
-        let entry = &self.dir.entries[i];
-        let Some(start) = local_data_start(&mut self.reader, entry.header) else {
-            return Ok(None);
-        };
-        if entry.encrypted() {
-            return Err(PartError::Encrypted);
-        }
-        let stored = match entry.method {
-            0 => true,
-            8 => false,
-            _ => return Ok(None),
-        };
-        // A part that declares more than the bound is refused unread; one that
-        // declares less is still stopped at the bound as it is inflated.
-        if entry.size > max {
-            return Err(PartError::TooLarge);
-        }
-        if self.reader.seek(SeekFrom::Start(start)).is_err() {
-            return Ok(None);
-        }
-        let raw = Box::new((&mut self.reader).take(entry.compressed));
-        let empty = entry.compressed == 0 && entry.size == 0;
-        let mut part = plain_reader(raw, stored, entry.crc, empty);
-        let mut bytes = Vec::new();
-        if read_capped(&mut part, &mut bytes, max.saturating_add(1)).is_err() {
-            return Ok(None);
-        }
-        if bytes.len() as u64 > max {
-            return Err(PartError::TooLarge);
-        }
-        Ok(Some(bytes))
+        self.dir.read(&mut self.reader, i, max)
     }
 }
 
@@ -227,6 +281,31 @@ mod tests {
             p.read("deflated.xml", 1000).unwrap().unwrap(),
             b"<deflated/>".repeat(50)
         );
+    }
+
+    #[test]
+    fn a_directory_kept_apart_from_its_reader_reads_parts_by_index() {
+        fn shared<T: Send + Sync>(_: &T) {}
+        let mut bytes = two_parts();
+        // A name that is not UTF-8: CP437's 0x82 is an e acute.
+        for at in 0..bytes.len() - 6 {
+            if bytes[at..].starts_with(b"stored.xml") {
+                bytes[at] = 0x82;
+            }
+        }
+        let mut reader = std::io::Cursor::new(bytes);
+        let dir = PackageDirectory::open(&mut reader).unwrap();
+        shared(&dir);
+        assert_eq!(dir.len(), 2);
+        assert_eq!(dir.name_bytes(0), Some(&b"\x82tored.xml"[..]));
+        assert_eq!(dir.name(0).unwrap(), "étored.xml");
+        assert_eq!(dir.size(0), Some(9));
+        assert_eq!(
+            dir.read(&mut reader, 0, 100).unwrap().unwrap(),
+            b"<stored/>"
+        );
+        assert_eq!(dir.read(&mut reader, 2, 100), Ok(None));
+        assert_eq!(dir.index_of("deflated.xml"), Some(1));
     }
 
     #[test]

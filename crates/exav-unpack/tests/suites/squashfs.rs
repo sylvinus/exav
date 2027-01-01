@@ -26,6 +26,30 @@ fn a_squashfs_image_is_recognised() {
     }
 }
 
+/// The image behind an ELF program is found where the program's section table
+/// ends, whatever size a segment gives itself.
+#[test]
+fn the_image_of_an_appimage_is_found_whatever_its_segments_say() {
+    let img = image("squashfs_gzip");
+    for size in [120u64, 1 << 40] {
+        let mut file = vec![0u8; 256];
+        for (at, bytes) in [
+            (0, &b"\x7fELF\x02\x01\x01"[..]),
+            (32, &64u64.to_le_bytes()),
+            (40, &192u64.to_le_bytes()),
+            (54, &56u16.to_le_bytes()),
+            (56, &1u16.to_le_bytes()),
+            (58, &64u16.to_le_bytes()),
+            (60, &1u16.to_le_bytes()),
+            (96, &size.to_le_bytes()),
+        ] {
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        file.extend_from_slice(&img);
+        assert_eq!(detect(&file), Some(Format::Sfx), "{size}");
+    }
+}
+
 /// The same tree comes out of an image in every compression, in blocks of 128
 /// KiB and of 4 KiB, with tails in fragments and without compression, with the
 /// holes of the sparse file read as zeros.

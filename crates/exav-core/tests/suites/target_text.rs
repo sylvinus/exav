@@ -15,7 +15,7 @@
 //! views over every one of them: matches clamscan cannot make.
 //!
 //! The clamscan cases hold under `ScanOptions::clamav_compat()`. With the
-//! `visible-text` feature, the default options add a text view of the words a
+//! `text` feature, the default options add a text view of the words a
 //! reader sees in an HTML file (Markdown, Office XML and drawings too), which
 //! `Target:7` signatures match: a widening on purpose, tested in `visible_text`.
 
@@ -65,7 +65,7 @@ fn text_signatures_match_the_text_view_alone() {
 
 /// The visible-text view is what lets a text signature see an HTML file; its
 /// markup is still not part of it.
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 #[test]
 fn text_signatures_see_the_words_of_an_html_file_by_default() {
     let lower = "hello world marker";
@@ -259,6 +259,107 @@ fn a_file_that_starts_with_a_mail_header_keeps_its_views() {
         assert!(find(4, upper, HEADER_TEXT), "a message's raw bytes");
         assert!(find(7, lower, HEADER_TEXT), "its text view");
         assert!(!find(3, lower, HEADER_TEXT), "no HTML view for text");
+    }
+}
+
+/// Whether a `Target` signature for `body` matches `file` held in memory, and
+/// read through the block cache.
+fn found_both_ways(target: u8, body: &str, file: &[u8]) -> [bool; 2] {
+    let mut opts = ScanOptions::default();
+    opts.limits.max_buffer_bytes = file.len() as u64 / 2;
+    opts.spill = Some(std::sync::Arc::new(
+        exav_core::unpack::spill::MemSpill::new(),
+    ));
+    let cached = exav_core::scan_seekable(
+        &scanner(target, body),
+        std::io::Cursor::new(file.to_vec()),
+        file.len() as u64,
+        &opts,
+    )
+    .unwrap()
+    .verdict;
+    [
+        found(target, body, file),
+        matches!(cached, Verdict::Infected { .. }),
+    ]
+}
+
+/// clamscan 1.5.5 reads a text as HTML from an HTML signature anywhere in it,
+/// not only in the start exav types it from, and a GIF that has one.
+#[test]
+fn an_html_signature_far_into_a_file_gives_it_a_pages_views() {
+    let gif = [&b"GIF89a"[..], &[0; 200]].concat();
+    let far = |start: &[u8], tag: &str| {
+        let mut f = start.to_vec();
+        f.extend(b"plain words and more of them\n".repeat(600));
+        f.extend(format!("{tag}far marker\n").bytes());
+        f
+    };
+    for (start, tag) in [
+        (&b""[..], "<script>"),
+        (b"", "<a x> then href "),
+        (b"#!/bin/sh\n", "<table>"),
+        (&gif, "<img src=x>"),
+    ] {
+        let file = far(start, tag);
+        assert_eq!(
+            found_both_ways(3, "far marker", &file),
+            [true, true],
+            "{tag}"
+        );
+    }
+    // The text keeps its own view as well, which clamscan's page does not.
+    assert!(found(7, "plain words", &far(b"", "<script>")));
+    // A name that only starts with a tag name is no signature.
+    let file = far(b"", "<scripts>");
+    assert_eq!(found_both_ways(3, "far marker", &file), [false, false]);
+}
+
+/// NUL padding around a page does not make it binary, and clamscan 1.5.5 finds
+/// a signature in a page with other bytes after it, or a few before it. The
+/// first two files have none of its tags, so that only the padding is set
+/// aside, which is wider than clamscan when it comes first.
+#[test]
+fn a_page_with_binary_around_it_is_matched_as_a_page() {
+    let plain: &[u8] = b"<!DOCTYPE html><body>padded marker</body>\n";
+    let signed: &[u8] = b"<html>padded marker</html>\n";
+    let noise: Vec<u8> = [1u8, 2, 3, 0, 255].repeat(200);
+    for file in [
+        [plain, &[0; 512]].concat(),
+        [&[0; 2000][..], plain].concat(),
+        [signed, &noise].concat(),
+        [&noise[..100], signed].concat(),
+    ] {
+        assert_eq!(found_both_ways(3, "padded marker", &file), [true, true]);
+    }
+}
+
+/// A UTF-16 page is matched as the characters it holds, as clamscan 1.5.5
+/// matches it.
+#[test]
+fn a_utf16_page_is_matched_as_the_characters_it_holds() {
+    let page = "<html><body>wide marker \u{e9}\u{1f600}</body></html>\n";
+    let le: Vec<u8> = page.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<u8> = page.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for file in [
+        [&[0xff, 0xfe][..], &le].concat(),
+        [&[0xfe, 0xff][..], &be].concat(),
+        le.clone(),
+    ] {
+        assert_eq!(found_both_ways(3, "wide marker", &file), [true, true]);
+    }
+}
+
+/// The decoded script of a UTF-16 page is made from its characters too.
+#[test]
+fn the_script_of_a_utf16_page_is_decoded() {
+    let page = format!(
+        "<html><script>var a = String.fromCharCode(119,105,100,101,109,97,114,107);</script>\n{}</html>\n",
+        "<p>words</p>\n".repeat(400)
+    );
+    let wide: Vec<u8> = page.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for file in [page.into_bytes(), wide] {
+        assert_eq!(found_both_ways(3, "widemark", &file), [true, true]);
     }
 }
 

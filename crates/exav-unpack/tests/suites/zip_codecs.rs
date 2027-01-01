@@ -820,7 +820,10 @@ fn a_chance_signature_with_a_nonsense_method_is_still_rejected() {
     // `PK\x03\x04`. A name of raw binary corroborates nothing, so the header must
     // still be refused, otherwise every ordinary file carrying those bytes turns
     // unscannable.
-    let e = orphan_entries(&lfh("\u{1}\u{2}\u{1b}\u{7f}", 47506, 0, b"junk", None));
+    // Behind other bytes: a file that starts with the signature and gives no
+    // member is reported.
+    let chance = lfh("\u{1}\u{2}\u{1b}\u{7f}", 47506, 0, b"junk", None);
+    let e = orphan_entries(&[b"ordinary bytes".as_slice(), &chance].concat());
     assert!(
         e.is_empty(),
         "a chance PK\\x03\\x04 must not become a member, got {:?}",
@@ -919,6 +922,25 @@ fn chance_pk34_bytes_are_not_treated_as_members() {
         entries.is_empty(),
         "a chance PK\\x03\\x04 must not become a member: {entries:?}"
     );
+}
+
+/// A file that starts as a ZIP and gives no member was not examined.
+#[test]
+fn a_zip_that_holds_nothing_readable_is_reported() {
+    let mut junk = b"PK\x03\x04".to_vec();
+    junk.extend([0xff; 200]);
+    // A directory that lists nothing, after the same junk.
+    let mut listing_nothing = junk.clone();
+    listing_nothing.extend(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    for blob in [&junk, &listing_nothing] {
+        let mut budget = Budget::new(Limits::default());
+        let hit = extract(Format::Zip, blob, &mut budget).expect_err("reported");
+        assert!(hit.reason.contains("nothing readable"), "{}", hit.reason);
+    }
+    // An empty archive is its end record.
+    let empty = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let mut budget = Budget::new(Limits::default());
+    assert!(extract(Format::Zip, empty, &mut budget).unwrap().is_empty());
 }
 
 /// A member whose local header defers its sizes to a trailing data descriptor
@@ -1532,6 +1554,28 @@ fn orphan_member_over_the_size_budget_is_reported_not_truncated() {
             "an over-budget member must be metadata-only, got {} bytes of data",
             m.data.len()
         );
+    }
+}
+
+/// A member of a method no specification defines is read as stored, its
+/// declared size long, as Android reads it. Sizes that differ are said unless
+/// what was read has the member's checksum, as APK packers leave them.
+#[test]
+fn an_undefined_method_that_is_not_the_member_is_said() {
+    use exav_unpack::tree::ReasonKind;
+    let size = SMALL_MEMBER.len() as u32;
+    let longer = [SMALL_MEMBER, b"xx"].concat();
+    for (name, data, usz, said) in [
+        ("same", SMALL_MEMBER, size, false),
+        ("checked", &longer[..], size, false),
+        ("more", SMALL_MEMBER, size + 9, true),
+    ] {
+        let blob = zip_of(&[(name, 77, data, crc(SMALL_MEMBER), usz)]);
+        let entries = extract(Format::Zip, &blob, &mut Budget::new(Limits::default())).unwrap();
+        let e = &entries[0];
+        assert!(e.data.starts_with(SMALL_MEMBER), "{e:?}");
+        assert_eq!(e.unsupported.is_some(), said, "{e:?}");
+        assert_eq!(e.reason_kind, said.then_some(ReasonKind::Unsupported));
     }
 }
 

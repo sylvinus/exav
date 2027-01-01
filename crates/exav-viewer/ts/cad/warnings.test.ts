@@ -16,6 +16,8 @@ const none: Warnings = {
   proxyWithoutGraphics: 0,
   notDrawn: {},
   externalFiles: [],
+  outsideView: 0,
+  outsideReach: 0,
 };
 
 describe("cadWarnings", () => {
@@ -34,6 +36,10 @@ describe("cadWarnings", () => {
   it("says first that the thumbnail stands in for the drawing", () => {
     const w = { ...none, unknownEntities: 1, notDrawn: { "3DSOLID": 1 } };
     expect(cadWarnings(w, true).map((x) => x.key)).toEqual(["preview_shown", "unknown_entities"]);
+  });
+
+  it("says what lies outside the first view", () => {
+    expect(cadWarnings({ ...none, outsideView: 2, outsideReach: 5e5 }, false)).toEqual([{ key: "outside_view", count: 2 }]);
   });
 
   it("leaves names out when there are none, as an OLE object's", () => {

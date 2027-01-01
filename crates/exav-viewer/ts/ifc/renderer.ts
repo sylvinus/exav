@@ -1,11 +1,13 @@
 import type { BufferGeometry, Mesh, Object3D } from "three";
 
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { GroundController, LayersController, Renderer, Selection } from "../core/types.js";
-import { createModelEngine, DEFAULT_MAX_PROPERTY_BYTES, DEFAULT_MAX_TRIANGLES, DEFAULT_TIMEOUT_MS, modelWarnings, type ParsedModel } from "../model/engine.js";
+import { createModelEngine, DEFAULT_MAX_PROPERTY_BYTES, DEFAULT_MAX_TRIANGLES, DEFAULT_TIMEOUT_MS, modelWarnings, type BatchMeta, type ModelRequest, type ParsedModel } from "../model/engine.js";
 import { modelWorker } from "../model/model-worker.js";
 import { createScene } from "../model/scene.js";
 import { createStoreys, storeyShown } from "../model/storeys.js";
+import { loadThree } from "../model/three.js";
 import { batchLook, categoryColor } from "./colours.js";
 import { followDetails } from "./details.js";
 import type { IfcOptions } from "./index.js";
@@ -18,10 +20,56 @@ const INK = {
   dark: { edges: "#cbd5e1", grid: "#475569" },
 } as const;
 
-/** Hidden until asked for: rooms are boxes around everything else. */
-const HIDDEN_AT_FIRST = new Set(["IFCSPACE"]);
+/** What the renderer takes: `IfcOptions` and `StepOptions` both fit. */
+export type PartsOptions = IfcOptions & { maxParts?: number };
 
-export const renderer: Renderer<IfcOptions> = {
+/**
+ * A model made of named parts, each in a class that can be hidden: what
+ * differs between IFC and STEP.
+ */
+export interface PartsKind {
+  kind: "ifc" | "step";
+  /** As the view is labelled. */
+  label: string;
+  /** What the engine is asked besides the bytes and the triangle limit. */
+  request(options: PartsOptions): Partial<ModelRequest>;
+  /** A batch's colour: the file's, or one chosen for its class. */
+  look(color: BatchMeta["color"], name: string): { rgb: [number, number, number]; alpha: number };
+  /** The layer list's swatch for a class, `#rrggbb`. */
+  swatch(name: string, color: BatchMeta["color"]): string;
+  /** Classes hidden until asked for. */
+  hidden: ReadonlySet<string>;
+  /** Whether a tapped element can be asked what the file says of it (IFC). */
+  details: boolean;
+  /** The smallest radius, in metres, the view is framed on. */
+  smallest: number;
+  /**
+   * The bytes to read, in a buffer of their own, when they are not the
+   * file's: a compressed file, inflated to at most `maxBytes` (0: no limit)
+   * or `TooLarge`.
+   */
+  unpack?(file: Uint8Array, maxBytes: number): Promise<Uint8Array>;
+}
+
+/** A file that inflates past the limit. */
+export class TooLarge extends Error {}
+
+const IFC: PartsKind = {
+  kind: "ifc",
+  label: "IFC",
+  request: () => ({}),
+  look: batchLook,
+  swatch: categoryColor,
+  // Rooms are boxes around everything else.
+  hidden: new Set(["IFCSPACE"]),
+  details: true,
+  smallest: 0.5,
+};
+
+/** STEP's too. */
+export const prefetch = () => fetchNeeds({ workers: [modelWorker], chunks: [loadThree] });
+
+export const partsRenderer = (parts: PartsKind): Renderer<PartsOptions> => ({
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
     const colors = { ...GROUNDS, ...ctx.options.colors };
@@ -38,16 +86,13 @@ export const renderer: Renderer<IfcOptions> = {
     ctx.signal.addEventListener("abort", destroy, { once: true });
 
     try {
-      const [three, { OrbitControls }, source] = await Promise.all([
-        import("three"),
-        import("three/examples/jsm/controls/OrbitControls.js"),
-        ctx.source.bytes(),
-      ]);
+      const [[three, { OrbitControls }], source] = await Promise.all([loadThree(), ctx.source.bytes()]);
       if (destroyed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
       ctx.status({ phase: "loading", step: "read" });
-      const bytes = source.slice();
+      const bytes = parts.unpack ? await parts.unpack(source, ctx.detector.limits.maxExtractedBytes) : source.slice();
+      if (destroyed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
       const timeout = ctx.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-      const model = (await engine.call({ kind: "ifc", bytes: bytes.buffer as ArrayBuffer, maxTriangles: ctx.options.maxTriangles ?? DEFAULT_MAX_TRIANGLES }, [bytes.buffer as ArrayBuffer], timeout)) as ParsedModel;
+      const model = (await engine.call({ ...parts.request(ctx.options), kind: parts.kind, bytes: bytes.buffer as ArrayBuffer, maxTriangles: ctx.options.maxTriangles ?? DEFAULT_MAX_TRIANGLES }, [bytes.buffer as ArrayBuffer], timeout)) as ParsedModel;
       // The engine that read the file holds what the reading took, several
       // times the file's size: it is stopped now. Another keeps the file,
       // indexed, to say what it holds of each element tapped, and goes, with
@@ -56,17 +101,17 @@ export const renderer: Renderer<IfcOptions> = {
       const file = model.file;
       delete model.file;
       if (destroyed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
-      const properties = createModelEngine(modelWorker);
-      disposers.push(() => properties.destroy());
+      const properties = parts.details ? createModelEngine(modelWorker) : null;
+      if (properties) disposers.push(() => properties.destroy());
       // Not waited for: a question asked meanwhile waits behind it in the
       // worker. A file that cannot be opened leaves the elements' details
       // unavailable, and the model as it is.
-      if (file) properties.call({ kind: "ifc", open: true, bytes: file }, [file], timeout).catch(() => undefined);
+      if (file) properties?.call({ kind: "ifc", open: true, bytes: file }, [file], timeout).catch(() => undefined);
       ctx.status({ phase: "loading", step: "render" });
       const { meta } = model;
 
       const root = document.createElement("div");
-      root.className = "exav-viewer-ifc";
+      root.className = `exav-viewer-${parts.kind}`;
       host.append(root);
       disposers.push(() => root.remove());
 
@@ -75,7 +120,7 @@ export const renderer: Renderer<IfcOptions> = {
       const b = meta.framing ?? meta.bounds ?? [0, 0, 0, 1, 1, 1];
       const box = new three.Box3(new three.Vector3(b[0], b[2], -b[4]), new three.Vector3(b[3], b[5], -b[1]));
       const sphere = box.getBoundingSphere(new three.Sphere());
-      const radius = Math.max(sphere.radius, 0.5);
+      const radius = Math.max(sphere.radius, parts.smallest);
       // Framed from the front, above and to the right, at the distance the fit gives.
       const direction = new three.Vector3(1, 0.7, 1).normalize();
 
@@ -83,8 +128,9 @@ export const renderer: Renderer<IfcOptions> = {
         three,
         Controls: OrbitControls,
         root,
-        file: { name: ctx.file.name, kind: "IFC" },
-        renderer: {},
+        file: { name: ctx.file.name, kind: parts.label },
+        // As the other 3D models: bright colours kept as they are.
+        renderer: { toneMapping: three.NeutralToneMapping, exposure: 1 },
         camera: { near: radius / 1000, far: radius * 100, position: sphere.center.clone().add(direction), target: sphere.center, fitRadius: radius },
         arrowKeys: ctx.options.arrowKeys,
         keyboard: ctx.options.keyboard,
@@ -92,7 +138,7 @@ export const renderer: Renderer<IfcOptions> = {
       });
       disposers.push(view.destroy);
       const { gl, scene } = view;
-      // IFC is Z-up, three.js Y-up.
+      // IFC and STEP are Z-up, three.js Y-up.
       const world = new three.Group();
       world.rotation.x = -Math.PI / 2;
       scene.add(world);
@@ -137,7 +183,7 @@ export const renderer: Renderer<IfcOptions> = {
         geometry.setIndex(new three.BufferAttribute(model.indices.subarray(b.index, b.index + b.indices), 1));
         geometries.push(geometry);
         // The class's colour where the file gives none.
-        const look = batchLook(b.color, b.class);
+        const look = parts.look(b.color, b.class);
         const alpha = look.alpha;
         const color = new three.Color().setRGB(look.rgb[0], look.rgb[1], look.rgb[2], three.SRGBColorSpace);
         const material = new three.MeshLambertMaterial({
@@ -175,15 +221,18 @@ export const renderer: Renderer<IfcOptions> = {
       });
 
       const names = [...byClass.keys()].sort((a, b) => a.localeCompare(b));
-      const visible = new Map(names.map((n) => [n, !HIDDEN_AT_FIRST.has(n)]));
+      const visible = new Map(names.map((n) => [n, !parts.hidden.has(n)]));
+      const swatches = new Map<string, string>();
+      for (const b of meta.batches) if (!swatches.has(b.class)) swatches.set(b.class, parts.swatch(b.class, b.color));
       const applyVisibility = () => {
         for (const [n, objects] of byClass) for (const o of objects) o.visible = (visible.get(n) ?? true) && storeyShown(storeyOf.get(o), hiddenStoreys);
       };
       applyVisibility();
 
-      // A floor grid under the model, a metre per cell up to a hundred cells.
-      const span = Math.max(box.max.x - box.min.x, box.max.z - box.min.z, 1) * 1.5;
-      const cells = Math.min(Math.max(Math.round(span), 10), 100);
+      // A floor grid under the model: a metre per cell for a building, up to a
+      // hundred cells; ten cells for a part, which may be millimetres across.
+      const span = Math.max(box.max.x - box.min.x, box.max.z - box.min.z, 2 * parts.smallest) * 1.5;
+      const cells = parts.kind === "ifc" ? Math.min(Math.max(Math.round(span), 10), 100) : 10;
       let grid = new three.GridHelper(span, cells, INK[ground].grid, INK[ground].grid);
       const placeGrid = () => {
         grid.position.set(sphere.center.x, box.min.y - radius * 0.001, sphere.center.z);
@@ -196,7 +245,7 @@ export const renderer: Renderer<IfcOptions> = {
       });
 
       const raster = view.raster({
-        // IFC is Z up in metres, the buffers are relative to the engine's origin.
+        // Z up in metres, the buffers relative to the engine's origin.
         frame: { zUp: true, origin: meta.origin, offset: [0, 0, 0] },
         sphere: { center: [sphere.center.x, sphere.center.y, sphere.center.z], radius },
         ground: () => ({ type: "solid", color: colors[ground] }),
@@ -263,10 +312,12 @@ export const renderer: Renderer<IfcOptions> = {
         g.setAttribute("position", new three.BufferAttribute(positions, 3));
         highlight = new three.Mesh(g, highlightMaterial);
         world.add(highlight);
-        const storey = e.node !== null ? meta.nodes[e.node]?.name : undefined;
+        // A STEP part's assembly is already in its category, the path to it.
+        const storey = parts.kind === "ifc" && e.node !== null ? meta.nodes[e.node]?.name : undefined;
         const base: Selection = { name: e.name, category: e.class, ...(storey ? { storey } : {}), ...(e.globalId ? { globalId: e.globalId } : {}) };
-        selection.set({ ...base, details: "waiting" });
+        selection.set(properties ? { ...base, details: "waiting" } : base);
         view.invalidate();
+        if (!properties) return;
         // What the file says of it comes from the engine that opened the file.
         void followDetails({
           engine: properties,
@@ -298,11 +349,9 @@ export const renderer: Renderer<IfcOptions> = {
       gl.domElement.addEventListener("pointerdown", onDown);
       gl.domElement.addEventListener("pointerup", onUp);
 
-      const layersStore = writable({
-        kind: "categories" as const,
-        items: names.map((n) => ({ id: n, name: n, color: categoryColor(n), visible: visible.get(n) ?? true })),
-      });
-      const publish = () => layersStore.set({ kind: "categories", items: names.map((n) => ({ id: n, name: n, color: categoryColor(n), visible: visible.get(n) ?? true })) });
+      const items = () => names.map((n) => ({ id: n, name: n, color: swatches.get(n)!, visible: visible.get(n) ?? true }));
+      const layersStore = writable({ kind: "categories" as const, items: items() });
+      const publish = () => layersStore.set({ kind: "categories", items: items() });
       const setVisible = (ids: readonly string[], v: boolean) => {
         for (const id of ids) if (visible.has(id)) visible.set(id, v);
         applyVisibility();
@@ -332,7 +381,7 @@ export const renderer: Renderer<IfcOptions> = {
           paint();
         },
       };
-      const warnings = writable(modelWarnings(meta, "ifc"));
+      const warnings = writable(modelWarnings(meta, parts.kind));
       ctx.status(meta.elements.length > 0 ? { phase: "ready" } : { phase: "empty" });
       return {
         controllers: { layers, ...(storeys ? { storeys } : {}), ground: groundController, selection, warnings, pictures: raster.pictures, viewport: raster.viewport },
@@ -342,7 +391,13 @@ export const renderer: Renderer<IfcOptions> = {
     } catch (error) {
       // The worker and the context go now.
       destroy();
+      if (error instanceof TooLarge && !ctx.signal.aborted) {
+        ctx.status({ phase: "error", error: { code: "too_large", cause: error } });
+        return { controllers: {}, resize: () => {}, destroy: () => {} };
+      }
       throw error;
     }
   },
-};
+});
+
+export const renderer: Renderer<IfcOptions> = partsRenderer(IFC);

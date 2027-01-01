@@ -92,6 +92,26 @@ fn handler_type_retypes_the_file_and_stays_silent() {
     );
 }
 
+/// A text is matched as its views too, where the re-typing signature matches
+/// again: the type it gave the file is kept, read in place or through the cache.
+#[test]
+fn handler_type_retypes_a_text() {
+    const TRIGGER: &[u8] = b"exav-handler-trigger-marker-xyz";
+    const PDF_ONLY: &[u8] = b"exav-pdf-only-signature-marker";
+    let text = [b"plain words\n", TRIGGER, b"\n", PDF_ONLY, b"\n"].concat();
+    let retype = (
+        "t.ldb",
+        format!(
+            "Test.Retype;Engine:51-255,HandlerType:CL_TYPE_PDF,Target:0;0;{}\n",
+            hex(TRIGGER)
+        ),
+    );
+    let pdf_only = ("t.ndb", format!("Test.PdfOnly:10:*:{}\n", hex(PDF_ONLY)));
+    let with = db(&[retype, pdf_only.clone()]);
+    assert_eq!(found(&with, &text).as_deref(), Some("Test.PdfOnly"));
+    assert_eq!(found(&db(&[pdf_only]), &text), None);
+}
+
 // -------------------------------------------------------------- Intermediates
 
 /// `Intermediates:A>B` requires B to be the immediate parent and A its parent:

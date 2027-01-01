@@ -142,7 +142,7 @@ fn read_xml(data: &[u8], budget: &mut Budget) -> Result<Workbook> {
     let max = budget.limits.max_part;
     let mut xml = Vec::new();
     let mut z = flate2::read::MultiGzDecoder::new(data);
-    exav_unpack::source::read_capped(&mut z, &mut xml, max + 1)
+    exav_unpack::source::read_capped(&mut z, &mut xml, max.saturating_add(1))
         .map_err(|e| Error::Malformed(format!("gzip: {e}")))?;
     if xml.len() as u64 > max {
         return Err(Error::TooLarge("a package part"));
@@ -201,6 +201,7 @@ fn collect_tables(
     skipped: &mut Vec<&'static str>,
     groups: &mut HashSet<u64>,
     depth: u32,
+    budget: &mut Budget,
 ) {
     #[cfg(test)]
     DRAWABLES_LOOKED_AT.with(|c| c.set(c.get() + 1));
@@ -217,15 +218,19 @@ fn collect_tables(
             if !groups.insert(id) {
                 return;
             }
-            for c in m.references(2).take(4096) {
-                collect_tables(store, c, out, skipped, groups, depth + 1);
+            for c in budget.first(m.references(2), DRAWINGS) {
+                collect_tables(store, c, out, skipped, groups, depth + 1, budget);
             }
         }
+        GROUP => budget.cut_deep("groups of drawings", 16),
         CHART => skipped.push("charts"),
         IMAGE => skipped.push("pictures"),
         _ => {}
     }
 }
+
+/// What [`Budget::first`] says of a list of drawings.
+const DRAWINGS: &str = "drawings of a sheet";
 
 fn convert(store: &Store, doc: Msg, budget: &mut Budget) -> Result<Workbook> {
     let mut wb = Workbook::new(Style {
@@ -247,7 +252,7 @@ fn convert(store: &Store, doc: Msg, budget: &mut Budget) -> Result<Workbook> {
     let mut groups = HashSet::new();
     let mut sheets = HashSet::new();
     let mut by_sheet: Option<HashMap<u64, Vec<u64>>> = None;
-    for (si, sid) in doc.references(1).take(4096).enumerate() {
+    for (si, sid) in doc.references(1).enumerate() {
         // A sheet listed again would add no table.
         if !sheets.insert(sid) {
             continue;
@@ -257,8 +262,8 @@ fn convert(store: &Store, doc: Msg, budget: &mut Budget) -> Result<Workbook> {
         };
         let name = sh.string(1).unwrap_or_else(|| format!("Sheet {}", si + 1));
         let mut ids = vec![];
-        for d in sh.references(2).take(1 << 16) {
-            collect_tables(store, d, &mut ids, &mut skipped, &mut groups, 0);
+        for d in budget.first(sh.references(2), DRAWINGS) {
+            collect_tables(store, d, &mut ids, &mut skipped, &mut groups, 0, budget);
         }
         if ids.is_empty() {
             // Older documents list only some drawables: tables name their sheet.
@@ -453,7 +458,8 @@ fn merge_owners(
         if m.uint(3) != Some(5) {
             continue;
         }
-        for dep in m.msg(5).into_iter().flat_map(|r| r.msgs(2)).take(1 << 16) {
+        let deps = m.msg(5).into_iter().flat_map(|r| r.msgs(2));
+        for dep in budget.first(deps, "merged cells") {
             let Some(rr) = dep.msg(4) else { continue };
             let Some(&t) = rr
                 .uint(1)
@@ -464,13 +470,9 @@ fn merge_owners(
             };
             let Some(r) = rr.msg(2) else { continue };
             let v = |n| r.uint(n).map(|x| x as u32);
-            // As many to a table as the other merge sources read.
             let merges = out.entry(t).or_default();
-            if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (v(1), v(2), v(3), v(4))
-                && merges.len() < 1 << 16
-            {
-                budget.alloc(16)?;
-                merges.push((r1, c1, r2, c2));
+            if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (v(1), v(2), v(3), v(4)) {
+                budget.push(merges, (r1, c1, r2, c2), "merged cells")?;
             }
         }
     }

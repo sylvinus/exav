@@ -11,6 +11,8 @@
 use super::extract_each;
 use exav_unpack::{Budget, Entry, Format, Limits};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const U64S: [u64; 7] = [
     u64::MAX,
@@ -27,7 +29,7 @@ const U32S: [u32; 3] = [u32::MAX, 1 << 31, i32::MAX as u32];
 const POSITION_OFFSETS: [usize; 4] = [0, 4, 8, 16];
 
 /// What makes a changed input pass its own checks again.
-type Fixup = dyn Fn(&mut [u8]);
+type Fixup = dyn Fn(&mut [u8]) + Sync;
 
 /// How long a walk of one of these small inputs may take. A real one is
 /// milliseconds; one that wraps a position and loops is not stopped by the
@@ -36,19 +38,22 @@ const HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How the walk of `blob` went wrong: a panic inside the decoder, or no end
 /// within [`HANG_AFTER`]. `None` when it ended, however it ended.
-fn broke(fmt: Format, blob: &[u8]) -> Option<&'static str> {
-    let blob = blob.to_vec();
+/// The bytes are let go before it returns, unless the walk did not end.
+fn broke(fmt: Format, blob: &Arc<Vec<u8>>) -> Option<&'static str> {
+    let blob = Arc::clone(blob);
     bounded(HANG_AFTER, move || {
         let mut limits = Limits::default();
         limits.max_buffer_bytes = 8 * 1024 * 1024;
         limits.max_extracted_bytes = 16 * 1024 * 1024;
         let mut budget = Budget::new(limits);
-        matches!(
+        let panicked = matches!(
             extract_each(fmt, &blob, &mut budget, &mut |_: Entry, _: &mut Budget| {
                 None::<()>
             }),
             Err(e) if e.reason.contains("panicked")
-        )
+        );
+        drop(blob);
+        panicked
     })
 }
 
@@ -127,29 +132,18 @@ pub fn sweep_fixing(
     fix: Option<&Fixup>,
 ) -> Vec<String> {
     assert_eq!(
-        broke(fmt, blob),
+        broke(fmt, &Arc::new(blob.to_vec())),
         None,
         "the unmodified input already breaks"
     );
-    let mut work = blob.to_vec();
-    let mut bad = Vec::new();
-    let mut try_set = |work: &mut Vec<u8>, at: usize, bytes: &[u8], what: String| {
-        if let Some(fix) = fix {
-            // The fix touches bytes beyond the field: it works on a copy.
-            let mut trial = work.clone();
-            trial[at..at + bytes.len()].copy_from_slice(bytes);
-            fix(&mut trial);
-            if let Some(how) = broke(fmt, &trial) {
-                bad.push(format!("{what} ({how})"));
-            }
-            return;
+    let mut changes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // A value whose bytes read the same both ways, or are there already, is one
+    // run less.
+    let mut set = |at: usize, bytes: &[u8], what: String| {
+        if blob[at..at + bytes.len()] != *bytes && seen.insert((at, bytes.to_vec())) {
+            changes.push((at, bytes.to_vec(), what));
         }
-        let saved = work[at..at + bytes.len()].to_vec();
-        work[at..at + bytes.len()].copy_from_slice(bytes);
-        if let Some(how) = broke(fmt, work) {
-            bad.push(format!("{what} ({how})"));
-        }
-        work[at..at + bytes.len()].copy_from_slice(&saved);
     };
     for r in regions {
         let end = r.end.min(blob.len());
@@ -157,13 +151,13 @@ pub fn sweep_fixing(
             if at + 4 <= end {
                 for v in U32S {
                     for bytes in [v.to_le_bytes(), v.to_be_bytes()] {
-                        try_set(&mut work, at, &bytes, format!("{at:#x} u32 {v:#x}"));
+                        set(at, &bytes, format!("{at:#x} u32 {v:#x}"));
                     }
                 }
                 for d in POSITION_OFFSETS {
                     let v = 0u32.wrapping_sub((at + d) as u32);
                     for bytes in [v.to_le_bytes(), v.to_be_bytes()] {
-                        try_set(&mut work, at, &bytes, format!("{at:#x} u32 -{:#x}", at + d));
+                        set(at, &bytes, format!("{at:#x} u32 -{:#x}", at + d));
                     }
                 }
             }
@@ -172,24 +166,63 @@ pub fn sweep_fixing(
             if at + 8 <= end {
                 for v in U64S {
                     for bytes in [v.to_le_bytes(), v.to_be_bytes()] {
-                        try_set(&mut work, at, &bytes, format!("{at:#x} u64 {v:#x}"));
+                        set(at, &bytes, format!("{at:#x} u64 {v:#x}"));
                     }
                 }
                 for d in POSITION_OFFSETS {
                     let v = 0u64.wrapping_sub((at + d) as u64);
                     for bytes in [v.to_le_bytes(), v.to_be_bytes()] {
-                        try_set(&mut work, at, &bytes, format!("{at:#x} u64 -{:#x}", at + d));
+                        set(at, &bytes, format!("{at:#x} u64 -{:#x}", at + d));
                     }
                 }
             }
         }
         for at in r.start..end.min(r.start + 1024) {
             for v in [0x80u8, 0xFF] {
-                try_set(&mut work, at, &[v], format!("{at:#x} u8 {v:#x}"));
+                set(at, &[v], format!("{at:#x} u8 {v:#x}"));
             }
         }
     }
-    bad
+
+    // The changes are shared between threads: a sweep is thousands of walks.
+    let next = AtomicUsize::new(0);
+    let bad = Mutex::new(Vec::new());
+    let work = || {
+        // Changed in place and put back: some of these are images of megabytes.
+        let mut trial = Arc::new(blob.to_vec());
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some((at, bytes, what)) = changes.get(i) else {
+                break;
+            };
+            let field = *at..at + bytes.len();
+            let to = Arc::make_mut(&mut trial);
+            to[field.clone()].copy_from_slice(bytes);
+            if let Some(fix) = fix {
+                fix(to);
+            }
+            if let Some(how) = broke(fmt, &trial) {
+                bad.lock().unwrap().push((i, format!("{what} ({how})")));
+            }
+            let to = Arc::make_mut(&mut trial);
+            if fix.is_some() {
+                to.copy_from_slice(blob);
+            } else {
+                to[field.clone()].copy_from_slice(&blob[field]);
+            }
+        }
+    };
+    #[cfg(target_family = "wasm")]
+    work();
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            s.spawn(work);
+        }
+    });
+    let mut bad = bad.into_inner().unwrap();
+    bad.sort();
+    bad.into_iter().map(|(_, what)| what).collect()
 }
 
 /// The first `len` bytes of up to `cap` evenly spread 512-byte sectors that are

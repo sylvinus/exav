@@ -66,11 +66,27 @@ reader, whose `read` is synchronous because the readers beneath it are.
 
 A decoder trap costs the archive, not the page. wasm32 is a `panic = "abort"`
 target, so the `catch_unwind` that contains a decoder panic elsewhere in exav
-catches nothing here: a panic traps the module instance for good. The instance
-is discarded instead. In the Worker, pending requests are rejected with the
-reason and the Worker is replaced; an archive opened on the old one reports
-that it was replaced rather than waiting forever. In-process, the instance is
-rebuilt on the next call.
+catches nothing here: a panic traps the module. In the Worker, pending requests
+are rejected with the reason and the Worker is replaced, its memory freed; an
+archive opened on the old one reports that it was replaced rather than waiting
+forever.
+
+In-process, the call that trapped throws and the module in the page is not
+called again. From then on:
+
+- `Archive.open` and `unpack` of a `Uint8Array` or `ArrayBuffer` go to a
+  Worker, which is sent a copy: your buffer stays as it was.
+- Archives opened in the page before the crash reject and must be reopened.
+  `close()` works as before.
+- A sync reader is refused: its `read` cannot be sent to a Worker.
+- The synchronous functions (`detectFormat`, `zipTail`, `isVolumePart`,
+  `volumeSet`, `joinVolumes`, `joinSet`) throw.
+- Where no Worker can be made or started (a Content-Security-Policy that
+  forbids it, or Node), these calls fail with that reason.
+
+The memory of the trapped module stays taken until the page is reloaded: the
+generated bindings keep their one instance. To have a crash cost a Worker from
+the start, pass a `Blob` of the bytes.
 
 ## In Node
 
@@ -118,9 +134,9 @@ await archive.close();
 |---|---|
 | `Archive.open(source, limits?, options?)` | Open a `File`/`Blob` (in the Worker), or a `Uint8Array`/`ArrayBuffer`/sync reader (in-process). |
 | `archive.format()` | The detected format's name, known since `open`. |
-| `archive.list(passwords?)` | Every member's metadata, decoding nothing it can avoid: where the archive carries an index (a ZIP's central directory, a tar's headers) nothing is decompressed. `uncompressedSize` is what the archive declares, or -1 where it declares none (a gzip or xz stream). A solid 7z block, or a format read whole (RAR), is decoded to be listed. Where a limit stops the listing, the last entry says so. |
+| `archive.list(passwords?)` | Every member's metadata, decoding nothing it can avoid: where the archive carries an index (a ZIP's central directory, a tar's headers) nothing is decompressed. `uncompressedSize` is what the archive declares, or -1 where it declares none (a gzip or xz stream). A solid 7z block, or a format read whole (ARJ, PDF), is decoded to be listed. Where a limit stops the listing, the last entry says so. |
 | `archive.extract(index, passwords?)` | One member, as an `Entry`. The archive is walked up to it, skipping the members before it undecoded where the format allows. |
-| `archive.extractAll(passwords?)` | Every member, under one budget for the whole archive. Where a limit stops the walk, the last entry says so. For a solid 7z or a format read whole (RAR) this is one pass, where `extract(i)` over every `i` is many. |
+| `archive.extractAll(passwords?)` | Every member, under one budget for the whole archive. Where a limit stops the walk, the last entry says so. For a solid 7z or RAR, or a format read whole, this is one pass, where `extract(i)` over every `i` is many. |
 | `archive.close()` | Release the archive and its reader. Safe to call twice. |
 | `unpack(bytes, passwords?, limits?)` | `open` + `extractAll` in one call, for bytes in memory. |
 | `detectFormat(bytes)` | The format these magic bytes name, or `undefined`. Like the next two, synchronous: call `await init()` once before using it. |
@@ -141,7 +157,10 @@ verbatim; sanitize paths before writing them anywhere.
 ## Limits
 
 `Archive.open` and `unpack` take an optional limits object. Every key is
-optional; what you leave out keeps the browser default.
+optional; what you leave out (or set to `undefined` or `null`) keeps the browser
+default, and `Infinity` lifts a limit other than `maxRecursion`. A negative
+number, a fraction, `NaN`, a value of another type or an unknown key makes the
+call fail with an error that names it.
 
 ```js
 const archive = await Archive.open(file, {
@@ -158,8 +177,8 @@ const archive = await Archive.open(file, {
 Two of the defaults are lower than the Rust library's on purpose:
 `maxExtractedBytes` is 128 MiB against 1 GiB, and `maxBufferBytes` 32 MiB
 against 256 MiB. wasm32 caps the address space at 4 GiB and a tab often gets
-far less; running out is not an error you can catch: the module aborts and
-your `await` never resolves. `maxMembers` (100000) and `maxRecursion` (16)
+far less; running out aborts the module: the call throws and nothing of the
+archive is returned. `maxMembers` (100000) and `maxRecursion` (16)
 keep the library's values, since they bound counts and shapes rather than
 bytes. Raise them if the page can afford it: a desktop app in a Web Worker is
 not a phone browser. There is no compression-ratio limit to set: the library

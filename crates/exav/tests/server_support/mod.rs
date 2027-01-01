@@ -33,6 +33,25 @@ pub fn port_of(rest: &str) -> u16 {
         .unwrap_or_else(|| panic!("no port in the announced address {rest:?}"))
 }
 
+/// The pool workers among the children of `pid`: the other processes of a
+/// daemon do not raise their `oom_score_adj`.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn workers_of(pid: u32) -> Vec<libc::pid_t> {
+    let of = |name: &str, child: &std::path::Path| std::fs::read_to_string(child.join(name)).ok();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| {
+            let child = e.ok()?.path();
+            // `pid (comm) state ppid ...`; comm may hold spaces, so split after it.
+            let stat = of("stat", &child)?;
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            (parent == pid.to_string() && of("oom_score_adj", &child)?.trim() == "1000")
+                .then(|| child.file_name()?.to_str()?.parse().ok())?
+        })
+        .collect()
+}
+
 /// How a server stands, for the message of a wait that gives up: running or
 /// how it ended, then everything it wrote on stderr.
 pub fn standing(status: io::Result<Option<ExitStatus>>, stderr: &str) -> String {

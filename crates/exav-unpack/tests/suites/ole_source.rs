@@ -162,6 +162,46 @@ fn a_compound_file_past_the_buffer_limit_is_read_a_stream_at_a_time() {
     assert_eq!(a, b);
 }
 
+/// `rtf` as a compressed RTF stream of literals (MS-OXRTFCP 2.2).
+pub(crate) fn compressed_rtf(rtf: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let (runs, rest) = rtf.as_chunks::<8>();
+    for run in runs {
+        body.push(0);
+        body.extend_from_slice(run);
+    }
+    // The last literals, then a reference to the write position.
+    let end = ((207 + rtf.len()) % 4096) as u16;
+    body.push(1 << rest.len());
+    body.extend_from_slice(rest);
+    body.extend_from_slice(&(end << 4).to_be_bytes());
+    let mut out = (body.len() as u32 + 12).to_le_bytes().to_vec();
+    out.extend_from_slice(&(rtf.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"LZFu\0\0\0\0");
+    out.extend_from_slice(&body);
+    out
+}
+
+/// The compressed RTF body of a message is read, in memory and from a source.
+#[test]
+fn the_compressed_rtf_body_of_a_message_is_read() {
+    let rtf = [b"{\\rtf1 ".as_slice(), EICAR, b"}"].concat();
+    let blob = compound(&[
+        ("/__substg1.0_10090102", compressed_rtf(&rtf)),
+        ("/big", pattern(300_000, 7)),
+    ]);
+    let (got, end) = walk(&blob, CAP);
+    end.unwrap();
+    assert_eq!(find(&got, "rtf-body.rtf").1, rtf);
+    let mut budget = Budget::new(Limits::default());
+    let whole = exav_unpack::extract(Format::Ole, &blob, &mut budget).unwrap();
+    assert!(
+        whole
+            .iter()
+            .any(|e| e.name == "rtf-body.rtf" && e.data == rtf)
+    );
+}
+
 /// Cut anywhere, the file gives over a source what it gives in memory: the
 /// streams as far as they are in it, no more and no error the other does not
 /// have.

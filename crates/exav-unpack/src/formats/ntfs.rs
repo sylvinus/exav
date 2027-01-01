@@ -50,6 +50,7 @@
 // plain one fails the build, so the next edit cannot add the unchecked kind.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::SeekFrom;
 
@@ -77,6 +78,7 @@ const FLAG_DIRECTORY: u16 = 0x0002;
 /// Attribute header flags.
 const ATTR_COMPRESSED: u16 = 0x0001;
 const ATTR_ENCRYPTED: u16 = 0x4000;
+const ATTR_SPARSE: u16 = 0x8000;
 
 /// `$FILE_NAME` namespaces. The DOS 8.3 alias duplicates a name we already have.
 const NAMESPACE_DOS: u8 = 2;
@@ -92,6 +94,8 @@ const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// applies to metadata. Emitting them would spend the budget on megabytes of
 /// `$LogFile` and `$UpCase` instead.
 const FIRST_USER_RECORD: usize = 16;
+/// The root directory's record.
+const ROOT_RECORD: usize = 5;
 
 /// The most runs read from one run list.
 const MAX_RUNS: usize = 65_536;
@@ -361,6 +365,12 @@ struct Mft {
     size: u64,
     /// Bytes the table is declared to have, no more than the volume has.
     declared: u64,
+    /// Where the runs stop short of `declared`: not only because the volume
+    /// ends there, so records that are in it are not reached.
+    gap: bool,
+    /// The bytes of records read and of attribute lists gone over, not charged
+    /// yet.
+    read: Cell<u64>,
 }
 
 impl Mft {
@@ -371,7 +381,8 @@ impl Mft {
         let limit = real_size.min(volume);
         let cl = geo.cluster as u64;
         let mut size = 0u64;
-        for r in &runs {
+        let mut gap = true;
+        for (i, r) in runs.iter().enumerate() {
             if size >= limit {
                 break;
             }
@@ -383,10 +394,16 @@ impl Mft {
                 None => size = size.saturating_add(take),
                 Some(lcn) if lcn >= 0 => {
                     let start = (lcn as u64).saturating_mul(cl);
-                    if start.checked_add(take).is_none_or(|e| e > volume) {
+                    let there = volume.saturating_sub(start).min(take);
+                    size = size.saturating_add(there);
+                    if there < take {
+                        gap = runs.iter().skip(i.saturating_add(1)).any(|r| {
+                            r.lcn
+                                .and_then(|l| u64::try_from(l).ok())
+                                .is_some_and(|l| l.saturating_mul(cl) < volume)
+                        });
                         break;
                     }
-                    size = size.saturating_add(take);
                 }
                 Some(_) => break,
             }
@@ -395,7 +412,14 @@ impl Mft {
             runs,
             size,
             declared: limit,
+            gap,
+            read: Cell::new(0),
         })
+    }
+
+    /// Count `n` bytes gone over to follow an attribute list.
+    fn count(&self, n: usize) {
+        self.read.set(self.read.get().saturating_add(n as u64));
     }
 
     /// The table `rec0`, record 0, describes: the runs of its first extent.
@@ -429,6 +453,7 @@ impl Mft {
         if at.checked_add(size)? > self.size {
             return None;
         }
+        self.count(geo.record_size);
         let mut out = Vec::with_capacity(geo.record_size);
         read_runs_at(v, &self.runs, geo.cluster, at, geo.record_size, &mut out).then_some(out)
     }
@@ -444,11 +469,13 @@ impl Mft {
 /// reporting.
 fn data_extents(
     list: &[u8],
+    name: &[u8],
     v: &mut Vol,
     mft: &Mft,
     geo: &Geometry,
     sector: usize,
 ) -> Result<Option<(Vec<Run>, usize)>, TooManyExtents> {
+    mft.count(list.len());
     let mut refs: Vec<(u64, u64)> = Vec::new(); // (starting VCN, MFT record)
     let mut i = 0usize;
     while i.saturating_add(26) <= list.len() {
@@ -457,9 +484,8 @@ fn data_extents(
         if entry_len < 26 {
             break;
         }
-        let name_len = list.get(i.saturating_add(6)).copied().unwrap_or(0);
-        // Only the unnamed `$DATA`; a named one is an alternate stream.
-        if atype == ATTR_DATA && name_len == 0 {
+        // The `$DATA` of this name alone: each stream has extents of its own.
+        if atype == ATTR_DATA && entry_name(list, i) == name {
             // More references than any file has: a list made to cost, which is
             // not followed (the caller reports the file as not fully read).
             if refs.len() >= MAX_LIST_REFS {
@@ -482,6 +508,7 @@ fn data_extents(
 
     // The extents each record holds, found once however many entries name
     // the record: reading it for each entry costs the record's size each.
+    // Read for each stream of a file, which is as often as it has names.
     type Extents = HashMap<u64, (usize, Vec<Run>)>;
     let mut records: HashMap<u64, Option<Extents>> = HashMap::new();
     let mut runs: Vec<Run> = Vec::new();
@@ -492,7 +519,7 @@ fn data_extents(
             if r.get(0..4) != Some(RECORD_MAGIC.as_slice()) || !apply_fixups(&mut r, sector) {
                 return None;
             }
-            Some(extents_of(&r))
+            Some(extents_of(&r, name))
         });
         let Some((size, extent)) = held.as_ref().and_then(|h| h.get(&vcn)) else {
             continue;
@@ -524,10 +551,10 @@ const MAX_LIST_REFS: usize = 1 << 16;
 /// bytes a run).
 struct TooManyExtents;
 
-/// The unnamed non-resident `$DATA` attributes of an MFT record by the VCN each
+/// The non-resident `$DATA` attributes `name` of an MFT record by the VCN each
 /// starts at: its recorded size (the true one at VCN 0) and its runs. The first
 /// attribute of a VCN is the one.
-fn extents_of(r: &[u8]) -> HashMap<u64, (usize, Vec<Run>)> {
+fn extents_of(r: &[u8], name: &[u8]) -> HashMap<u64, (usize, Vec<Run>)> {
     let mut found = HashMap::new();
     let mut off = le_u16(r, 20) as usize;
     while off.saturating_add(8) <= r.len() {
@@ -540,10 +567,7 @@ fn extents_of(r: &[u8]) -> HashMap<u64, (usize, Vec<Run>)> {
             break;
         }
         let non_resident = r.get(off.saturating_add(8)).copied().unwrap_or(0) != 0;
-        if atype == ATTR_DATA
-            && r.get(off.saturating_add(9)).copied().unwrap_or(0) == 0
-            && non_resident
-        {
+        if atype == ATTR_DATA && attribute_name(r, off) == name && non_resident {
             let vcn = le_u64(r, off.saturating_add(16));
             found.entry(vcn).or_insert_with(|| {
                 let size = crate::bytes::to_usize(le_u64(r, off.saturating_add(0x30)));
@@ -634,16 +658,136 @@ fn parse_record(
     if le_u64(rec, 32) & RECORD_NUMBER_MASK != 0 {
         return None;
     }
-    // The name is in this record, or, for a file fragmented hard enough to
-    // have an attribute list, in an extension record the list names.
     // The attribute list is read once, for the name and for the data.
-    let mut list: Option<Option<Vec<u8>>> = None;
-    let name = record_name(rec).or_else(|| {
-        let l = list
-            .get_or_insert_with(|| find_attribute_list(rec, v, geo))
-            .as_deref()?;
-        name_from_extensions(l, v, mft, geo, sector)
-    });
+    let list = find_attribute_list(rec, v, geo);
+    let list = list.as_deref();
+    mft.count(list.map_or(0, <[u8]>::len));
+    let mut f = match data_of(rec, list, b"", v, mft, geo, sector, cap, deleted) {
+        Some(f) => f,
+        // The data may be in an extension record alone.
+        None => {
+            let (ext, l) = (extension_with(list?, b"", v, mft, geo, sector)?, list);
+            data_of(&ext, l, b"", v, mft, geo, sector, cap, deleted)?
+        }
+    };
+    // A file with content and no name anywhere is still a file: the caller
+    // names it by its record.
+    f.name = file_name(rec, list, v, mft, geo, sector).unwrap_or_default();
+    Some(f)
+}
+
+/// The name of the file of `rec`: its own, or, for a file fragmented hard
+/// enough to have an attribute list, one an extension record the list names has.
+fn file_name(
+    rec: &[u8],
+    list: Option<&[u8]>,
+    v: &mut Vol,
+    mft: &Mft,
+    geo: &Geometry,
+    sector: usize,
+) -> Option<String> {
+    record_name(rec).or_else(|| name_from_extensions(list?, v, mft, geo, sector))
+}
+
+/// The name of the attribute at `off`, as its UTF-16LE bytes; empty for an
+/// unnamed one.
+fn attribute_name(rec: &[u8], off: usize) -> &[u8] {
+    let units = usize::from(rec.get(off.saturating_add(9)).copied().unwrap_or(0));
+    let at = off.saturating_add(le_u16(rec, off.saturating_add(10)) as usize);
+    crate::bytes::at(rec, at, units.saturating_mul(2)).unwrap_or(&[])
+}
+
+/// The name of the `$ATTRIBUTE_LIST` entry at `i`.
+fn entry_name(list: &[u8], i: usize) -> &[u8] {
+    let units = usize::from(list.get(i.saturating_add(6)).copied().unwrap_or(0));
+    let at = i.saturating_add(usize::from(
+        list.get(i.saturating_add(7)).copied().unwrap_or(0),
+    ));
+    crate::bytes::at(list, at, units.saturating_mul(2)).unwrap_or(&[])
+}
+
+/// The names of the alternate data streams of a file or a directory: those of
+/// the record's own attributes and those its attribute list names, each once.
+fn stream_names(rec: &[u8], list: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |name: &[u8]| {
+        if !name.is_empty() && seen.insert(name.to_vec()) {
+            names.push(name.to_vec());
+        }
+    };
+    let mut off = le_u16(rec, 20) as usize;
+    while off.saturating_add(8) <= rec.len() {
+        let atype = le_u32(rec, off);
+        let alen = le_u32(rec, off.saturating_add(4)) as usize;
+        if atype == ATTR_END || alen < 16 || alen > rec.len().saturating_sub(off) {
+            break;
+        }
+        if atype == ATTR_DATA {
+            add(attribute_name(rec, off));
+        }
+        off = off.saturating_add(alen);
+    }
+    if let Some(list) = list {
+        let mut i = 0usize;
+        while i.saturating_add(26) <= list.len() {
+            let entry_len = le_u16(list, i.saturating_add(4)) as usize;
+            if entry_len < 26 {
+                break;
+            }
+            if le_u32(list, i) == ATTR_DATA {
+                add(entry_name(list, i));
+            }
+            i = i.saturating_add(entry_len);
+        }
+    }
+    names
+}
+
+/// The extension record that holds the start of the `$DATA` attribute `name`.
+fn extension_with(
+    list: &[u8],
+    name: &[u8],
+    v: &mut Vol,
+    mft: &Mft,
+    geo: &Geometry,
+    sector: usize,
+) -> Option<Vec<u8>> {
+    mft.count(list.len());
+    let mut i = 0usize;
+    while i.saturating_add(26) <= list.len() {
+        let entry_len = le_u16(list, i.saturating_add(4)) as usize;
+        if entry_len < 26 {
+            break;
+        }
+        if le_u32(list, i) == ATTR_DATA
+            && le_u64(list, i.saturating_add(8)) == 0
+            && entry_name(list, i) == name
+        {
+            let number = le_u64(list, i.saturating_add(16)) & RECORD_NUMBER_MASK;
+            let mut r = mft.record(v, geo, number)?;
+            let ok = r.get(0..4) == Some(RECORD_MAGIC.as_slice()) && apply_fixups(&mut r, sector);
+            return ok.then_some(r);
+        }
+        i = i.saturating_add(entry_len);
+    }
+    None
+}
+
+/// The content of the `$DATA` attribute `want` that the record `rec` has, its
+/// further extents taken from the records `list` names. The file has no name.
+#[allow(clippy::too_many_arguments)]
+fn data_of(
+    rec: &[u8],
+    list: Option<&[u8]>,
+    want: &[u8],
+    v: &mut Vol,
+    mft: &Mft,
+    geo: &Geometry,
+    sector: usize,
+    cap: usize,
+    deleted: bool,
+) -> Option<File> {
     let mut file: Option<File> = None;
     let mut several = false;
     let mut off = le_u16(rec, 20) as usize;
@@ -659,14 +803,14 @@ fn parse_record(
         }
         let non_resident = rec.get(off.saturating_add(8)).copied().unwrap_or(0) != 0;
         let attr_flags = le_u16(rec, off.saturating_add(12));
-        let name_len = rec.get(off.saturating_add(9)).copied().unwrap_or(0) as usize;
+        let wanted = atype == ATTR_DATA && attribute_name(rec, off) == want;
 
-        // Only the unnamed `$DATA` attribute is the file's own content; a named
-        // one is an alternate data stream. Windows reads the first of them, so
-        // a second is not the file: it is said to be left out.
-        if atype == ATTR_DATA && name_len == 0 && file.is_some() {
+        // The unnamed `$DATA` attribute is the file's own content; a named one
+        // is an alternate data stream. Windows reads the first of a name, so a
+        // second is not the file: it is said to be left out.
+        if wanted && file.is_some() {
             several = true;
-        } else if atype == ATTR_DATA && name_len == 0 {
+        } else if wanted {
             if attr_flags & ATTR_ENCRYPTED != 0 {
                 file = Some(File {
                     name: String::new(),
@@ -678,11 +822,15 @@ fn parse_record(
             } else if !non_resident {
                 let vlen = le_u32(rec, off.saturating_add(16)) as usize;
                 let voff = off.saturating_add(le_u16(rec, off.saturating_add(20)) as usize);
-                let bytes = crate::bytes::at(rec, voff, vlen).unwrap_or(&[]).to_vec();
+                let whole = crate::bytes::at(rec, voff, vlen);
+                let bytes = whole.or_else(|| rec.get(voff..)).unwrap_or(&[]).to_vec();
                 file = Some(File {
                     name: String::new(),
                     data: Some(bytes),
-                    unreadable: None,
+                    unreadable: whole.is_none().then_some(
+                        "NTFS file whose data runs past the end of its record; the part in \
+                         the record was scanned",
+                    ),
                     deleted,
                     stream: None,
                 });
@@ -691,10 +839,7 @@ fn parse_record(
                 // split across several, listed in `$ATTRIBUTE_LIST`. Gather them
                 // all; falling back to this record alone would return the first
                 // extent and call it the whole file.
-                let spread = list
-                    .get_or_insert_with(|| find_attribute_list(rec, v, geo))
-                    .as_deref()
-                    .map_or(Ok(None), |l| data_extents(l, v, mft, geo, sector));
+                let spread = list.map_or(Ok(None), |l| data_extents(l, want, v, mft, geo, sector));
                 let refused = spread.is_err();
                 let spread = spread.ok().flatten();
                 if refused || (le_u64(rec, off.saturating_add(16)) != 0 && spread.is_none()) {
@@ -726,7 +871,7 @@ fn parse_record(
                         stream: None,
                     });
                 } else {
-                    let (runs, real_size) = match spread {
+                    let (mut runs, mut real_size) = match spread {
                         Some(found) => found,
                         None => {
                             let real_size =
@@ -741,6 +886,17 @@ fn parse_record(
                             )
                         }
                     };
+                    // A sparse stream such as the change journal starts with a
+                    // hole as long as all it has ever held: nothing is in it.
+                    if !want.is_empty()
+                        && attr_flags & (ATTR_SPARSE | ATTR_COMPRESSED) == ATTR_SPARSE
+                    {
+                        let hole = runs.iter().take_while(|r| r.lcn.is_none()).count();
+                        let bytes = runs.drain(..hole).fold(0u64, |n, r| {
+                            n.saturating_add(r.clusters.saturating_mul(geo.cluster as u64))
+                        });
+                        real_size = real_size.saturating_sub(crate::bytes::to_usize(bytes));
+                    }
                     if attr_flags & ATTR_COMPRESSED != 0 {
                         // Stored compressed: read a compression unit at a time,
                         // held when the file fits and read as it goes when not.
@@ -821,10 +977,7 @@ fn parse_record(
         off = off.saturating_add(alen);
     }
 
-    // A file with content and no name anywhere is still a file: the caller
-    // names it by its record.
     let mut f = file?;
-    f.name = name.unwrap_or_default();
     if several && f.unreadable.is_none() {
         f.unreadable = Some(
             "NTFS record with several unnamed data attributes: the first, which Windows \
@@ -890,6 +1043,7 @@ fn name_from_extensions(
     geo: &Geometry,
     sector: usize,
 ) -> Option<String> {
+    mft.count(list.len());
     let mut name: Option<String> = None;
     let mut i = 0usize;
     // A record is read once however many entries name it (each read costs the
@@ -1190,14 +1344,14 @@ pub(crate) fn walk_volume(
     let listed = find_attribute_list(&rec0, &mut v, &geo);
     let mft = match listed
         .as_deref()
-        .map(|l| data_extents(l, &mut v, &mft, &geo, sector))
+        .map(|l| data_extents(l, b"", &mut v, &mft, &geo, sector))
     {
         Some(Ok(Some((runs, real_size)))) => {
             Mft::over(runs, real_size as u64, len, &geo).unwrap_or(mft)
         }
         _ => mft,
     };
-    if listed.is_some() && mft.size < mft.declared {
+    if (listed.is_some() || mft.gap) && mft.size < mft.declared {
         budget.count_entry()?;
         if let Some(r) = held(
             visit,
@@ -1220,9 +1374,18 @@ pub(crate) fn walk_volume(
     // record yields are not counted again: the limit is on the records read,
     // so a table that declares more than `max_members` ends the walk with the
     // limit, as one entry too many does in any container.
-    for i in FIRST_USER_RECORD..records {
-        budget.count_entry()?;
+    // Of the reserved records, the root directory's alone can carry streams a
+    // user put there.
+    let root_record = (ROOT_RECORD < records).then_some(ROOT_RECORD);
+    for i in root_record.into_iter().chain(FIRST_USER_RECORD..records) {
+        let root = i == ROOT_RECORD;
+        if !root {
+            budget.count_entry()?;
+        }
         let Some(mut rec) = mft.record(&mut v, &geo, i as u64) else {
+            if root {
+                continue;
+            }
             break;
         };
         if rec.get(0..4) != Some(RECORD_MAGIC.as_slice()) {
@@ -1251,64 +1414,161 @@ pub(crate) fn walk_volume(
         // `None` here means "not a user file with content" (a directory, or the
         // volume's own metadata), not a parse failure. Reporting it would flag
         // every healthy volume, which the reserved records 16..63 make loud.
-        let Some(f) = parse_record(&rec, &mut v, &mft, &geo, sector, cap) else {
-            continue;
+        let file = match root {
+            true => None,
+            false => parse_record(&rec, &mut v, &mft, &geo, sector, cap),
         };
-        // A deleted record's runs may since have been reused by another file, so
-        // its bytes are marked rather than presented as that file's content.
-        let base = if f.name.is_empty() {
-            format!("<mft-record-{i}>")
-        } else {
-            f.name
-        };
-        let name = if f.deleted {
-            format!("<deleted>/{base}")
-        } else {
-            base
-        };
-        // A file can be both partly readable and short: the report says what is
-        // missing, and the bytes that exist are still scanned. Emitting only one
-        // of the two would either hide the gap or throw away content.
-        if let Some(why) = f.unreadable
+        budget.charge_scan(mft.read.take())?;
+        if let Some(f) = file
+            && let Some(r) = give(f, i, &mut v, &geo, cap, budget, visit)
+        {
+            return Ok(Some(r));
+        }
+        if let Some(r) = alternate_streams(&rec, i, &mut v, &mft, &geo, sector, budget, visit)? {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
+
+/// Hand over the alternate data streams of a file or a directory, each a member
+/// `file:stream`, read one at a time.
+#[allow(clippy::too_many_arguments)]
+fn alternate_streams(
+    rec: &[u8],
+    number: usize,
+    v: &mut Vol,
+    mft: &Mft,
+    geo: &Geometry,
+    sector: usize,
+    budget: &mut Budget,
+    visit: Emit,
+) -> crate::Extracted {
+    if le_u64(rec, 32) & RECORD_NUMBER_MASK != 0 {
+        return Ok(None);
+    }
+    let list = find_attribute_list(rec, v, geo);
+    let list = list.as_deref();
+    mft.count(list.map_or(0, <[u8]>::len));
+    budget.charge_scan(mft.read.take())?;
+    let names = stream_names(rec, list);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let deleted = le_u16(rec, 22) & FLAG_IN_USE == 0;
+    let file = file_name(rec, list, v, mft, geo, sector)
+        .unwrap_or_else(|| format!("<mft-record-{number}>"));
+    budget.charge_scan(mft.read.take())?;
+    for want in names {
+        budget.count_entry()?;
+        let cap = crate::bytes::to_usize(budget.reserve()?);
+        let found = data_of(rec, list, &want, v, mft, geo, sector, cap, deleted).or_else(|| {
+            let ext = extension_with(list?, &want, v, mft, geo, sector)?;
+            data_of(&ext, list, &want, v, mft, geo, sector, cap, deleted)
+        });
+        budget.charge_scan(mft.read.take())?;
+        let units: Vec<u16> = want
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let stream = String::from_utf16_lossy(&units);
+        let wof = stream == "WofCompressedData";
+        let name = format!("{file}:{stream}");
+        let mut f = found.unwrap_or(File {
+            name: String::new(),
+            data: None,
+            unreadable: Some("NTFS alternate data stream that could not be located"),
+            deleted,
+            stream: None,
+        });
+        f.name = name.clone();
+        if let Some(r) = give(f, number, v, geo, cap, budget, visit) {
+            return Ok(Some(r));
+        }
+        // Where Windows keeps a file it compressed: the unnamed data is then a
+        // hole. The stream's bytes were handed over as they are.
+        if wof
             && let Some(r) = held(
                 visit,
-                Entry::unsupported(name.clone(), 0, why.contains("encrypted"), why),
+                Entry::unsupported(
+                    name,
+                    0,
+                    false,
+                    "file compressed by the Windows Overlay Filter (WofCompressedData): \
+                     not decompressed",
+                ),
                 budget,
             )
         {
             return Ok(Some(r));
         }
-        if let Some(d) = f.data
-            && !d.is_empty()
-        {
-            budget.commit(d.len() as u64);
-            if let Some(r) = held(visit, Entry::new(name, d), budget) {
-                return Ok(Some(r));
-            }
-        } else if let Some((runs, size, unit)) = f.stream {
-            let cluster = geo.cluster as u64;
-            let got = match unit {
-                // Held when it fits what a member may hold, as a file is.
-                Some(unit) => read_file(
-                    &mut v,
-                    Compressed::new(runs, cluster, unit, size),
-                    size,
-                    cap as u64,
-                ),
-                None => {
-                    let plan = Runs {
-                        runs: runs.into_iter(),
-                        cluster,
-                    };
-                    read_file(&mut v, Pieces::new(plan, size), size, 0)
-                }
-            };
-            if let Some(r) = hand(budget, &mut *visit, name, Attrs::default(), got) {
-                return Ok(Some(r));
-            }
-        }
     }
     Ok(None)
+}
+
+/// Hand over the file `f` of the record `number`: what could not be read of
+/// it, then its bytes.
+fn give(
+    f: File,
+    number: usize,
+    v: &mut Vol,
+    geo: &Geometry,
+    cap: usize,
+    budget: &mut Budget,
+    visit: Emit,
+) -> Option<crate::Stop> {
+    // A deleted record's runs may since have been reused by another file, so
+    // its bytes are marked rather than presented as that file's content.
+    let base = if f.name.is_empty() {
+        format!("<mft-record-{number}>")
+    } else {
+        f.name
+    };
+    let name = if f.deleted {
+        format!("<deleted>/{base}")
+    } else {
+        base
+    };
+    // A file can be both partly readable and short: the report says what is
+    // missing, and the bytes that exist are still scanned. Emitting only one
+    // of the two would either hide the gap or throw away content.
+    if let Some(why) = f.unreadable
+        && let Some(r) = held(
+            visit,
+            Entry::unsupported(name.clone(), 0, why.contains("encrypted"), why),
+            budget,
+        )
+    {
+        return Some(r);
+    }
+    if let Some(d) = f.data
+        && !d.is_empty()
+    {
+        budget.commit(d.len() as u64);
+        return held(visit, Entry::new(name, d), budget);
+    }
+    let (runs, size, unit) = f.stream?;
+    let cluster = geo.cluster as u64;
+    let got = match unit {
+        // Held when it fits what a member may hold, as a file is.
+        Some(unit) => read_file(
+            v,
+            Compressed::new(runs, cluster, unit, size),
+            size,
+            cap as u64,
+        ),
+        None => {
+            let plan = Runs {
+                runs: runs.into_iter(),
+                cluster,
+            };
+            read_file(v, Pieces::new(plan, size), size, 0)
+        }
+    };
+    hand(budget, &mut *visit, name, Attrs::default(), got)
 }
 
 // The tests lay out their inputs by index arithmetic on small constants.
@@ -1606,11 +1866,7 @@ mod tests {
             record_size: 1024,
             mft_lcn: 0,
         };
-        let mft = Mft {
-            runs: Vec::new(),
-            size: 0,
-            declared: 0,
-        };
+        let mft = no_mft();
         for cap in [10, usize::MAX] {
             let mut cursor = Cursor::new(disk.clone());
             let mut v = Vol {
@@ -1641,6 +1897,16 @@ mod tests {
         let rec = record(&runs, size, ATTR_COMPRESSED, 2);
         let f = parse_record(&rec, &mut v, &mft, &geo, 512, usize::MAX).expect("a file");
         assert!(f.stream.is_none() && f.unreadable.is_some_and(|r| r.contains("compression unit")));
+    }
+
+    fn no_mft() -> Mft {
+        Mft {
+            runs: Vec::new(),
+            size: 0,
+            declared: 0,
+            gap: false,
+            read: Cell::new(0),
+        }
     }
 
     /// A resident, unnamed attribute of type `kind` holding `value`.
@@ -1677,11 +1943,7 @@ mod tests {
                 record_size: 1024,
                 mft_lcn: 0,
             };
-            let mft = Mft {
-                runs: Vec::new(),
-                size: 0,
-                declared: 0,
-            };
+            let mft = no_mft();
             let mut cursor = Cursor::new(vec![0u8; 64]);
             let mut v = Vol {
                 len: 64,
@@ -1818,6 +2080,92 @@ mod tests {
         assert!(!got.iter().any(|g| g.0 == "<mft-record-30>"));
     }
 
+    /// A volume of 100 clusters whose `$MFT` is of `runs`, with the record of
+    /// a file in its last two.
+    fn mft_of(runs: &[Run]) -> Vec<u8> {
+        let mut disk = split_mft_volume();
+        let size = runs.iter().map(|r| r.clusters * 512).sum();
+        disk[1024..2048].copy_from_slice(&mft_record(&[extent(runs, 0, size)]));
+        disk[98 * 512..].copy_from_slice(&mft_record(&[resident(ATTR_DATA, b"at the end")]));
+        disk
+    }
+
+    /// A table cut by the end of the volume is walked as far as the volume
+    /// goes; one with a run outside the volume before others that are in it
+    /// says that its records were not all walked.
+    #[test]
+    fn a_master_file_table_with_a_run_outside_the_volume_is_said() {
+        let run = |lcn, clusters| Run {
+            lcn: Some(lcn),
+            clusters,
+        };
+        let not_mapped = |got: &[(String, Vec<u8>, Option<&'static str>)]| {
+            got.iter()
+                .any(|g| g.2.is_some_and(|r| r.contains("not fully mapped")))
+        };
+        let got = walked(mft_of(&[run(2, 40), run(90, 40)]));
+        assert!(!not_mapped(&got), "{got:?}");
+        assert!(got.iter().any(|g| g.1 == b"at the end"), "{got:?}");
+        let got = walked(mft_of(&[run(2, 20), run(200, 20), run(50, 20)]));
+        assert!(not_mapped(&got), "{got:?}");
+    }
+
+    /// Resident data said to be longer than its record is reported, with what
+    /// the record holds of it.
+    #[test]
+    fn resident_data_past_the_end_of_its_record_is_said() {
+        let mut data = resident(ATTR_DATA, b"payload");
+        data[16..20].copy_from_slice(&5000u32.to_le_bytes());
+        let mut disk = split_mft_volume();
+        let at = 50 * 512 + 10 * 1024;
+        disk[at..at + 1024].copy_from_slice(&mft_record(&[data]));
+        let got = walked(disk);
+        assert!(got.iter().any(|g| {
+            g.2.is_some_and(|r| r.contains("past the end of its record"))
+        }));
+        assert!(got.iter().any(|g| g.1.starts_with(b"payload")), "{got:?}");
+    }
+
+    /// The attribute list of a file is gone over for each of its streams, and
+    /// charged each time.
+    #[test]
+    fn the_attribute_list_of_a_file_is_charged_for_each_stream() {
+        let list = [[0xFFu8; 4], 100u32.to_le_bytes(), [0; 4], [0; 4]].concat();
+        let list = [list, vec![0; 484]].concat();
+        let charged = |streams: u8| {
+            let mut attrs = vec![resident(0x20, &list)];
+            for n in 0..streams {
+                // A cluster past the table, and a name of one unit.
+                let run = Run {
+                    lcn: Some(95),
+                    clusters: 1,
+                };
+                let mut a = extent(&[run], 0, 512);
+                a[9] = 1;
+                a[10] = a.len() as u8;
+                a.extend([b'a' + n, 0, 0, 0, 0, 0, 0, 0]);
+                a[4] = a.len() as u8;
+                attrs.push(a);
+            }
+            let mut disk = split_mft_volume();
+            let at = 50 * 512 + 10 * 1024;
+            disk[at..at + 1024].copy_from_slice(&mft_record(&attrs));
+            let len = disk.len() as u64;
+            let mut budget = crate::Budget::new(crate::Limits::default());
+            let before = budget.remaining_scan();
+            let mut names = 0;
+            let end = walk_volume(&mut Cursor::new(disk), len, &mut budget, &mut |_, _| {
+                names += 1;
+                None
+            });
+            end.unwrap();
+            assert_eq!(names, usize::from(streams));
+            before - budget.remaining_scan()
+        };
+        let one = charged(1);
+        assert!(charged(4) >= one + 3 * list.len() as u64, "{one}");
+    }
+
     /// A unit whose clusters do not decode, a file whose runs end before it
     /// does, and a compression unit that is not the one the runs were cut
     /// by, are each not whole: never a short file passed off as the file.
@@ -1908,5 +2256,83 @@ mod tests {
             );
             assert_eq!(held, went, "unit {unit}");
         }
+    }
+
+    /// A resident `$DATA` attribute of the stream `name`.
+    fn stream(name: &str, value: &[u8]) -> Vec<u8> {
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let at = (24 + units.len()).next_multiple_of(8);
+        let len = (at + value.len()).next_multiple_of(8);
+        let mut a = vec![0u8; len];
+        a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[9] = (units.len() / 2) as u8;
+        a[10..12].copy_from_slice(&24u16.to_le_bytes());
+        a[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        a[20..22].copy_from_slice(&(at as u16).to_le_bytes());
+        a[24..24 + units.len()].copy_from_slice(&units);
+        a[at..at + value.len()].copy_from_slice(value);
+        a
+    }
+
+    /// The streams of a file, of the root directory and one that lies in an
+    /// extension record alone are members, and a WOF one is said.
+    #[test]
+    fn alternate_data_streams_are_read() {
+        let mut disk = vec![0u8; 512 * 100];
+        disk[3..11].copy_from_slice(b"NTFS    ");
+        disk[11..13].copy_from_slice(&512u16.to_le_bytes());
+        disk[13] = 1;
+        disk[0x30..0x38].copy_from_slice(&2u64.to_le_bytes());
+        disk[0x40] = 0xF6;
+        disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let table = [Run {
+            lcn: Some(2),
+            clusters: 40,
+        }];
+        // An attribute list entry: record 18 holds the stream "far".
+        let mut entry = vec![0u8; 32];
+        entry[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        entry[4..6].copy_from_slice(&32u16.to_le_bytes());
+        entry[6] = 3;
+        entry[7] = 26;
+        entry[16..24].copy_from_slice(&18u64.to_le_bytes());
+        entry[26..32].copy_from_slice(b"f\0a\0r\0");
+        let mut extension = mft_record(&[stream("far", b"in the extension")]);
+        extension[32..40].copy_from_slice(&16u64.to_le_bytes());
+        let records = [
+            (0, mft_record(&[extent(&table, 0, 20 * 1024)])),
+            (5, mft_record(&[stream("root", b"on the root")])),
+            (
+                16,
+                mft_record(&[
+                    resident(0x20, &entry),
+                    resident(ATTR_DATA, b"main"),
+                    stream("hidden", b"beside it"),
+                ]),
+            ),
+            (17, mft_record(&[stream("WofCompressedData", b"packed")])),
+            (18, extension),
+        ];
+        for (n, rec) in records {
+            let at = 2 * 512 + n * 1024;
+            disk[at..at + rec.len()].copy_from_slice(&rec);
+        }
+        let got = walked(disk);
+        let read: Vec<_> = got
+            .iter()
+            .map(|(name, data, why)| (name.as_str(), &data[..], why.is_some()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("<mft-record-5>:root", &b"on the root"[..], false),
+                ("<mft-record-16>", b"main", false),
+                ("<mft-record-16>:hidden", b"beside it", false),
+                ("<mft-record-16>:far", b"in the extension", false),
+                ("<mft-record-17>:WofCompressedData", b"packed", false),
+                ("<mft-record-17>:WofCompressedData", b"", true),
+            ]
+        );
     }
 }

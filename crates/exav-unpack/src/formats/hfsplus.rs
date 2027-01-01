@@ -32,6 +32,7 @@
 // plain one fails the build, so the next edit cannot add the unchecked kind.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -434,6 +435,9 @@ struct Hfs {
     block: u64,
     extents: Tree,
     attributes: Option<Tree>,
+    /// The bytes read of the overflow tree for the files so far, for the walk
+    /// to charge: any number of files can have one id.
+    mapped: Cell<u64>,
 }
 
 /// The extents overflow key `rec` against (`id`, `fork`, `start`): file id
@@ -472,6 +476,8 @@ impl Hfs {
             let Ok(start) = u32::try_from(map.blocks) else {
                 break;
             };
+            let node = self.extents.node_size as u64;
+            self.mapped.set(self.mapped.get().saturating_add(node));
             let found = self
                 .extents
                 .find(v, &|rec| cmp_extent_key(rec, id, ty, start));
@@ -626,6 +632,7 @@ pub(crate) fn walk_volume(
         budget.count_entry()?;
         let cap = budget.reserve()?;
         let got = hfs.file(&mut v, f, cap);
+        budget.charge_scan(hfs.mapped.take())?;
         // A compressed file's resource fork is its content, not a fork to report.
         if f.resource.size > 0 && !f.compressed {
             let note = Entry::unsupported(path.clone(), 0, false, "HFS+ resource fork not read");
@@ -647,7 +654,8 @@ pub(crate) fn walk_volume(
             format!("file count > {limit}"),
         ));
     }
-    if !intact {
+    // A volume holds its root folder's record at least.
+    if !intact || (cat.files.is_empty() && cat.folders.is_empty()) {
         return Err(LimitHit::corrupt(
             "hfs+ walk: catalog damaged; the files before the damage were scanned".into(),
         ));
@@ -685,6 +693,7 @@ fn open(v: &mut Vol) -> Option<(Hfs, Tree)> {
         block,
         extents: Tree::open(v, map)?,
         attributes: None,
+        mapped: Cell::new(0),
     };
     let catalog = Fork::parse(&h, 272);
     let map = hfs.map(v, &catalog, 4, DATA);
@@ -998,9 +1007,16 @@ mod tests {
                 &[folder(1, "V", 2), file(2, "f", 30, FILE, 0, &data, &none)],
             )],
         );
-        let (entries, end) = run(&img.finish(&cat, &extents, &[]), Limits::default());
+        let vol = img.finish(&cat, &extents, &[]);
+        let (entries, end) = run(&vol, Limits::default());
         assert!(end.is_ok());
         assert_eq!(named(&entries), [("/f", &want[..])]);
+        // What is read of the overflow tree is charged; the file itself is by
+        // the caller of the walk.
+        let mut budget = Budget::new(Limits::default());
+        let before = budget.remaining_scan();
+        walk_volume(&mut Cursor::new(vol), &mut budget, &mut |_, _| None).unwrap();
+        assert_eq!(before - budget.remaining_scan(), N as u64);
     }
 
     /// An attribute record: file id, name, inline value.
@@ -1314,6 +1330,17 @@ mod tests {
         assert_eq!(named(&entries), [("/a.txt", &b"in root"[..])]);
         let hit = end.expect_err("the member limit");
         assert_eq!(hit.kind, crate::LimitKind::MaxFiles);
+    }
+
+    /// A catalog with no record, not even the root folder's, is no empty
+    /// volume.
+    #[test]
+    fn a_catalog_with_no_record_is_reported() {
+        let cat = tree(1, 1, 1, &[leaf(0, &[])]);
+        let img = Img::new().finish(&cat, &tree(0, 0, 0, &[]), &[]);
+        let (entries, end) = run(&img, Limits::default());
+        assert!(entries.is_empty());
+        assert!(end.expect_err("no root").is_corrupt());
     }
 
     #[test]

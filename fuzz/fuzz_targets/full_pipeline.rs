@@ -30,6 +30,7 @@ use exav_core::{
     AllMatchOutcome, ScanReport, Scanner, Verdict, VerdictCategory, analyze,
     analyze_all_with_outcome, database, loader, scan_seekable,
 };
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::{extreme, frame};
 use libfuzzer_sys::fuzz_target;
 
@@ -110,11 +111,12 @@ fuzz_target!(|data: &[u8]| {
         (&built, loaded)
     };
 
-    let first = analyze(db, scan, &opts);
-    let again = analyze(db, scan, &opts);
+    let max = options::held(&opts);
+    let first = bounded(max, || analyze(db, scan, &opts));
+    let again = bounded(max, || analyze(db, scan, &opts));
     same("the same bytes twice", &first, &again);
 
-    let (names, outcome) = analyze_all_with_outcome(db, scan, &opts);
+    let (names, outcome) = bounded(max, || analyze_all_with_outcome(db, scan, &opts));
     match first.verdict.category() {
         VerdictCategory::Infected => {
             if let Verdict::Infected { signature, .. } = &first.verdict {

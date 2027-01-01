@@ -512,11 +512,7 @@ pub(crate) fn walk_volume(
         let mut below = Vec::new();
         for item in items {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                item.name.clone()
-            } else {
-                format!("{prefix}/{}", item.name)
-            };
+            let path = super::vol::join(&prefix, &item.name);
             if item.dir {
                 if item.place.first < 2 || depth >= MAX_DEPTH {
                     damaged = true;

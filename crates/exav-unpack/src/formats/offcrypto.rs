@@ -343,7 +343,7 @@ pub fn decrypt_workbook(stream: &[u8], passwords: &[&str]) -> Result<Vec<u8>, Re
 /// Encryption with the default password, for the tests of what reads encrypted
 /// workbooks: the inverse of [`Decryptor::decrypt_stream`], written from the
 /// specification apart from it.
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 pub mod encrypt {
     use super::*;
 

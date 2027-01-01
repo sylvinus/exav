@@ -1,0 +1,254 @@
+---
+title: HTTP server
+description: Send a file to exav over HTTP and read its verdict as JSON, or get a picture of it, from an application, a gateway or a web page.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+An `http://` address on `--listen` serves a small HTTP API: the body of a
+request is the file, and the answer is its verdict in JSON.
+
+```sh
+exav --listen http://127.0.0.1:8080 -d /var/lib/exav
+curl --data-binary @invoice.pdf http://127.0.0.1:8080/api/v1.0/scan
+```
+
+<Aside type="caution" title="There is no password">
+Anyone who can reach the address can have files scanned, and a web page of any
+origin may call it, including from a browser on the same host as a loopback
+address. Keep it on a private network or a Unix socket, or put it [behind a proxy
+that authenticates](#behind-a-proxy-with-tls-and-a-password). exav prints a warning when it starts on an address that is
+not a loopback one.
+</Aside>
+
+A Unix socket works too, with `?mode=660` for its permissions:
+
+```sh
+exav --listen 'http:///run/exav/http.sock?mode=660' -d /var/lib/exav
+curl --unix-socket /run/exav/http.sock -T invoice.pdf -X POST http://localhost/api/v1.0/scan
+```
+
+## Paths
+
+The same is described in [OpenAPI 3.1](/openapi.json).
+
+| Request | Answer |
+|---|---|
+| `POST /api/v1.0/scan` | The verdict on the body |
+| `POST /api/v1.0/thumbnail` | A picture of the body, with no scan: see [Thumbnails](#thumbnails) |
+| `GET /api/v1.0/version` | `{"v":1,"exav":"…","database":"…"}`; also what `exav --ping` asks |
+| `OPTIONS` on any of them | What a browser asks before a request from another origin |
+
+`v1.0` is the version of the API. A later exav may add paths, parameters and
+members of an answer to it: ignore the members you do not know. Only an answer
+whose `status` is `OK` says that a file is clean.
+
+The API is meant to grow into the one of
+[file-scanner](https://github.com/suitenumerique/file-scanner). These paths of
+it are answered `501`, with the `code` `not-implemented`, until exav has them:
+
+- `POST /api/v1.0/scan-async` and `GET /api/v1.0/jobs/{job_id}`
+- `POST /api/v2.0/scan`, `POST /api/v2.0/scan-async` and
+  `GET /api/v2.0/jobs/{job_id}`
+- `GET /.well-known/jwks.json`
+
+Any other path is `404`.
+
+## The request
+
+The body is the file, as it is, with a `Content-Length` or in chunks. A
+`multipart/form-data` body is a form: each of its files is scanned as a member
+of it, and a detection names the file in `location`. A `Content-Encoding` is
+undone, and one that cannot be is `PARTIAL`. `Expect: 100-continue` is answered.
+
+| Query | Meaning |
+|---|---|
+| `name=report.pdf` | A label for the log, percent-encoded |
+| `keepalive=10` | For long scans: see [below](#long-scans) |
+| `thumbnail=256` | A picture with the verdict: see [Thumbnails](#thumbnails) |
+
+An unknown or repeated parameter is refused with `400`.
+
+## The answer
+
+```json
+{"v":1,"status":"FOUND","signature":"Eicar-Signature","id":"…","size":68,"sha256":"…"}
+```
+
+The fields of [`EXINSTREAM`](/scanner/guides/daemon/), with three more: `id`,
+which no other answer of this daemon has; `size`, the bytes of the body as
+received; and `sha256`, of the same bytes. `sha256` is left out, and `size` is a
+lower bound, when a body past `--max-input-bytes` was not read to its end.
+
+| HTTP code | `status` | Meaning |
+|---|---|---|
+| `200` | `OK` | Fully scanned, nothing matched |
+| `406` | `FOUND` | A signature matched |
+| `422` | `PARTIAL` | Not fully examined; `category` and `reason` say why |
+| `500` | `ERROR` | The scan failed |
+
+[`--partial-as`](/scanner/reference/verdicts/) applies, except to a body a
+gateway cut: a request with `x-envoy-auth-partial-body` set to anything but
+`false` is never `OK`.
+
+The same facts are in the headers `X-Exav-Status`, `X-Exav-Signature` and
+`X-Exav-Category`.
+
+A request that gets no verdict is answered with `status` `ERROR` and a `code`:
+
+| HTTP code | `code` | Meaning |
+|---|---|---|
+| `400`, `404`, `405`, `417`, `501`, `505` | `bad-request` | The request is not one the listener takes, or its body ended early |
+| `408` | `too-slow` | It did not arrive within `?idle-secs=` or `?request-secs=` |
+| `500` | `scan-failed` | The body could not be held |
+| `501` | `not-implemented` | The path is one exav does not have [yet](#paths) |
+| `503` | `busy` | No scan worker was free within `?queue-secs=`, or `?max-connections=` are open. `Retry-After` is set |
+| `503` | `stopping` | The daemon is stopping |
+
+Every connection carries one request and is closed after its answer.
+
+## Long scans
+
+A proxy may give up on a request that says nothing for a while. With
+`?keepalive=SECS` (1 to 3600) the listener answers `202` as soon as it has the
+file, sends a space every `SECS` seconds, then the JSON. The code is then always
+`202`: read `status` in the body. A failure after the `202` is in the body too,
+with `status` `ERROR`. The answer is chunked, carries `X-Accel-Buffering: no`,
+and needs HTTP/1.1.
+
+## Thumbnails
+
+exav can answer with a PNG of a picture or a camera RAW file, of a PDF's first
+page, of the first page, sheet or slide of a Word, Excel, PowerPoint, RTF or
+OpenDocument file, or of a DWG or DXF drawing. This is off by default. To turn it
+on:
+
+- with the [Docker image](/scanner/guides/docker/#http-and-thumbnails), set
+  `EXAV_THUMBNAIL=1`;
+- with your own build, compile it with `--features thumbnail` and start it with
+  `--thumbnail`.
+
+It does not work with `--workers threads`. A size is `N` or `WxH`;
+the picture keeps its proportions inside that box. A longest side past
+`--max-thumbnail-edge` (512 pixels by default, `off` for no limit) is reduced
+to it.
+
+- `POST /api/v1.0/scan?thumbnail_size=256` adds a `thumbnail` member to the answer: `type`,
+  `width`, `height`, `data` (base64) and `gaps` when something is missing, or
+  `reason`.
+- `POST /api/v1.0/thumbnail?thumbnail_size=256` answers the PNG itself and scans nothing.
+  Without one, it answers `415` when this kind of file is not drawn
+  (`unsupported`), and `422` with the reason for any other.
+- On a [clamd address](/scanner/guides/daemon/#thumbnails), the same are
+  `EXINSTREAM THUMBNAIL=256` and `EXTHUMBNAIL 256`, the latter with no `status`
+  in its answer.
+
+The reasons are `infected` (a detection is never drawn), `password`,
+`unsupported` (a form or a content coding too), `timeout`, `too-large`,
+`failed`, `disabled` and `error`. A file that is `PARTIAL` is drawn when it can
+be. The verdict is answered even when the drawing fails.
+
+## A client that leaves
+
+Under the worker pool, the scan of a client that is gone is dropped and its
+worker replaced. A closed Unix socket or a reset connection shows that at once.
+A TCP connection closed in the ordinary way looks like a client that has only
+finished sending, until something is written to it: with `?keepalive=` the scan
+is dropped within a few intervals, without it the scan runs to its end.
+`--workers threads` cannot stop a scan.
+
+## Behind a proxy, with TLS and a password
+
+exav serves plain HTTP and does not ask who is calling. A proxy in front of it
+can add TLS and check a password. This example uses Docker Compose and the
+official [Caddy](https://caddyserver.com) image. Caddy gets a certificate for
+your host name and renews it.
+
+Put this in `compose.yml`:
+
+```yaml
+services:
+  exav:
+    image: ghcr.io/sylvinus/exav
+    environment:
+      EXAV_LISTEN: http://0.0.0.0:8080
+      EXAV_SIG_SOURCES: https://clamav-mirror.internal/
+      # Remove the # to turn thumbnails on.
+      # EXAV_THUMBNAIL: 1
+    volumes:
+      - exav-db:/var/lib/exav
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    restart: unless-stopped
+
+volumes:
+  exav-db:
+  caddy-data:
+```
+
+`0.0.0.0` is every interface of the exav container, not of your machine: Caddy is
+in another container and could not reach `127.0.0.1`. Do not give exav a `ports`
+line: without one, only Caddy can be reached from outside. The other containers
+of this Compose file can still call exav with no password. exav warns at start
+that its address is not a loopback one, which is expected here.
+
+Choose a password for the application that will call exav. Caddy stores only its
+hash, which this command asks the password for and prints:
+
+```sh
+docker run --rm -it caddy:2 caddy hash-password
+```
+
+Put this in `Caddyfile`, next to `compose.yml`. Replace `scan.example.com` with
+your host name, `myapp` with a user name of your choice, and `$2a$14$...` with
+the whole hash:
+
+```text
+scan.example.com {
+	# Who may call: a user name, then the hash of its password.
+	# Add a line for each other application.
+	basic_auth {
+		myapp $2a$14$...
+	}
+	# Where the accepted requests go: the exav container.
+	reverse_proxy exav:8080
+}
+```
+
+Start both containers and send a file. `curl` asks for the password itself, not
+for the hash:
+
+```sh
+docker compose up -d
+curl -u myapp --data-binary @invoice.pdf https://scan.example.com/api/v1.0/scan
+```
+
+For a name that is not public, add `tls internal` to the block: Caddy then signs
+the certificate itself, and the callers have to trust its authority.
+
+## Listener settings
+
+| On the address | Default |
+|---|---|
+| `?max-connections=` | `100` |
+| `?idle-secs=` | `120` |
+| `?request-secs=` | `600` |
+| `?reply-secs=` | no limit |
+| `?queue-secs=` | `30` |
+| `?mode=` (Unix socket) | `0600` |
+
+See [what belongs to one listener](/scanner/reference/cli/#what-belongs-to-one-listener).
+The scan itself is bounded as every other is: [limits](/scanner/reference/limits/).
+
+## Health
+
+`/healthz` and `/metrics` are on a [health listener](/scanner/reference/cli/#health-listener)
+(`--listen-health`), not on this one.

@@ -527,12 +527,12 @@ def fodp(variant):
 def documents():
     if not need("soffice"):
         return
-    src = work("lo-src")
+    src = work("office-src")
     for v in range(4):
         open(os.path.join(src, f"t{v}.fodt"), "w").write(fodt(v))
         open(os.path.join(src, f"s{v}.fods"), "w").write(fods(v))
         open(os.path.join(src, f"p{v}.fodp"), "w").write(fodp(v))
-    profile = "file://" + os.path.join(TMP, "lo-profile")
+    profile = "file://" + os.path.join(TMP, "office-profile")
     plans = [
         # (glob extension, filter name, extension of output, targets)
         ("fodt", "MS Word 97", "doc", ["docs_doc"]),
@@ -558,7 +558,7 @@ def documents():
         ("fodp", "draw8", "odg", ["slides_odg"]),
     ]
     for ext, flt, out_ext, targets in plans:
-        outdir = work(f"lo-out-{out_ext}-{flt.replace(' ', '_').replace('(', '').replace(')', '')}")
+        outdir = work(f"office-out-{out_ext}-{flt.replace(' ', '_').replace('(', '').replace(')', '')}")
         ok = run("soffice", f"-env:UserInstallation={profile}", "--headless", "--norestore",
                  "--convert-to", f"{out_ext}:{flt}", "--outdir", outdir,
                  *[os.path.join(src, f) for f in sorted(os.listdir(src)) if f.endswith("." + ext)], timeout=240)

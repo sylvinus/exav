@@ -9,21 +9,19 @@
 # engine. `cargo test` covers the Rust side and cannot reach any of it, so
 # without this script the published package's public API goes unverified.
 #
-# Two passes:
-#   1. vitest: pure-JS helper units, no browser, no wasm. Fast.
-#   2. playwright: the real `pkg/` wasm loaded in headless Chromium, which is
-#                   the environment the package actually ships into.
-#
-# The e2e pass rebuilds `pkg/` from the current Rust source first: testing a
+# Two passes on `pkg/`, built first from the current Rust source: testing a
 # stale artifact would pass while the code it claims to cover is broken.
+#   1. vitest: the module in Node, no browser.
+#   2. playwright: the module loaded in headless Chromium, which is the
+#                   environment the package actually ships into.
 #
 # USAGE:
 #   scripts/test-js.sh            # both passes
-#   scripts/test-js.sh --unit     # vitest only (no wasm-pack/browser needed)
+#   scripts/test-js.sh --unit     # vitest only, on the pkg/ built last
 #
 # REQUIREMENTS:
 #   - node + npm
-#   - e2e only: `wasm-pack` (auto-installed via cargo if absent), a chromium
+#   - beyond --unit: `wasm-pack` (auto-installed via cargo if absent), a chromium
 #     download (~110 MB, cached), and python3 for the static file server.
 set -euo pipefail
 
@@ -41,10 +39,9 @@ if [ ! -d node_modules ]; then
   npm ci || npm install
 fi
 
-echo "== vitest (pure-JS helpers) =="
-npx vitest run tests/helpers.test.ts
-
 if [ "${1:-}" = "--unit" ]; then
+  echo "== vitest (on the pkg/ built last) =="
+  npx vitest run
   exit 0
 fi
 
@@ -52,15 +49,15 @@ echo "== building pkg/ from the current Rust source =="
 if ! command -v wasm-pack >/dev/null 2>&1; then
   cargo install wasm-pack --locked
 fi
-# `--features testing-faults` is what `npm run build:e2e` passes, and the e2e
+# `--features _testing-faults` is what `npm run build:e2e` passes, and the e2e
 # suite needs it: several cases assert that a decoder panic or a budget
 # exhaustion takes down the archive rather than the page, and the only way to
 # provoke either on demand is the fault-injection feature. Built without it
 # those tests do not skip: they fail, on a build that is working correctly.
-wasm-pack build --release --target web -- --features testing-faults
+wasm-pack build --release --target web -- --features _testing-faults
 
 echo "== vitest (on the built pkg/) =="
-npx vitest run tests/volumes.test.ts
+npx vitest run
 
 echo "== playwright (headless chromium, real wasm) =="
 # `--with-deps` needs root and is only wanted on a fresh CI image; locally the
